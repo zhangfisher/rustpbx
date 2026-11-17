@@ -94,3 +94,9 @@ Weixin*.png
 
 
 /ddocs
+
+builds
+autopub-musl
+.output
+autopub
+autopub.exe
