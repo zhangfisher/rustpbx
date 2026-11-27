@@ -91,12 +91,11 @@ Weixin*.png
 # Rotated runtime logs
 *.log.*
 
-
-
-/ddocs
-
 builds
 autopub-musl
 .output
 autopub
 autopub.exe
+
+/ddocs
+/rustpbx.zip
