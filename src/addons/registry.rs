@@ -550,6 +550,16 @@ impl AddonRegistry {
             .collect()
     }
 
+    pub fn get_call_record_overflow_handler(
+        &self,
+        config: &crate::config::Config,
+    ) -> Option<Arc<dyn crate::callrecord::CallRecordOverflowHandler>> {
+        self.addons
+            .iter()
+            .filter(|a| self.is_enabled(a.id(), config))
+            .find_map(|a| a.call_record_overflow_handler(config))
+    }
+
     pub fn get_addon(&self, id: &str) -> Option<&dyn Addon> {
         self.addons
             .iter()
@@ -890,7 +900,7 @@ mod migration_tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}/tracked.db?mode=rwc", dir.display());
+        let url = format!("{}?mode=rwc", rustpbx_models::sqlite_url(&dir.join("tracked.db")));
 
         let db = sea_orm::Database::connect(&url).await.unwrap();
         run_tracked_migrations(&db, "testaddon", "TestAddon", one_migration("testaddon_m0001_t", "CREATE TABLE t_c (id INTEGER PRIMARY KEY)"))

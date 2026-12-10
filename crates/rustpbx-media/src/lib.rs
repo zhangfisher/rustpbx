@@ -13,6 +13,19 @@ pub mod inband_dtmf;
 pub mod ingress_stall;
 pub mod ingress_tap;
 pub mod leg;
+
+/// Spawn a task that inherits the caller's tracing span (native log
+/// correlation contract): events inside the task stay attributable to the
+/// call. Equivalent to `tokio::spawn` when no span is current.
+pub fn spawn_inherited<T>(future: T) -> tokio::task::JoinHandle<T::Output>
+where
+    T: std::future::Future + Send + 'static,
+    T::Output: Send + 'static,
+{
+    use tracing::Instrument;
+    let span = tracing::Span::current();
+    tokio::spawn(future.instrument(span))
+}
 pub mod leg_id;
 pub mod leg_stats;
 pub mod media_bridge;
@@ -20,6 +33,8 @@ pub mod media_health;
 pub mod media_recorder;
 pub mod mixer;
 pub mod negotiate;
+pub mod packet_diagnostics;
+pub mod runtime;
 pub mod pcm_analysis_tap;
 pub mod quality_stats;
 pub mod recorder;

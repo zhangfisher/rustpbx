@@ -7,6 +7,7 @@
 //! forwarded PLI/NACK). `RtpSender::subscribe_rtcp()` is a broadcast channel,
 //! so a stats listener can coexist with the relay forwarder.
 
+use crate::spawn_inherited;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -72,6 +73,13 @@ impl LegRtcpSnapshot {
 pub struct LegQualityReport {
     /// Which side of the bridge ("A" = caller, "B" = callee).
     pub side: &'static str,
+    /// Actual media-leg identity, including when no PCM was produced.
+    pub leg_id: String,
+    /// Selected output pipeline; this does not imply packets reached the peer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub egress_mode: Option<crate::media_health::MediaEgressMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet_diagnostics: Option<crate::packet_diagnostics::LegPacketSnapshot>,
     /// Last observed PCM window, retained across source replacement and teardown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pcm_egress: Option<PcmEgressWindow>,
@@ -299,7 +307,7 @@ pub fn spawn_rtcp_listener(
 ) -> tokio::task::JoinHandle<()> {
     let ssrc = sender.ssrc();
     let mut rx = sender.subscribe_rtcp();
-    tokio::spawn(async move {
+    spawn_inherited(async move {
         loop {
             match rx.recv().await {
                 Ok(RtcpPacket::ReceiverReport(rr)) => {

@@ -325,7 +325,10 @@ async fn self_dispatch_resolution_never_releases_the_customer_leg() {
     // Queue-dispatch shape: the helper builds the session INBOUND already;
     // the caller leg is the customer dialog (stamped with the served agent
     // id — the endpoint resolves to a registered agent) and the DISPATCHED
-    // agent leg is a dynamic leg with purpose=Agent.
+    // agent leg is a dynamic leg with purpose=Agent. The dispatch arrives
+    // FROM the queue: the session carries its queue context (the
+    // attribution-based customer-side test reads it).
+    session.meta.queue_name = Some("support".to_string());
     {
         let caller = session.legs.get_mut(&LegId::from("caller")).unwrap();
         caller.agent_id = Some("1003".to_string());
@@ -346,4 +349,73 @@ async fn self_dispatch_resolution_never_releases_the_customer_leg() {
         "an inbound session's customer leg must never resolve as the transferor"
     );
     assert_eq!(agent_leg, LegId::from("agent-dispatch"));
+}
+
+/// Same customer-leg invariant through the operator-leg-hint priority: the
+/// CC REST blind transfer passes the CALL's id as `operator_leg_hint`, and
+/// for an inbound session that id IS the caller dialog's wire Call-ID — so
+/// the hint match must not pin the customer leg as the transferor. The
+/// served agent's leg (the active callee here) is the correct resolution.
+/// (tier3 transfer_events_via_webhook: `transfer_source.agent_id` carried
+/// the customer's caller stamp instead of the served agent.)
+#[tokio::test]
+async fn operator_leg_hint_never_pins_the_inbound_customer_leg() {
+    let mut session = consult_session_with_target_leg("1003", false).await;
+    // Served shape: the CALLEE side carries the served-agent attribution
+    // (the LegConnected stamp) while the caller is the customer device.
+    if let Some(callee) = session.legs.get_mut(&LegId::from("callee")) {
+        callee.agent_id = Some("1003".to_string());
+    }
+    let hint = session
+        .caller_dialog
+        .as_ref()
+        .map(|d| d.id().call_id.to_string())
+        .expect("caller dialog");
+
+    let agent_leg = session
+        .resolve_cc_agent_leg(None, Some(&hint))
+        .expect("agent leg must resolve");
+    assert_ne!(
+        agent_leg,
+        LegId::from("caller"),
+        "the REST hint (the call's id = the caller dialog's Call-ID on an \
+         inbound session) must never resolve the customer leg"
+    );
+    assert_eq!(agent_leg, LegId::from("callee"));
+}
+
+/// The hint resolves the CALLER when the callee side carries NO served-agent
+/// attribution: the caller is the only agent on the call — the dialing agent
+/// (agent-DIALED shape, tier3 api_blind_transfer_to_ivr_outbound). This must
+/// hold even when the session's direction classification raced to Inbound
+/// (the dialing agent's stamp then lands on both legs under load — the
+/// callee's SEPARATE attribution is the discriminator, not direction or
+/// purpose), which is why the caller leg here carries the same agent stamp
+/// the misclassified shape produces.
+#[tokio::test]
+async fn operator_leg_hint_follows_the_originating_seat() {
+    let mut session = consult_session_with_target_leg("1003", false).await;
+    {
+        let caller = session.legs.get_mut(&LegId::from("caller")).unwrap();
+        caller.purpose = Some(crate::call::domain::LegPurpose::Agent);
+    }
+    // The misclassified-direction shape: the dialing agent's stamp lands on
+    // BOTH legs (accept_call's served stamp hits the connected callee).
+    if let Some(callee) = session.legs.get_mut(&LegId::from("callee")) {
+        callee.agent_id = Some("1003".to_string());
+    }
+    if let Some(caller) = session.legs.get_mut(&LegId::from("caller")) {
+        caller.agent_id = Some("1003".to_string());
+    }
+
+    let agent_leg = session
+        .resolve_cc_agent_leg(None, Some("caller"))
+        .expect("agent leg must resolve");
+    assert_eq!(
+        agent_leg,
+        LegId::from("caller"),
+        "when the callee side carries no SEPARATE served attribution \
+         (same dialing agent's stamp on both legs), the hint must resolve \
+         the caller — the dialing agent"
+    );
 }

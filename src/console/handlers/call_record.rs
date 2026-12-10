@@ -273,6 +273,8 @@ pub async fn export_call_records_csv(
         if batch.is_empty() || exported >= EXPORT_MAX_ROWS {
             break;
         }
+        let mut batch = batch;
+        decipher_record_views(&state, &mut batch).await;
         for r in &batch {
             last_id = r.id;
             exported += 1;
@@ -393,10 +395,11 @@ async fn download_call_record_cdr_json(
     if let Err(resp) = state.require_permission(&user, "cdr", "read").await {
         return resp;
     }
-    let record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
+    let mut record = match resolve_call_record_by_id_or_call_id(state.db(), &identifier).await {
         Ok(record) => record,
         Err(response) => return response,
     };
+    decipher_record_views(&state, std::slice::from_mut(&mut record)).await;
 
     let (raw, filename) = if let Some((raw, path, _storage)) = read_cdr_raw(&state, &record).await {
         let filename = Path::new(&path)
@@ -404,6 +407,19 @@ async fn download_call_record_cdr_json(
             .and_then(|name| name.to_str())
             .unwrap_or("cdr.json")
             .to_string();
+        // Deliver the deciphered document (legacy plaintext passes through).
+        let raw = match state.app_state() {
+            Some(app) => crate::callrecord::parse_call_record_ciphered(
+                &raw,
+                app.core.cipher.handles().cdr.as_ref(),
+            )
+            .await
+            .and_then(|parsed| {
+                serde_json::to_string_pretty(&parsed).map_err(anyhow::Error::from)
+            })
+            .unwrap_or(raw),
+            None => raw,
+        };
         (raw, filename)
     } else {
         let callrecord: CallRecord = record.clone().into();
@@ -614,41 +630,61 @@ async fn read_archived_jsonl_flow(
     client: &reqwest::Client,
     storage_root: &str,
 ) -> Result<Value, Response> {
+    let remote_error = |phase, err: reqwest::Error| {
+        let status = if err.is_timeout() {
+            StatusCode::GATEWAY_TIMEOUT
+        } else if err.status() == Some(StatusCode::NOT_FOUND) {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        (phase, status, anyhow::Error::from(err.without_url()))
+    };
     // The location comes from stored CDR metadata (written by the server, not
     // the request). Local reads are confined to the storage root. HTTP
     // locations are fetched as-is — they legitimately point at the (often
     // loopback) sipflow backend, so generic SSRF filtering does not apply.
-    let bytes_result: anyhow::Result<Vec<u8>> =
-        if location.starts_with("http://") || location.starts_with("https://") {
-            match client.get(location).send().await {
-                Ok(response) => match response.error_for_status() {
-                    Ok(response) => response
-                        .bytes()
-                        .await
-                        .map(|bytes| bytes.to_vec())
-                        .map_err(|err| anyhow::Error::from(err.without_url())),
-                    Err(err) => Err(anyhow::Error::from(err.without_url())),
-                },
-                Err(err) => Err(anyhow::Error::from(err.without_url())),
-            }
-        } else if Path::new(location).is_absolute() && !is_under_root(location, storage_root) {
-            Err(anyhow::anyhow!(
-                "path outside the storage root is not readable"
-            ))
-        } else {
-            tokio::fs::read(location).await.map_err(anyhow::Error::from)
-        };
+    let bytes_result = if location.starts_with("http://") || location.starts_with("https://") {
+        match client.get(location).send().await {
+            Ok(response) => match response.error_for_status() {
+                Ok(response) => response.bytes().await
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(|err| remote_error("body", err)),
+                Err(err) => Err(remote_error("http-status", err)),
+            },
+            Err(err) => Err(remote_error("request", err)),
+        }
+    } else if Path::new(location).is_absolute() && !is_under_root(location, storage_root) {
+        Err((
+            "file",
+            StatusCode::FORBIDDEN,
+            anyhow::anyhow!("path outside the storage root is not readable"),
+        ))
+    } else {
+        tokio::fs::read(location).await.map_err(|err| {
+            let status = if err.kind() == std::io::ErrorKind::NotFound {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            ("file", status, anyhow::Error::from(err))
+        })
+    };
     let bytes = match bytes_result {
         Ok(bytes) => bytes,
-        Err(err) => {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(json!({
-                    "message": format!("Archived sipflow JSONL not found: {err}"),
-                    "path": location,
-                })),
-            )
-                .into_response());
+        Err((phase, status, err)) => {
+            // The caller may disconnect before a slow upstream fails. Preserve
+            // the cause here, without leaking a presigned URL into logs or JSON.
+            let cause = format!("{err:#}");
+            warn!(call_id = %record.call_id, leg = leg_role(record),
+                direction = %record.direction, phase, status = status.as_u16(),
+                error = %cause, "Archived SIP flow read failed");
+            return Err((status, Json(json!({
+                "message": "Archived sipflow JSONL read failed",
+                "call_id": record.call_id,
+                "phase": phase,
+                "reason": cause,
+            }))).into_response());
         }
     };
 
@@ -1330,6 +1366,74 @@ async fn count_session_legs(
     counts
 }
 
+/// Maps trusted, addon-owned leg metadata to the recording UUID assigned by
+/// the owner of the logical call (a transferred leg's recording lives on
+/// the root record). The resolver is installed by the addon that owns the
+/// metadata format; core never interprets it.
+#[derive(Clone, Copy)]
+pub struct DeliveredRecordingId(pub fn(&Value) -> Option<&str>);
+
+fn delivered_segment<'a>(state: &ConsoleState, leg: &'a CallRecordModel) -> Option<&'a str> {
+    if leg_role(leg) != "child"
+        || leg
+            .recording_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+    {
+        return None;
+    }
+    let resolver = state.get_addon_state::<DeliveredRecordingId>()?;
+    (resolver.0)(leg.metadata.as_ref()?)
+}
+
+/// The uploaded URL of the recording segment `id` on `owner` (latest
+/// successful upload trace for the segment's path).
+fn uploaded_segment_url<'a>(owner: &'a CallRecordModel, id: &str) -> Option<&'a str> {
+    use crate::callrecord::recording_upload::recording_trace_codes::{RETRY_SUCCEEDED, UPLOADED};
+
+    let metadata = owner.metadata.as_ref()?;
+    let segment = metadata
+        .get("recording_segments")?
+        .as_array()?
+        .iter()
+        .find(|segment| segment["uniqueId"].as_str() == Some(id))?;
+    let path = segment.get("path")?.as_str().filter(|s| !s.is_empty())?;
+    metadata
+        .get("trace")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|event| {
+            let detail = &event["detail"];
+            if matches!(event["code"].as_str(), Some(UPLOADED | RETRY_SUCCEEDED))
+                && detail["path"].as_str() == Some(path)
+            {
+                return detail["url"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+            }
+            None
+        })
+}
+
+/// A child leg whose recording was delivered under the root record plays
+/// from the root's uploaded segment.
+fn with_delivered_recording<'a>(
+    state: &ConsoleState,
+    leg: &'a CallRecordModel,
+    root: Option<&CallRecordModel>,
+) -> std::borrow::Cow<'a, CallRecordModel> {
+    let mut result = std::borrow::Cow::Borrowed(leg);
+    if let Some(id) = delivered_segment(state, leg)
+        && let Some(root) = root
+        && leg.session_id.as_deref() == Some(root.call_id.as_str())
+        && let Some(url) = uploaded_segment_url(root, id)
+    {
+        result.to_mut().recording_url = Some(url.to_owned());
+    }
+    result
+}
+
 async fn stream_call_recording(
     AxumPath(pk): AxumPath<i64>,
     Query(query): Query<RecordingPlaybackQuery>,
@@ -1367,23 +1471,55 @@ async fn stream_call_recording(
         .map(str::trim)
         .filter(|selector| !selector.is_empty());
     let recording_path = match requested_segment {
-        Some(selector) => {
-            let found = select_recording_segment_path(&record, cdr_data.as_ref(), Some(selector));
-            if found.is_none() {
-                return (
-                    StatusCode::NOT_FOUND,
-                    [(http::header::CACHE_CONTROL, "no-store")],
-                    Json(json!({
-                        "message": "Recording segment not found",
-                        "segment": selector,
-                    })),
-                )
-                    .into_response();
-            }
-            found
-        }
+        Some(id) => select_recording_segment_path(&record, cdr_data.as_ref(), Some(id)),
         None => select_recording_path(&record, cdr_data.as_ref()),
     };
+    if recording_path.is_none() {
+        // Uploaded files contain the complete recording. Keep explicit
+        // channel selection local.
+        if query.stream.is_none() || stream_leg.is_none() {
+            let mut url = requested_segment
+                .and_then(|id| uploaded_segment_url(&record, id))
+                .map(str::to_owned);
+            if url.is_none()
+                && let Some(id) = delivered_segment(&state, &record)
+                && requested_segment.is_none_or(|selector| selector == id)
+                && let Some(session) = &record.session_id
+            {
+                match CallRecordEntity::find()
+                    .filter(CallRecordColumn::CallId.eq(session))
+                    .one(db)
+                    .await
+                {
+                    Ok(Some(root)) if leg_role(&root) == "primary" => {
+                        url = uploaded_segment_url(&root, id).map(str::to_owned);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        return internal_error(format!("Failed to load recording owner: {err}"));
+                    }
+                }
+            }
+            if let Some(url) = url {
+                let url = presign_artifact_url(&state, &url).await.unwrap_or(url);
+                if let Ok(location) = HeaderValue::from_str(&url) {
+                    return (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(http::header::LOCATION, location)],
+                    )
+                        .into_response();
+                }
+            }
+        }
+        if let Some(selector) = requested_segment {
+            return (
+                StatusCode::NOT_FOUND,
+                [(http::header::CACHE_CONTROL, "no-store")],
+                Json(json!({"message": "Recording segment not found", "segment": selector})),
+            )
+                .into_response();
+        }
+    }
 
     // Try to stream from file first
     if let Some(ref path) = recording_path
@@ -1758,14 +1894,27 @@ async fn query_call_records(
     .into_response()
 }
 
+/// `?by=call_id` forces the path id to be read as the call id even when it
+/// is numeric (a numeric business call id must not be mistaken for a row id).
+#[derive(Deserialize)]
+struct CallRecordDetailQuery {
+    by: Option<String>,
+}
+
 async fn page_call_record_detail(
     AxumPath(id_param): AxumPath<String>,
     State(state): State<Arc<ConsoleState>>,
+    Query(query): Query<CallRecordDetailQuery>,
     headers: HeaderMap,
     AuthRequired(user): AuthRequired,
 ) -> Response {
     let db = state.db();
-    let model_result = if let Ok(pk) = id_param.parse::<i64>() {
+    let row_id = if query.by.as_deref() == Some("call_id") {
+        None
+    } else {
+        id_param.parse::<i64>().ok()
+    };
+    let model_result = if let Some(pk) = row_id {
         CallRecordEntity::find_by_id(pk).one(db).await
     } else {
         CallRecordEntity::find()
@@ -2267,12 +2416,36 @@ pub struct CdrData {
     pub storage: Option<CdrStorage>,
 }
 
+/// Decipher one row view (clone + batch decipher; identity → unchanged).
+async fn decipher_record_view(state: &ConsoleState, record: &CallRecordModel) -> CallRecordModel {
+    let mut model = record.clone();
+    decipher_record_views(state, std::slice::from_mut(&mut model)).await;
+    model
+}
+
+/// Decipher a page of row views through the process cipher (identity when
+/// encryption is off).
+async fn decipher_record_views(state: &ConsoleState, records: &mut [CallRecordModel]) {
+    let Some(app) = state.app_state() else {
+        return;
+    };
+    crate::callrecord::decipher_call_record_models(
+        records,
+        app.core.cipher.handles().cdr.as_ref(),
+    )
+    .await;
+}
+
 async fn build_record_payload(
     record: &CallRecordModel,
     related: &RelatedContext,
     state: &ConsoleState,
     inline_recording_url: Option<&str>,
 ) -> Value {
+    // Detail/list views must show plaintext numbers: decipher a local copy
+    // (identity cipher → byte-identical clone).
+    let record = decipher_record_view(state, record).await;
+    let record = &record;
     let tags = extract_tags(&record.tags);
     let extension_number = record
         .extension_id
@@ -2607,8 +2780,38 @@ async fn build_recording_segments_payload(
     record: &CallRecordModel,
     cdr: Option<&CdrData>,
 ) -> Option<Value> {
+    let Some(cdr_data) = cdr else {
+        // Database-backed CDRs retain segment identities even without a raw
+        // recorder list: offer uploaded segments for playback.
+        let segments = record
+            .metadata
+            .as_ref()?
+            .get("recording_segments")?
+            .as_array()?;
+        if segments.len() < 2 {
+            return None;
+        }
+        let mut playback = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let Some(id) = segment["uniqueId"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let Some(uploaded) = uploaded_segment_url(record, id) else {
+                continue;
+            };
+            let url = presign_artifact_url(state, uploaded)
+                .await
+                .unwrap_or_else(|| uploaded.to_owned());
+            playback.push(json!({
+                "unique_id": id, "seq": segment["seq"], "label": segment["label"],
+                "segment_type": segment["segmentType"], "duration_secs": segment["durationSecs"],
+                "supports_streams": false, "playback_url": url,
+            }));
+        }
+        return (playback.len() > 1).then(|| Value::Array(playback));
+    };
     // Preferred source: the CDR JSON sink (`recorder[]`, extras included).
-    if let Some(cdr_data) = cdr {
+    {
         let entries: Vec<&crate::callrecord::CallRecordMedia> = cdr_data
             .record
             .recorder
@@ -2930,7 +3133,19 @@ async fn read_cdr_raw(
 
 pub async fn load_cdr_data(state: &ConsoleState, record: &CallRecordModel) -> Option<CdrData> {
     let (raw, cdr_path, storage) = read_cdr_raw(state, record).await?;
-    match serde_json::from_str::<CallRecord>(&raw) {
+    // Files written with the cipher carry envelopes in caller/callee/numbers/
+    // metadata; decipher before parsing. Legacy plaintext files pass through.
+    let parsed = match state.app_state() {
+        Some(app) => {
+            crate::callrecord::parse_call_record_ciphered(
+                &raw,
+                app.core.cipher.handles().cdr.as_ref(),
+            )
+            .await
+        }
+        None => serde_json::from_str::<CallRecord>(&raw).map_err(anyhow::Error::from),
+    };
+    match parsed {
         Ok(parsed) => {
             return Some(CdrData {
                 record: parsed,
@@ -3098,6 +3313,21 @@ async fn build_detail_payload(
     cdr: Option<&CdrData>,
     child_legs: &[CallRecordModel],
 ) -> Value {
+    // Views show plaintext numbers: decipher local copies (identity cipher →
+    // unchanged clones). The CDR file payload (cdr) is deciphered at parse.
+    let record = decipher_record_view(state, record).await;
+    let record = &record;
+    let mut child_legs_owned = child_legs.to_vec();
+    decipher_record_views(state, &mut child_legs_owned).await;
+    let child_legs = &child_legs_owned;
+    let root = std::iter::once(record)
+        .chain(child_legs.iter())
+        .find(|leg| {
+            leg_role(leg) == "primary"
+                && leg.call_id == record.session_id.as_deref().unwrap_or(&record.call_id)
+        });
+    let projected = with_delivered_recording(state, record, root);
+    let record = projected.as_ref();
     let inline_recording_url = select_recording_path(record, cdr)
         .map(|_| state.url_for(&format!("/call-records/{}/recording", record.id)));
     let mut record_payload =
@@ -3181,6 +3411,8 @@ async fn build_detail_payload(
     // page can triage every leg without navigating away.
     let mut child_legs_payload = Vec::with_capacity(child_legs.len());
     for leg in child_legs {
+        let projected = with_delivered_recording(state, leg, root);
+        let leg = projected.as_ref();
         let recording_url = derive_recording_download_url(state, leg).await;
         let media_quality = leg
             .metadata
@@ -3518,6 +3750,64 @@ mod tests {
         ConsoleState::initialize(db, ConsoleConfig::default(), None)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn call_record_detail_distinguishes_numeric_call_id_from_row_id() {
+        use crate::console::middleware::ApiTokenAuth;
+        use axum::{Extension, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let db = setup_db().await;
+        for (id, call_id) in [(17, "ordinary-call"), (18, "17"), (19, "123456789")] {
+            call_record::ActiveModel {
+                id: Set(id),
+                call_id: Set(call_id.into()),
+                direction: Set("inbound".into()),
+                status: Set("completed".into()),
+                started_at: Set(Utc::now()),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        let router = urls()
+            .with_state(create_console_state(db).await)
+            .layer(Extension(ApiTokenAuth(superuser())));
+        for (uri, expected_row) in [
+            ("/call-records/17", 17),
+            ("/call-records/ordinary-call", 17),
+            ("/call-records/17?by=call_id", 18),
+            ("/call-records/123456789?by=call_id", 19),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&body).unwrap().replace("&#x2f;", "/");
+            assert!(
+                html.contains(&format!("/call-records/{expected_row}/sip-flow")),
+                "expected detail page for row {expected_row} at {uri}"
+            );
+        }
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/call-records/18?by=call_id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -3927,6 +4217,28 @@ mod tests {
 
     #[tokio::test]
     async fn serve_archived_jsonl_flow_reads_http_url() {
+        #[derive(Clone)]
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = log.clone();
+        // Keep callsite interest dynamic while parallel tests use other
+        // dispatches: the interest cache is PROCESS-GLOBAL, and a
+        // subscriber-less test registering this test's warn callsites first
+        // caches them as Never — muting THIS thread-local subscriber (the
+        // captured log came back empty, failing the phase assertions,
+        // load-only). Holding a live NoSubscriber dispatch forces re-evaluation.
+        let _interest = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false).without_time().with_max_level(tracing::Level::WARN)
+            .with_writer(move || LogWriter(output.clone())).finish();
+        let _log_guard = tracing::subscriber::set_default(subscriber);
         let db = setup_db().await;
         let state = create_console_state(db.clone()).await;
         let dir = tempfile::tempdir().unwrap();
@@ -3970,7 +4282,8 @@ mod tests {
             .route("/peer.jsonl", get(move || {
                 let body = callee.clone();
                 async move { body }
-            }));
+            }))
+            .route("/unavailable.jsonl", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -4013,17 +4326,68 @@ mod tests {
                 assert!(messages.iter().any(|item| item["raw_message"].as_str().unwrap().starts_with("SIP/2.0 200")));
             }
         }
-        let mut broken = model.metadata.clone().unwrap();
-        broken["sipflow_fragments"]["missing"] = json!(format!("http://{address}/missing.jsonl"));
-        let mut updated: call_record::ActiveModel = model.into();
-        updated.metadata = Set(Some(broken));
-        let updated = updated.update(&db).await.unwrap();
-        let response = download_call_record_sip_flow(
-            AxumPath(updated.id.to_string()),
-            Query(SipFlowRequestQuery { detail: true, scope: Some("session".into()), ..Default::default() }),
-            State(state), AuthRequired(superuser()),
-        ).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = closed.local_addr().unwrap();
+        drop(closed);
+        let truncated = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let truncated_address = truncated.local_addr().unwrap();
+        let truncated_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = truncated.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            stream.read(&mut request).await.unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npartial").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        for (location, expected, phase) in [
+            (format!("http://{address}/missing.jsonl"), StatusCode::NOT_FOUND, "http-status"),
+            (format!("http://{address}/unavailable.jsonl?X-Amz-Signature=fixture"), StatusCode::BAD_GATEWAY, "http-status"),
+            (format!("http://{refused}/flow.jsonl"), StatusCode::BAD_GATEWAY, "request"),
+            (format!("http://{truncated_address}/flow.jsonl?X-Amz-Signature=fixture"), StatusCode::BAD_GATEWAY, "body"),
+        ] {
+            let mut broken = model.metadata.clone().unwrap();
+            broken["sipflow_fragments"]["failure"] = json!(location);
+            let mut updated: call_record::ActiveModel = model.clone().into();
+            updated.metadata = Set(Some(broken));
+            let updated = updated.update(&db).await.unwrap();
+            let response = download_call_record_sip_flow(
+                AxumPath(updated.id.to_string()),
+                Query(SipFlowRequestQuery { detail: true, scope: Some("session".into()), ..Default::default() }),
+                State(state.clone()), AuthRequired(superuser()),
+            ).await;
+            assert_eq!(response.status(), expected);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["phase"], phase);
+            assert!(!String::from_utf8_lossy(&body).contains(&location),
+                "archive failures must not expose the download URL");
+        }
+        truncated_task.await.unwrap();
+        // This fixture never sends response headers. Its explicit test-client
+        // deadline exercises timeout classification without changing production budgets.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_address = stalled.local_addr().unwrap();
+        let stalled_task = tokio::spawn(async move {
+            let (_stream, _) = stalled.accept().await.unwrap();
+            futures::future::pending::<()>().await;
+        });
+        let bounded = crate::http_util::build_keepalive_client(
+            Some(std::time::Duration::from_millis(20)), None,
+        ).unwrap();
+        let response = serve_archived_jsonl_flow(&model,
+            &format!("http://{stalled_address}/flow.jsonl?X-Amz-Signature=fixture"), true, &bounded, "/tmp").await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["phase"], "request");
+        assert!(!String::from_utf8_lossy(&body).contains("X-Amz-Signature"));
+        stalled_task.abort();
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        for phase in ["http-status", "request", "body"] {
+            assert!(log.lines().any(|line| line.contains("call_id=remote-jsonl-call")
+                && line.contains(&format!("phase=\"{phase}\""))), "{log}");
+        }
+        assert!(!log.contains("X-Amz-Signature"), "download signatures must not be logged");
         task.abort();
     }
 
@@ -5370,4 +5734,246 @@ mod tests {
         assert_eq!(quality[0]["lossPct"].as_f64(), Some(0.4));
         assert_eq!(quality[1]["lossPct"].as_f64(), Some(2.5));
     }
+
+
+#[cfg(test)]
+mod cipher_view_tests {
+    use super::super::*;
+    use super::*;
+    use crate::app::AppStateBuilder;
+    use crate::config::Config;
+
+    /// Deterministic CDR-scope envelope fake: `e1.cdr.<value>`.
+    struct FixtureCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for FixtureCipher {
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        String::new()
+                    } else {
+                        format!("e1.cdr.{v}")
+                    }
+                })
+                .collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cdr.")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+    }
+
+    fn fixture_handles() -> rustpbx_crypto::CipherHandles {
+        rustpbx_crypto::CipherHandles {
+            cdr: Arc::new(FixtureCipher),
+            config: Arc::new(rustpbx_crypto::IdentityCipher),
+        }
+    }
+
+    /// Console state wired to a real app (so `state.app_state()` resolves,
+    /// which is what the decipher helpers need) with the fixture cipher
+    /// injected through `AppStateBuilder::with_cipher` — no global state.
+    struct CipheredViewFixture {
+        state: Arc<ConsoleState>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl CipheredViewFixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = Config::default();
+            // Isolated sqlite file per fixture: the default URL is a repo-root
+            // file that parallel tests and stale runs would share.
+            config.database_url =
+                format!("sqlite://{}/console.db?mode=rwc", dir.path().to_string_lossy());
+            config.callrecord = Some(crate::config::CallRecordConfig {
+                channel_capacity: 16,
+                batch_size: 8,
+                track_queue_latency: false,
+                fallback_dir: None,
+                storage: crate::config::CallRecordStorageConfig::Local {
+                    root: dir.path().to_string_lossy().into_owned(),
+                },
+            });
+            let app = AppStateBuilder::new()
+                .with_config(config)
+                .with_skip_sip_bind()
+                .with_cipher(fixture_handles())
+                .build()
+                .await
+                .unwrap();
+            let db = app.db().clone();
+            Migrator::up(&db, None).await.unwrap();
+            let state = ConsoleState::initialize(db, ConsoleConfig::default(), None)
+                .await
+                .unwrap();
+            state.set_app_state(Some(Arc::downgrade(&app)));
+            Self { state, _dir: dir }
+        }
+    }
+
+    async fn insert_enveloped_row(db: &DatabaseConnection, call_id: &str, from: &str, to: &str) -> call_record::Model {
+        call_record::ActiveModel {
+            call_id: Set(call_id.into()),
+            direction: Set("inbound".into()),
+            status: Set("completed".into()),
+            started_at: Set(Utc::now()),
+            duration_secs: Set(10),
+            from_number: Set(Some(format!("e1.cdr.{from}"))),
+            to_number: Set(Some(format!("e1.cdr.{to}"))),
+            caller_uri: Set(Some(format!("e1.cdr.sip:{from}@pbx"))),
+            callee_uri: Set(Some(format!("e1.cdr.sip:{to}@pbx"))),
+            rewrite_original_from: Set(Some(format!("e1.cdr.{from}"))),
+            rewrite_original_to: Set(Some(format!("e1.cdr.{to}"))),
+            has_transcript: Set(false),
+            transcript_status: Set("pending".into()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert enveloped row")
+    }
+
+    #[tokio::test]
+    async fn record_payload_deciphers_enveloped_fields_and_keeps_mixed_rows() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        let enveloped = insert_enveloped_row(&db, "cv-enc-1", "+1234567890", "+0987654321").await;
+        // Legacy plaintext row written before the cipher was enabled.
+        let mut plain = insert_enveloped_row(&db, "cv-plain-1", "1001", "2002").await;
+        let mut plain_active: call_record::ActiveModel = plain.clone().into();
+        plain_active.from_number = Set(Some("1001".into()));
+        plain_active.to_number = Set(Some("2002".into()));
+        plain_active.caller_uri = Set(Some("sip:1001@pbx".into()));
+        plain_active.callee_uri = Set(Some("sip:2002@pbx".into()));
+        plain_active.rewrite_original_from = Set(Some("1001".into()));
+        plain_active.rewrite_original_to = Set(Some("2002".into()));
+        plain_active.updated_at = Set(Utc::now());
+        plain = plain_active.update(&db).await.unwrap();
+
+        let related = load_related_context(&db, &[enveloped.clone(), plain.clone()])
+            .await
+            .expect("related context");
+
+        // Enveloped row: view fields must surface plaintext.
+        let payload = build_record_payload(&enveloped, &related, &fixture.state, None).await;
+        assert_eq!(payload["from"], "+1234567890");
+        assert_eq!(payload["to"], "+0987654321");
+        assert_eq!(payload["caller_uri"], "sip:+1234567890@pbx");
+        assert_eq!(payload["rewrite"]["caller"]["original"], "+1234567890");
+
+        // Mixed legacy row: plaintext passes through untouched.
+        let payload_plain = build_record_payload(&plain, &related, &fixture.state, None).await;
+        assert_eq!(payload_plain["from"], "1001");
+        assert_eq!(payload_plain["to"], "2002");
+    }
+
+    #[tokio::test]
+    async fn csv_export_deciphers_enveloped_rows() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        insert_enveloped_row(&db, "cv-csv-1", "+1234567890", "+0987654321").await;
+
+        let response = export_call_records_csv(
+            State(fixture.state.clone()),
+            AuthRequired(superuser()),
+            Query(QueryCallRecordFilters::default()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let csv = String::from_utf8_lossy(&body).to_string();
+        assert!(csv.contains("+1234567890"), "csv must surface plaintext: {csv}");
+        assert!(!csv.contains("e1.cdr."), "csv must not leak envelopes: {csv}");
+    }
+
+    #[tokio::test]
+    async fn load_cdr_data_deciphers_enveloped_files() {
+        let fixture = CipheredViewFixture::new().await;
+        let db = fixture.state.db().clone();
+        let mut record = crate::callrecord::CallRecord {
+            call_id: "cv-file-1".into(),
+            caller: "sip:+1234567890@pbx".into(),
+            callee: "sip:+0987654321@pbx".into(),
+            status_code: 200,
+            ..Default::default()
+        };
+        record.details.metadata = Some(HashMap::from([(
+            "agent_id".to_string(),
+            serde_json::json!("agent-1"),
+        )]));
+
+        // Write the file exactly as the ciphered saver would.
+        let content = crate::callrecord::format_call_record_ciphered(&record, &FixtureCipher)
+            .await
+            .unwrap();
+        let path = crate::callrecord::format_file_name(
+            &fixture._dir.path().to_string_lossy(),
+            &record,
+        );
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            tokio::fs::create_dir_all(parent).await.unwrap();
+        }
+        tokio::fs::write(&path, content).await.unwrap();
+
+        // The DB row that points at the file (metadata.cdr_path preferred,
+        // reconstructed path as fallback).
+        call_record::ActiveModel {
+            call_id: Set("cv-file-1".into()),
+            direction: Set("inbound".into()),
+            status: Set("completed".into()),
+            started_at: Set(record.start_time),
+            duration_secs: Set(10),
+            has_transcript: Set(false),
+            transcript_status: Set("pending".into()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let model = call_record::Entity::find()
+            .filter(call_record::Column::CallId.eq("cv-file-1"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cdr = load_cdr_data(&fixture.state, &model)
+            .await
+            .expect("cdr file must load");
+        assert_eq!(cdr.record.caller, "sip:+1234567890@pbx");
+        assert_eq!(
+            cdr.record.details.metadata.unwrap().get("agent_id").and_then(|v| v.as_str()),
+            Some("agent-1")
+        );
+        // Legacy plaintext files keep parsing through the same path.
+        let plain = crate::callrecord::format_call_record(&record).unwrap();
+        let plain_path = crate::callrecord::format_file_name(
+            &fixture._dir.path().to_string_lossy(),
+            &record,
+        );
+        tokio::fs::write(&plain_path, plain).await.unwrap();
+        let cdr_plain = load_cdr_data(&fixture.state, &model)
+            .await
+            .expect("legacy file must load");
+        assert_eq!(cdr_plain.record.caller, record.caller);
+    }
+}
+
 }

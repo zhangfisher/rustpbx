@@ -176,6 +176,23 @@ pub fn merge_event_context(
         }
     };
     put(payload, "session_id", ctx.session_id.map(serde_json::Value::String));
+    // Control session of a split trunk re-entry (present only when the visit
+    // runs on a session distinct from its trusted business root).
+    put(
+        payload,
+        "routing_session_id",
+        ctx.routing_session_id.map(serde_json::Value::String),
+    );
+    put(
+        payload,
+        "consult_parent_session_id",
+        ctx.consult_parent_session_id.map(serde_json::Value::String),
+    );
+    put(
+        payload,
+        "consult_session_id",
+        ctx.consult_session_id.map(serde_json::Value::String),
+    );
     put(payload, "caller", ctx.caller.map(serde_json::Value::String));
     put(payload, "callee", ctx.callee.map(serde_json::Value::String));
     put(payload, "caller_name", ctx.caller_name.map(serde_json::Value::String));
@@ -649,6 +666,24 @@ pub struct CallHangup {
 }
 rwi_event!(CallHangup, "call_hangup", kind: lifecycle, fields: leg_id);
 
+/// Physical teardown of the agent leg whose business release belongs to the
+/// blind transfer (the BYE carried the committed release).
+#[derive(Serialize)]
+pub(crate) struct BlindTransferLegHangup {
+    #[serde(flatten)]
+    pub hangup: CallHangup,
+    pub blind_transfer_release: BlindTransferRelease,
+}
+
+impl RwiEventSpec for BlindTransferLegHangup {
+    const TYPE: &'static str = CallHangup::TYPE;
+    const KIND: EventKind = CallHangup::KIND;
+
+    fn call_id(&self) -> Option<&str> {
+        self.hangup.call_id()
+    }
+}
+
 /// A call leg was put on hold (re-INVITE with `sendonly`/`inactive`, or an
 /// explicit Hold command). Agent attribution (`agent_id` / `agent_name`) is
 /// injected via `EventCallContext` enrichment when a CC agent participates —
@@ -824,6 +859,169 @@ pub struct CallTransferred {
     pub transfer_source: Option<TransferSource>,
 }
 rwi_event!(CallTransferred, "call_transferred", kind: lifecycle | transfer, fields: transfer_target | transfer_source);
+
+/// The committed blind-transfer release, carried identically by every
+/// producer (the dispatcher's `call_transferred` and the transferor node's
+/// leg `call_hangup`) regardless of delivery order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BlindTransferRelease {
+    pub id: uuid::Uuid,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub root: String,
+    /// The enriched `call_transferred` payload fields needed to reconstruct
+    /// the release on the transferor's node.
+    pub event: serde_json::Value,
+}
+
+/// `call_transferred` carrying the committed blind release.
+#[derive(Serialize)]
+pub(crate) struct BlindTransferDispatched {
+    #[serde(flatten)]
+    pub transfer: CallTransferred,
+    pub blind_transfer_release: BlindTransferRelease,
+}
+
+impl RwiEventSpec for BlindTransferDispatched {
+    const TYPE: &'static str = CallTransferred::TYPE;
+    const KIND: EventKind = CallTransferred::KIND;
+
+    fn call_id(&self) -> Option<&str> {
+        self.transfer.call_id()
+    }
+}
+
+/// The retained agent now owns the customer conversation on this leg.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct CallTransferRetained {
+    pub call_id: String,
+    pub session_id: String,
+    pub leg_id: String,
+    pub leg_role: String,
+    pub agent_id: String,
+    pub direction: String,
+    pub retained_transfer: crate::rwi::proto::RetainedTransfer,
+    pub transfer_source: TransferSource,
+}
+rwi_event!(CallTransferRetained, "call_transfer_retained");
+
+/// The originating agent's dialog, whose provisional app answer can precede the consulted agent.
+#[derive(Serialize)]
+pub(crate) struct CallConsultationOrigin<'a> {
+    pub call_id: &'a str,
+    pub session_id: &'a str,
+    pub consult_session_id: &'a str,
+    pub consult_parent_session_id: &'a str,
+    pub leg_id: &'static str,
+    pub leg_role: &'static str,
+    pub direction: &'static str,
+    pub agent_id: &'a str,
+    pub consultation_stage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sip_headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hangup_by: Option<&'a str>,
+}
+
+impl RwiEventSpec for CallConsultationOrigin<'_> {
+    const TYPE: &'static str = "call_consultation_origin";
+    const KIND: EventKind = EventKind::EMPTY;
+
+    fn call_id(&self) -> Option<&str> {
+        Some(self.call_id)
+    }
+
+    /// The originating agent is the typed attribution the gateway's
+    /// recording-identity snapshot resolves (never a payload-key read).
+    fn event_meta(&self) -> EventMeta {
+        EventMeta {
+            agent_id: Some(self.agent_id.to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
+/// The dispatcher decided whether an original remote consultation leg
+/// continued in its attended-transfer room (`retained`) or closed.
+#[derive(Serialize)]
+pub(crate) struct CallConsultationOutcome<'a> {
+    pub call_id: &'a str,
+    pub session_id: &'a str,
+    pub consult_session_id: &'a str,
+    pub consult_parent_session_id: &'a str,
+    pub consultation_outcome: &'static str,
+    pub sip_headers: &'a std::collections::HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consultation_peer_dialog_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_transfer: Option<&'a crate::rwi::proto::RetainedTransfer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_source: Option<&'a TransferSource>,
+}
+
+impl RwiEventSpec for CallConsultationOutcome<'_> {
+    const TYPE: &'static str = "call_consultation_outcome";
+    const KIND: EventKind = EventKind::EMPTY;
+
+    fn call_id(&self) -> Option<&str> {
+        Some(self.call_id)
+    }
+}
+
+/// An answered SIP handoff that originated in a route-point jump (`_ivr_resume`).
+/// Shares the `call_transferred` wire type; `handoff_id` correlates the jump
+/// with the JumpIvr invocation that requested it.
+#[derive(Serialize)]
+pub(crate) struct IvrJumpTransferred<'a> {
+    #[serde(flatten)]
+    pub transfer: CallTransferred,
+    pub handoff_id: &'a str,
+}
+
+impl RwiEventSpec for IvrJumpTransferred<'_> {
+    const TYPE: &'static str = CallTransferred::TYPE;
+    const KIND: EventKind = CallTransferred::KIND;
+
+    fn call_id(&self) -> Option<&str> {
+        self.transfer.call_id()
+    }
+}
+
+/// Last answered SIP-trunk IVR jump, retained for the root hangup callback.
+/// An empty result means the call advertised the protocol and no correlated
+/// jump answered.
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct IvrJumpResult {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answered_at: String,
+}
+
+/// The root `call_hangup` enriched with the correlated IVR jump result, so
+/// upstream systems can reconcile the jump against the call's final state.
+#[derive(Serialize)]
+pub(crate) struct RootHangupWithIvrJump {
+    #[serde(flatten)]
+    pub hangup: CallHangup,
+    pub ivr_jump_result: IvrJumpResult,
+}
+
+impl RwiEventSpec for RootHangupWithIvrJump {
+    const TYPE: &'static str = CallHangup::TYPE;
+    const KIND: EventKind = CallHangup::KIND;
+
+    fn call_id(&self) -> Option<&str> {
+        self.hangup.call_id()
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CallTransferAccepted {
@@ -1052,8 +1250,28 @@ rwi_event!(CallBridged, "call_bridged", none);
 #[derive(Debug, Clone, Serialize)]
 pub struct ConferenceCreated {
     pub conf_id: String,
+    /// Root call id when the room is created for a specific call (e.g. the
+    /// client-side local 3-way merge synthesized from the
+    /// `consult-state=merged` marker). Without it `call_id()` is `None` and
+    /// `RwiGateway::send_to_owner` drops the event before any subscriber or
+    /// webhook sees it; the plain RWI `conference.create` command path keeps
+    /// it absent (broadcast, unenriched — historical wire shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Business actor of the room creation — the consultation originator
+    /// (chairman), not the consulted agent the synthesized session's meta
+    /// carries. The meta-level `agent_id` enrichment only fills absent keys,
+    /// so an explicit value here always wins (2026-12-02 vendor report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Main-call direction of the business fact. The synthesized session is
+    /// the outbound consult leg, so the meta-level `direction` enrichment
+    /// would report the consult's direction; the conference add belongs to
+    /// the main call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
-rwi_event!(ConferenceCreated, "conference_created", none);
+rwi_event!(ConferenceCreated, "conference_created", option: call_id);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueJoined {
@@ -1342,6 +1560,22 @@ rwi_event!(ConferenceError, "conference_error", none);
 pub struct ConferenceMemberJoined {
     pub conf_id: String,
     pub call_id: String,
+    /// Session-local leg identity + role snapshot for synthesized members
+    /// (client-side local 3-way merge). Absent on the RWI
+    /// `conference.add` command path (whole-call membership, historical
+    /// wire shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_role: Option<String>,
+    /// See [`ConferenceCreated::agent_id`] — the join is the chairman's
+    /// business action, so synthesized joins carry the chairman even when
+    /// the session meta attributes the call to the consulted agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// See [`ConferenceCreated::direction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
 rwi_event!(ConferenceMemberJoined, "conference_member_joined");
 
@@ -1349,6 +1583,20 @@ rwi_event!(ConferenceMemberJoined, "conference_member_joined");
 pub struct ConferenceMemberLeft {
     pub conf_id: String,
     pub call_id: String,
+    /// See [`ConferenceMemberJoined::leg_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_role: Option<String>,
+    /// Deletion attribution: the removed member's own agent identity when
+    /// the member is an agent, else the chairman (external third parties
+    /// have no agent identity — the decrease is recorded under the
+    /// chairman, 2026-12-02 vendor report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// See [`ConferenceCreated::direction`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
 rwi_event!(ConferenceMemberLeft, "conference_member_left");
 
@@ -2265,5 +2513,81 @@ mod tests {
     fn queue_overflow_joined_event_type() {
         assert_eq!(QueueOverflowJoined::TYPE, "queue_overflow_joined");
         assert_eq!(QueueLeft::TYPE, "queue_left");
+    }
+
+    /// The synthesized local-3-way family carries explicit `agent_id` /
+    /// `direction` attribution that must WIN over the meta-level
+    /// enrichment (the synthesized session's meta attributes the call to
+    /// the consulted agent with the consult's direction — 2026-12-02
+    /// vendor report). Absent fields must keep falling back to the meta.
+    #[test]
+    fn local_three_way_family_overrides_meta_enrichment() {
+        let ctx = EventCallContext {
+            session_id: Some("root-call".into()),
+            agent_id: Some("consulted-agent".into()),
+            direction: Some("outbound".into()),
+            consult_parent_session_id: Some("root-call".into()),
+            ..Default::default()
+        };
+
+        let created = to_flat_payload(
+            &ConferenceCreated {
+                conf_id: "consult-call-1".into(),
+                call_id: Some("call-1".into()),
+                agent_id: Some("chairman".into()),
+                direction: Some("inbound".into()),
+            },
+            Some(&ctx),
+        );
+        assert_eq!(created["agent_id"], "chairman", "explicit attribution wins");
+        assert_eq!(created["direction"], "inbound", "explicit direction wins");
+        assert_eq!(created["consult_parent_session_id"], "root-call");
+
+        let joined = to_flat_payload(
+            &ConferenceMemberJoined {
+                conf_id: "consult-call-1".into(),
+                call_id: "call-1".into(),
+                leg_id: Some("caller".into()),
+                leg_role: Some("caller".into()),
+                agent_id: Some("chairman".into()),
+                direction: Some("inbound".into()),
+            },
+            Some(&ctx),
+        );
+        assert_eq!(joined["agent_id"], "chairman");
+        assert_eq!(joined["direction"], "inbound");
+
+        // Deletion attribution: the removed member's own agent identity.
+        let left = to_flat_payload(
+            &ConferenceMemberLeft {
+                conf_id: "consult-call-1".into(),
+                call_id: "call-1".into(),
+                leg_id: Some("consult-x".into()),
+                leg_role: Some("agent".into()),
+                agent_id: Some("consulted-agent".into()),
+                direction: Some("inbound".into()),
+            },
+            Some(&ctx),
+        );
+        assert_eq!(
+            left["agent_id"], "consulted-agent",
+            "the removed member's agent identity wins over the chairman"
+        );
+
+        // Unresolvable attribution stays absent from the wire payload so the
+        // meta-level enrichment keeps filling it (today's face).
+        let bare = to_flat_payload(
+            &ConferenceMemberJoined {
+                conf_id: "consult-call-1".into(),
+                call_id: "call-1".into(),
+                leg_id: Some("caller".into()),
+                leg_role: Some("caller".into()),
+                agent_id: None,
+                direction: None,
+            },
+            Some(&ctx),
+        );
+        assert_eq!(bare["agent_id"], "consulted-agent", "enrichment fills absent keys");
+        assert_eq!(bare["direction"], "outbound", "enrichment fills absent keys");
     }
 }

@@ -22,29 +22,41 @@ static INSTANCE_ID: Mutex<Option<String>> = Mutex::new(None);
 /// "node" fields.
 ///
 /// Resolution order (first match wins):
-/// 1. `instance_id` in config.toml — explicit operator override;
+/// 1. `RUSTPBX_INSTANCE_ID` env or `instance_id` in config.toml — explicit
+///    operator override (env wins: the deployment knob beats the file);
 /// 2. the `[cluster].peers` entry that IS this node, matched against the
 ///    host's interface IPs — yields `"addr:sip_port"`, the same string other
 ///    peers see in `cluster_self_addr` and `"node"` fields;
-/// 3. the system hostname;
+/// 3. the system hostname (`HOSTNAME`/`HOST` env first, then the kernel);
 /// 4. `"unknown"`.
 pub fn init_instance_identity(config: &Config) {
     let mut guard = INSTANCE_ID.lock().unwrap();
     if guard.is_some() {
         return;
     }
-    let configured = config
-        .instance_id
-        .as_deref()
-        .map(str::trim)
+    // Env reads stay at the call sites so tests can exercise every branch
+    // without touching (and racing over) process env.
+    let env_override = std::env::var("RUSTPBX_INSTANCE_ID")
+        .ok()
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .or_else(|| {
+            config
+                .instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let hostname_env = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("HOST"))
+        .ok()
+        .filter(|h| !h.is_empty());
     // The system hostname is resolved inside `resolve_identity_from_parts`
     // when no explicit override applies.
     *guard = Some(resolve_identity_from_parts(
-        configured,
+        env_override,
         config.cluster.as_ref(),
-        None,
+        hostname_env,
         config.proxy.udp_port,
         &local_ips(),
     ));
@@ -60,8 +72,15 @@ pub fn instance_id() -> String {
         .get_or_insert_with(|| {
             // No config at hand (single-node processes, tests): skip the
             // configured override and the [cluster].peers self-match, and
-            // fall through to the system hostname.
-            resolve_identity_from_parts(None, None, None, None, &local_ips())
+            // fall through to the env/hostname chain.
+            let env_override = std::env::var("RUSTPBX_INSTANCE_ID")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let hostname_env = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("HOST"))
+                .ok()
+                .filter(|h| !h.is_empty());
+            resolve_identity_from_parts(env_override, None, hostname_env, None, &local_ips())
         })
         .clone()
 }
@@ -323,13 +342,20 @@ where
     T: std::future::Future + Send + 'static,
     T::Output: Send + 'static,
 {
+    use tracing::Instrument;
     let location = std::panic::Location::caller();
     let loc = format!("{}:{}", location.file(), location.line());
     let _guard = TaskGuard::new(loc);
-    tokio::spawn(async move {
-        let _guard = _guard;
-        future.await
-    })
+    // Child tasks inherit the spawning task's correlation span (native
+    // log contract) — a no-op wrapper when no span is current.
+    let span = tracing::Span::current();
+    tokio::spawn(
+        async move {
+            let _guard = _guard;
+            future.await
+        }
+        .instrument(span),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -338,14 +364,11 @@ where
 // calls should go through media_spawn() so they land on the media runtime
 // instead of the SIP runtime, preventing RTP load from starving SIP timers.
 // ---------------------------------------------------------------------------
-static MEDIA_RUNTIME: OnceLock<Handle> = OnceLock::new();
-/// Atomically set the global media runtime handle.  Must be called exactly
-/// once at startup, before any media task is spawned.
-pub fn set_media_runtime(handle: Handle) {
-    MEDIA_RUNTIME
-        .set(handle)
-        .expect("set_media_runtime called more than once");
-}
+// The cell lives in the media crate (rustpbx_media::runtime) so the media
+// constructors can bind rustrtc's peer tasks to the same runtime the builder
+// installs here; re-exported under the historical names.
+pub use rustpbx_media::runtime::{media_runtime_handle, set_media_runtime};
+use rustpbx_media::runtime::configured as media_runtime_configured;
 
 /// Spawn a future onto the dedicated media runtime.  Falls back to the
 /// ambient tokio runtime if the media runtime has not been initialised
@@ -356,19 +379,27 @@ where
     T: std::future::Future + Send + 'static,
     T::Output: Send + 'static,
 {
+    use tracing::Instrument;
     let location = std::panic::Location::caller();
     let loc = format!("{}:{}", location.file(), location.line());
     let _guard = TaskGuard::new(loc);
-    if let Some(handle) = MEDIA_RUNTIME.get() {
-        handle.spawn(async move {
-            let _guard = _guard;
-            future.await
-        })
+    let span = tracing::Span::current();
+    if let Some(handle) = media_runtime_configured() {
+        handle.spawn(
+            async move {
+                let _guard = _guard;
+                future.await
+            }
+            .instrument(span),
+        )
     } else {
-        tokio::spawn(async move {
-            let _guard = _guard;
-            future.await
-        })
+        tokio::spawn(
+            async move {
+                let _guard = _guard;
+                future.await
+            }
+            .instrument(span),
+        )
     }
 }
 
@@ -383,7 +414,7 @@ where
 pub fn media_enter() -> Option<tokio::runtime::EnterGuard<'static>> {
     // SAFETY: OnceLock::get() returns &Handle with the lifetime of the
     // OnceLock, which is 'static because MEDIA_RUNTIME is a static.
-    MEDIA_RUNTIME.get().map(|h| h.enter())
+    media_runtime_configured().map(|h| h.enter())
 }
 
 // ---------------------------------------------------------------------------
@@ -458,7 +489,7 @@ pub fn tokio_runtime_metrics() -> serde_json::Value {
     }
 
     // Media runtime (if configured separately)
-    if let Some(handle) = MEDIA_RUNTIME.get() {
+    if let Some(handle) = media_runtime_configured() {
         collect_metrics("media", &handle.metrics());
     }
 

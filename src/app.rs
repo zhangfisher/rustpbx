@@ -37,7 +37,6 @@ use sea_orm::DatabaseConnection;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::{
-    path::Path,
     sync::atomic::{AtomicBool, AtomicU64},
     time::Duration,
 };
@@ -70,6 +69,10 @@ pub struct CoreContext {
     /// console for on-demand presigned download URLs. Resolves to no storage
     /// outside S3 mode (or when unconfigured).
     pub sipflow_upload: Option<Arc<SipFlowUploadRuntime>>,
+    /// Field cipher runtime (`[cipher.http]`, or builder-injected).
+    /// Reloadable: config reloads swap targets; long-lived consumers keep
+    /// their `Arc`s.
+    pub cipher: rustpbx_crypto::CipherRuntime,
     pub rwi_auth: Option<crate::rwi::RwiAuthRef>,
     pub rwi_gateway: Option<crate::rwi::RwiGatewayRef>,
     pub rwi_call_registry: Option<Arc<ActiveProxyCallRegistry>>,
@@ -129,9 +132,20 @@ pub struct AppStateBuilder {
     /// Rolling handover runtime (see `AppStateInner.rolling`).
     pub rolling: Option<Arc<crate::rolling::RollingRuntime>>,
     pub extra_addons: Arc<Vec<Arc<dyn crate::addons::Addon>>>,
+    /// Embedder-provided cipher handles. When absent, the runtime builds the
+    /// built-in HTTP handles from `[cipher.http]` (absent section → identity).
+    /// Injected handles are never touched by config reloads.
+    pub cipher: Option<rustpbx_crypto::CipherHandles>,
 }
 
 impl AppStateInner {
+    /// Swap the cipher targets after a config reload. Long-lived consumers
+    /// (call record manager, savers) hold the same reloadable `Arc`s and see
+    /// the new targets without any rebuild.
+    pub fn update_cipher(&self, handles: rustpbx_crypto::CipherHandles) {
+        self.core.cipher.swap(handles);
+    }
+
     /// Update the cluster config in-memory (used after save to enable backfill on refresh).
     pub fn update_cluster_config(&self, config: Option<ClusterConfig>) {
         *self.cluster_config.write().unwrap() = config;
@@ -205,23 +219,27 @@ impl AppStateInner {
 
     pub fn get_recorder_file(&self, session_id: &str) -> String {
         let sanitized_id = crate::utils::sanitize_id(session_id);
-        let recorder_root = self.config().recorder_path();
-        let root = Path::new(&recorder_root);
-        if !root.exists() {
-            match std::fs::create_dir_all(root) {
+        let dir = self
+            .config()
+            .recording
+            .as_ref()
+            .map(|policy| policy.recording_output_dir(chrono::Utc::now()))
+            .unwrap_or_else(|| std::path::PathBuf::from(self.config().recorder_path()));
+        if !dir.exists() {
+            match std::fs::create_dir_all(&dir) {
                 Ok(_) => {
-                    info!("created recorder root: {}", root.to_string_lossy());
+                    info!("created recorder dir: {}", dir.to_string_lossy());
                 }
                 Err(e) => {
                     warn!(
-                        "Failed to create recorder root: {} {}",
+                        "Failed to create recorder dir: {} {}",
                         e,
-                        root.to_string_lossy()
+                        dir.to_string_lossy()
                     );
                 }
             }
         }
-        let mut recorder_file = root.join(sanitized_id);
+        let mut recorder_file = dir.join(sanitized_id);
         recorder_file.set_extension("wav");
         recorder_file.to_string_lossy().to_string()
     }
@@ -247,11 +265,20 @@ impl AppStateBuilder {
             no_http_bind: false,
             rolling: None,
             extra_addons: Arc::new(Vec::new()),
+            cipher: None,
         }
     }
 
     pub fn with_extra_addons(mut self, extra: Arc<Vec<Arc<dyn crate::addons::Addon>>>) -> Self {
         self.extra_addons = extra;
+        self
+    }
+
+    /// Inject custom [`rustpbx_crypto::FieldCipher`] implementations. The
+    /// runtime reload flow never replaces injected handles; the embedder
+    /// drives them via [`AppStateInner::update_cipher`].
+    pub fn with_cipher(mut self, cipher: rustpbx_crypto::CipherHandles) -> Self {
+        self.cipher = Some(cipher);
         self
     }
 
@@ -300,6 +327,14 @@ impl AppStateBuilder {
 
     pub async fn build(self) -> Result<AppState> {
         let config: Arc<Config> = Arc::new(self.config.unwrap_or_default());
+        // Cipher resolution: embedder injection wins; otherwise the built-in
+        // HTTP backend from `[cipher.http]`; absent section → identity.
+        let cipher = rustpbx_crypto::CipherRuntime::new(match self.cipher {
+            Some(handles) => handles,
+            None => rustpbx_crypto::build_from_config(
+                config.cipher.as_ref().and_then(|c| c.http.as_ref()),
+            )?,
+        });
         let http_client = crate::http_util::build_keepalive_client(None, None)?;
         let storage_config = config.storage.clone().unwrap_or_default();
         let storage = crate::storage::Storage::new(&storage_config)?;
@@ -370,6 +405,7 @@ impl AppStateBuilder {
             };
 
         let mut callrecord_stats = None;
+        let mut callrecord_overflow = None;
         let mut callrecord_manager = None;
         let mut recording_upload_manager: Option<RecordingUploadManager> = None;
         let mut recording_retry_policy: Option<crate::config::RecordingPolicy> = None;
@@ -395,7 +431,8 @@ impl AppStateBuilder {
             let mut builder = CallRecordManagerBuilder::new()
                 .with_cancel_token(token.child_token())
                 .with_main_db(db_conn.clone())
-                .with_pool_config(config.database_pool.clone());
+                .with_pool_config(config.database_pool.clone())
+                .with_cipher(cipher.cdr.clone());
 
             match config.callrecord.as_ref() {
                 Some(cr) => {
@@ -469,6 +506,9 @@ impl AppStateBuilder {
             for hook in addon_registry.get_call_record_hooks(&config, &db_conn) {
                 builder = builder.with_hook(hook);
             }
+            if let Some(handler) = addon_registry.get_call_record_overflow_handler(&config) {
+                builder = builder.with_overflow_handler(handler);
+            }
 
             // Core hook maintaining the lifetime call counters read by
             // `/ami/v1/health`, the stats log and the `total_calls`
@@ -480,6 +520,7 @@ impl AppStateBuilder {
 
             let manager = builder.build().await?;
             let sender = manager.sender.clone();
+            callrecord_overflow = manager.overflow.clone();
             callrecord_stats = Some(manager.stats.clone());
             callrecord_manager = Some(manager);
             Some(sender)
@@ -511,6 +552,7 @@ impl AppStateBuilder {
             rwi_auth: crate::rwi::create_rwi_auth(&config),
             rwi_gateway: rwi_gateway.clone(),
             rwi_call_registry: None,
+            cipher: cipher.clone(),
         });
 
         let sip_server = match self.proxy_builder {
@@ -580,6 +622,7 @@ impl AppStateBuilder {
                     .with_rolling(self.rolling.clone())
                     .with_cancel_token(core.token.child_token())
                     .with_callrecord_sender(core.callrecord_sender.clone())
+                    .with_callrecord_overflow(callrecord_overflow.clone())
                     .with_rtp_config(config.rtp_config())
                     .with_sip_contact_config(config.sip_contact_config())
                     .with_network_profiles(
@@ -689,6 +732,7 @@ impl AppStateBuilder {
                 rwi_auth: core.rwi_auth.clone(),
                 rwi_gateway: core.rwi_gateway.clone(),
                 rwi_call_registry: Some(registry),
+                cipher: core.cipher.clone(),
             });
         }
 
@@ -1133,6 +1177,7 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
     // loops (the predecessor closes its own via the shared close token).
     if let Some(ref rolling) = rolling {
         rolling.mark_bound();
+        rolling.spawn_stream_listener_repair(&state);
     }
 
     // Check for HTTPS config
@@ -1224,17 +1269,14 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
                 // connections (WS clients stay served).
                 crate::rolling::run_public_http_listener(l, http_router, None, http_task_close)
                     .await;
-            } else if let Err(e) = axum::serve(
-                l,
-                http_router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            {
-                tracing::error!("HTTP server error: {}", e);
+                Ok(())
+            } else {
+                axum::serve(l, http_router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
             }
         } else {
             // worker mode: HTTP arrives via master-forwarded fds
-            std::future::pending::<()>().await;
+            std::future::pending::<std::io::Result<()>>().await
         }
     };
 
@@ -1312,9 +1354,38 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
             }
         }
     } else {
+        // ── HTTP/SIP isolation (0.5.1 hotfix, incident 2026-11-26) ──────────
+        // The inline serve future is polled inside this select! task: a
+        // sibling future blocking inside poll stalls the whole task and the
+        // HTTP accept loop stops forever — no panic, no error, the listener
+        // just stops accepting (taking down console/API AND SIP-over-WS
+        // together; upstream incident: accept backlog full at 63/128 while
+        // UDP SIP, media and queue ticks kept running). Run the accept loop
+        // on its own task so it is always polled by a free runtime worker,
+        // no matter what the SIP future does. Completion is reported through
+        // a oneshot; a task that dies without reporting (panic/abort) fails
+        // hard so the supervisor restarts the node instead of quietly
+        // serving SIP without console/API forever.
+        let (http_done_tx, http_done_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+        let http_join = tokio::spawn(async move {
+            let result = http_task.await;
+            let _ = http_done_tx.send(result);
+        });
         select! {
-            _ = http_task => {
-                info!("Server shut down gracefully");
+            http_result = async { http_done_rx.await } => {
+                match http_result {
+                    Ok(Ok(_)) => info!("Server shut down gracefully"),
+                    Ok(Err(e)) => {
+                        tracing::error!("Server error: {}", e);
+                        return Err(anyhow::anyhow!("Server error: {}", e));
+                    }
+                    // The isolated task ended without reporting (panic or
+                    // abort): fail hard so the supervisor restarts the node.
+                    Err(_) => {
+                        tracing::error!("HTTP serve task ended without reporting (panic?)");
+                        return Err(anyhow::anyhow!("HTTP serve task ended without reporting"));
+                    }
+                }
             }
             https_result = https_result_task => {
                 match https_result {
@@ -1333,6 +1404,39 @@ pub async fn run(state: AppState, mut router: Router) -> Result<()> {
             _ = token.cancelled() => {
                 info!("Application shutting down due to cancellation");
             }
+        }
+
+        // Isolation cleanup: when a non-HTTP branch won the select (SIP
+        // error or cancellation), stop the HTTP serve task explicitly — the
+        // pre-isolation code achieved this by dropping the serve future
+        // inside select!, which closed the listener. abort() reclaims the
+        // listener before addon drain.
+        http_join.abort();
+    }
+
+    // Release the SIP listeners: the token cancellation stops the UDP serve
+    // loops, but the endpoint's transport table still holds each listener
+    // connection, so the OS sockets stay bound until that table drops them.
+    // A same-process rebuild (`/ami/v1/reload/app` → builder port-wait →
+    // rebuild) would otherwise burn its whole retry budget against the dead
+    // generation's listener and exit rc=1 (supervisor-cascade failure).
+    // rsipstack has no server-wide close; dropping the listeners here is the
+    // release path. (Stream listeners cannot be force-closed — their
+    // TcpListenerConnection::close is a no-op upstream — but UDP is the port
+    // the rebuild races on, and the process exits after a final drain.)
+    {
+        let transport_layer = &state.sip_server().inner.endpoint.inner.transport_layer;
+        for addr in transport_layer.get_listen_addrs() {
+            transport_layer.del_transport(&addr);
+            info!(%addr, "sip listener released for shutdown/reload");
+        }
+        // The per-peer connection cache holds further clones of the same
+        // listener socket (one entry per remote peer seen on it) — with any
+        // call traffic in the generation, dropping the listeners alone
+        // leaves the OS socket bound and the rebuild still fails its bind.
+        #[allow(deprecated)] // address-scoped removal is exactly what we want on shutdown
+        for addr in transport_layer.get_addrs() {
+            transport_layer.del_connection(&addr);
         }
     }
 
@@ -1396,6 +1500,20 @@ async fn phone_config_handler(State(state): State<AppState>) -> impl IntoRespons
 }
 
 pub fn create_router(state: AppState) -> Router {
+    create_router_with_access_log(state, None)
+}
+
+/// Assemble the router with an embedder-supplied access-log renderer: when
+/// `Some`, the access middleware records entry/exit facts and hands them to
+/// the renderer (which decides the lines — entry/exit records, seconds,
+/// route templates, its own style). `None` keeps the legacy single-line
+/// access log byte-for-byte. The template capture middleware is only
+/// layered when a renderer is configured; the renderer instance itself is
+/// captured at build time — no statics.
+pub fn create_router_with_access_log(
+    state: AppState,
+    renderer: Option<Arc<dyn crate::handler::middleware::access_log::HttpLogRenderer>>,
+) -> Router {
     let mut router = Router::new();
 
     // Serve static files: run directory first, then this crate's own static/
@@ -1550,10 +1668,33 @@ pub fn create_router(state: AppState) -> Router {
 
     let access_log_skip_paths = Arc::new(state.config().http_access_skip_paths.clone());
 
+    // Embedder-configured access-log renderer: capture the matched route
+    // template (route_layer — runs after routing where MatchedPath exists)
+    // and inject the renderer as a request extension (outermost, so it is
+    // visible to the access middleware before the handler runs). Without a
+    // renderer neither is layered — legacy behavior untouched.
+    if renderer.is_some() {
+        router = router.route_layer(middleware::from_fn(
+            crate::handler::middleware::access_log::capture_route_template,
+        ));
+    }
+
     router = router.layer(middleware::from_fn_with_state(
         access_log_skip_paths,
         crate::handler::middleware::request_log::log_requests,
     ));
+
+    if let Some(renderer) = renderer {
+        router = router.layer(middleware::from_fn(move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            let renderer = renderer.clone();
+            async move {
+                req.extensions_mut().insert(
+                    crate::handler::middleware::access_log::AccessLogRenderer(renderer),
+                );
+                next.run(req).await
+            }
+        }));
+    }
 
     if state.config().http_gzip {
         router = router.layer(CompressionLayer::new().gzip(true));

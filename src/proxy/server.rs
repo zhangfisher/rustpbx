@@ -9,7 +9,7 @@ use crate::{
     auto_external_ip,
     call::{MediaConfig, TransactionCookie, policy::FrequencyLimiter},
     callrecord::{
-        CallRecordSender,
+        CallRecordOverflowHandler, CallRecordSender,
         sipflow::{SipFlow, SipFlowBuilder},
     },
     config::{
@@ -91,6 +91,7 @@ pub struct SipServerInner {
     >,
     pub locator: Arc<Box<dyn Locator>>,
     pub callrecord_sender: Option<CallRecordSender>,
+    pub callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     pub endpoint: Endpoint,
     /// Startup-only snapshot of this node's listener addresses (host
     /// pre-formatted, port as `u16`), captured after every transport is bound
@@ -111,6 +112,16 @@ pub struct SipServerInner {
     pub recording_policy: Arc<arc_swap::ArcSwap<Option<RecordingPolicy>>>,
     pub sip_flow: Option<SipFlow>,
     pub active_call_registry: Arc<ActiveProxyCallRegistry>,
+    /// Relayed REFER (REFER-Replaces chain) replacements still awaited:
+    /// keyed by the REPLACED dialog's bare Call-ID, armed when the REFER is
+    /// relayed to the transferee UA and consumed when the replacement
+    /// INVITE(Replaces) arrives. A final 2xx NOTIFY whose entry is still
+    /// present means the UA reported success WITHOUT the replacement ever
+    /// materializing here (observed: sipbot accepts the REFER and NOTIFYs
+    /// 200 vacuously) — the transfer must fall back to the transfer room
+    /// instead of tearing down both original dialogs and killing the media.
+    pub(crate) relayed_refer_replacements:
+        parking_lot::Mutex<HashMap<String, std::time::Instant>>,
     pub frequency_limiter: Option<Arc<dyn FrequencyLimiter>>,
     pub call_record_hooks: Arc<Vec<Box<dyn crate::callrecord::CallRecordHook>>>,
     pub runnings_tx: Arc<AtomicUsize>,
@@ -206,6 +217,7 @@ pub struct SipServerBuilder {
     module_fns: HashMap<String, FnCreateProxyModule>,
     locator: Option<Box<dyn Locator>>,
     callrecord_sender: Option<CallRecordSender>,
+    callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     message_inspectors: Vec<Box<dyn MessageInspector>>,
     dialplan_inspectors: Vec<Arc<crate::proxy::routing::inspector_stack::OrderedDialplanInspector>>,
     create_route_invites: Vec<FnCreateRouteInvite>,
@@ -273,6 +285,7 @@ impl SipServerBuilder {
             module_fns: HashMap::new(),
             locator: None,
             callrecord_sender: None,
+            callrecord_overflow: None,
             message_inspectors: Vec::new(),
             dialplan_inspectors: Vec::new(),
             create_route_invites: Vec::new(),
@@ -439,6 +452,14 @@ impl SipServerBuilder {
 
     pub fn with_callrecord_sender(mut self, callrecord_sender: Option<CallRecordSender>) -> Self {
         self.callrecord_sender = callrecord_sender;
+        self
+    }
+
+    pub fn with_callrecord_overflow(
+        mut self,
+        callrecord_overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
+    ) -> Self {
+        self.callrecord_overflow = callrecord_overflow;
         self
     }
 
@@ -820,15 +841,49 @@ impl SipServerBuilder {
                     )
                     .await?
                 } else {
-                    let udp_conn = UdpConnection::create_connection(
+                    // Bind ourselves and attach: the decorator normalizes
+                    // scheme-less Request-URIs on the recv path (0.5.1's
+                    // rsipstack 0.7 parsed them leniently; rsipstack 0.8
+                    // drops them, starving legacy soft clients).
+                    let std_socket = rsipstack::platform::net::socket_for(
                         local_addr,
+                        socket2::Type::DGRAM,
+                        socket2::Protocol::UDP,
+                    )
+                    .map_err(|e| {
+                        anyhow!("Failed to create UDP socket {}: {}", local_addr, e)
+                    })?;
+                    std_socket
+                        .set_nonblocking(true)
+                        .map_err(|e| anyhow!("UDP socket {}: {}", local_addr, e))?;
+                    std_socket
+                        .bind(&local_addr.into())
+                        .map_err(|e| anyhow!("Failed to bind UDP {}: {}", local_addr, e))?;
+                    let tokio_socket =
+                        tokio::net::UdpSocket::from_std(std_socket.into())?;
+                    let conn: std::sync::Arc<
+                        dyn rsipstack::platform::net::UdpSocket,
+                    > = std::sync::Arc::new(
+                        crate::proxy::scheme_lenient_udp::SchemeLenientUdpSocket::new(
+                            std::sync::Arc::new(tokio_socket),
+                        ),
+                    );
+                    let inner = rsipstack::transport::udp::UdpInner {
+                        conn,
+                        addr: rsipstack::transport::SipAddr {
+                            r#type: Some(Transport::Udp),
+                            addr: rsipstack::transport::SipConnection::resolve_bind_address(
+                                local_addr,
+                            )
+                            .into(),
+                        },
+                    };
+                    let udp_conn = UdpConnection::attach(
+                        inner,
                         external_addr,
                         Some(cancel_token.child_token()),
                     )
-                    .await
-                    .map_err(|e| {
-                        anyhow!("Failed to create proxy UDP connection {} {}", local_addr, e)
-                    })?;
+                    .await;
                     let conn: SipConnection = udp_conn.into();
                     info!("start proxy, udp port: {}", udp_port);
                     conn
@@ -949,8 +1004,22 @@ impl SipServerBuilder {
                     WebSocketListenerConnection::new(local_addr.into(), external_addr, false)
                         .await
                         .map_err(|e| anyhow!("Failed to create WS connection: {}", e))?;
+                // Give the listener its own cancel token: the rolling handover
+                // cancels stream listeners via SipConnection::cancel_token()
+                // so the ws_port socket is released at handover (before this,
+                // the WS listener socket stayed held until process exit and
+                // the successor could not bind during the handover window).
+                ws_conn
+                    .inner
+                    .cancel_token
+                    .set(tokio_util::sync::CancellationToken::new())
+                    .ok();
                 info!("start proxy, ws port: {}", ws_conn.get_addr());
-                transport_layer.add_transport(ws_conn.into());
+                let conn: SipConnection = ws_conn.into();
+                if self.rolling.is_some() {
+                    bound_transports.push(conn.clone());
+                }
+                transport_layer.add_transport(conn);
                 local_addrs.insert(local_addr);
             }
         }
@@ -1065,6 +1134,10 @@ impl SipServerBuilder {
             tx
         });
         let locator_event_lock = Arc::new(tokio::sync::Mutex::new(()));
+        // Attached to the endpoint right after it is built; until then every
+        // liveness query answers "unknown" and callers keep the time-grace
+        // behavior.
+        let mut stream_liveness = crate::proxy::locator::StreamBindingLiveness::detached();
         // Let the backend report bindings it removes on its own (e.g. expired
         // rows pruned during `lookup`) as LocatorEvent::Offline.
         locator.set_event_sender(Some(locator_events.clone()));
@@ -1114,6 +1187,7 @@ impl SipServerBuilder {
             locator.clone(),
             locator_events.clone(),
             locator_event_lock.clone(),
+            stream_liveness.clone(),
         );
         // Rolling: the successor must relay in-dialog datagrams belonging to
         // the predecessor's live calls BEFORE a local transaction exists.
@@ -1133,6 +1207,11 @@ impl SipServerBuilder {
             .with_transport_inspector(transport_inspector);
 
         let endpoint = endpoint_builder.build();
+        // The endpoint now owns the connection table the liveness oracle
+        // reads; from here on transport-close handling and the registrar's
+        // remaining-binding judgment can tell a dead connection from a
+        // freshly renewed one without the time-grace guesswork.
+        stream_liveness.attach(endpoint.inner.clone());
 
         let mut call_router = self.call_router;
         if call_router.is_none()
@@ -1349,6 +1428,7 @@ impl SipServerBuilder {
             call_router,
             locator: locator.clone(),
             callrecord_sender: self.callrecord_sender,
+            callrecord_overflow: self.callrecord_overflow,
             endpoint,
             local_listen_addrs: endpoint_local_addrs
                 .iter()
@@ -1369,6 +1449,7 @@ impl SipServerBuilder {
             }),
             sip_flow,
             active_call_registry,
+            relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
             frequency_limiter: self.frequency_limiter,
             call_record_hooks: Arc::new(self.call_record_hooks),
             runnings_tx: Arc::new(AtomicUsize::new(0)),
@@ -1669,18 +1750,19 @@ impl SipServer {
                 continue;
             }
             // Graceful shutdown (drain): while draining, reject ALL
-            // out-of-dialog requests (new INVITE / SUBSCRIBE / OPTIONS / ...)
+            // out-of-dialog requests (new INVITE / SUBSCRIBE / ...)
             // so no new calls are accepted. In-dialog requests (To-tag
             // present, e.g. BYE / re-INVITE / ACK) keep flowing so active
             // calls can finish cleanly. Health probes answer 500 to signal
             // the draining state to the load balancer.
             //
-            // REGISTER is exempt — but ONLY in master/worker mode: a
-            // registration refresh is not a new call, and refusing it would
-            // let bindings expire while this generation is still draining
-            // (hours on a long call) — the cross-gen relay resolves
-            // dispatches through those bindings. Standalone keeps the
-            // historical reject-everything drain behavior.
+            // REGISTER is exempt in ALL modes: a registration refresh is
+            // not a new call, and refusing it during a rolling handover
+            // strands every WebSocket agent — their periodic re-registers
+            // land on the draining generation (flow affinity), get 503'd,
+            // and the agent is offline until the successor takes over and
+            // they reconnect (dev-1 2026-12-09 10:49:58: REGISTER 503'd
+            // mid-window on the xwork UA).
             if crate::shutdown::is_draining() {
                 let to_tag = tx
                     .original
@@ -1688,7 +1770,7 @@ impl SipServer {
                     .and_then(|to| to.tag())
                     .ok()
                     .flatten();
-                if to_tag.is_none() {
+                if to_tag.is_none() && tx.original.method != rsipstack::sip::Method::Register {
                     let code = if tx.original.method == rsipstack::sip::Method::Options {
                         rsipstack::sip::StatusCode::ServerInternalError
                     } else {

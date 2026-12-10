@@ -167,6 +167,17 @@ pub enum CallCommand {
         request: crate::call::app::QueueDiagnosticRequest,
     },
 
+    /// Internal self-command: the retained-commit UPDATE the session sent to
+    /// the registration node came back refused (any failed
+    /// `accept_attended_commit` gate → 409/481). The actor closes the
+    /// retained outcome promise it kept when reporting (the consumer of the
+    /// `retained` outcome would otherwise wait for the never-armed handoff
+    /// fact until the session ends). Never serialized onto the wire.
+    #[serde(skip)]
+    RetainedCommitRejected {
+        leg: crate::call::domain::LegId,
+    },
+
     /// Recovery-only origination, revalidated by the session when actually executed.
     #[serde(skip)]
     QueueRecoveryDial {
@@ -668,11 +679,15 @@ pub enum CallCommand {
     },
 
     /// The shared room ended; its owning session must hang up the participant.
-    /// REFER-Replaces chain: mark the REPLACED (consult) session so its end
-    /// suppresses the CDR row — the replacement session inherits the root
-    /// session id and carries the transferred call's record.
+    /// REFER-Replaces chain: the REPLACED (consult) session hands its frozen
+    /// recording segments and record identity to the replacement session
+    /// through the handoff channel, then suppresses its own CDR row. A
+    /// failed/closed receiver keeps the old record authoritative.
     #[serde(skip)]
-    SuppressCallRecord,
+    SuppressCallRecord {
+        recordings: crate::call::RecordingHandoff,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
 
     /// REFER-Replaces chain: the relayed replacement never reached a final
     /// REFER NOTIFY within the watchdog window. The session releases the
@@ -703,7 +718,18 @@ pub enum CallCommand {
     },
 
     #[serde(skip)]
-    ConferenceEnded { conference_id: String },
+    ConferenceEnded {
+        conference_id: String,
+        /// Whether the room ended because the attended transfer committed
+        /// (owner kept the room alive to the talk edge / explicit teardown).
+        /// `false` on an uncommitted end: the owning session rolls the room
+        /// back and restores the customer to their held pre-transfer state.
+        transfer_committed: bool,
+        /// An attended transfer carries the departing owner's terminal
+        /// reason onto the surviving leg (e.g. the inbound caller's BYE);
+        /// `None` for ordinary SIP rooms, which have their own lifecycle.
+        hangup_reason: Option<crate::callrecord::CallRecordHangupReason>,
+    },
 
     /// Ask the owning session to attach the peer of an established SIP dialog.
     #[serde(skip)]
@@ -721,7 +747,28 @@ pub enum CallCommand {
     BindTransferPartner {
         cmd_tx: CallCommandTx,
         partner_session: String,
+        root_session_id: String,
+        direction: crate::call::DialDirection,
+        /// The transferor's agent identity (when the REFER rode an agent's
+        /// dialog) — the departing seat named on `call_transfer_retained`.
+        transferor_agent: Option<String>,
+        /// The original parties captured by the dispatching node, carried to
+        /// the retained participant's registration node.
+        original_parties: Option<crate::rwi::RootCallInfo>,
         their_leg: LegId,
+        /// Resolves once the owner session has bound its side (Ok) or can
+        /// no longer accept the binding (Err). The REFER waits on this —
+        /// the local room binding completes it; peer delivery of the commit
+        /// UPDATE runs on its own afterwards.
+        completion: Option<oneshot::Sender<Result<(), String>>>,
+        /// Whether THIS (the receiving) session's room leg is the retained
+        /// (consult target) leg. Decided by the sender, which knows which
+        /// dialog the REFER rode and which session is the consult session.
+        /// `false`: the receiver only binds the cross-session hold path and
+        /// the commit duty runs in the session that holds the retained leg
+        /// (production 2026-11-26: the commit rode the binding blindly and
+        /// died on the customer-side leg).
+        execute_commit: bool,
     },
 
     /// Join the caller leg into a conference room, waiting for the leg to be

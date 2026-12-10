@@ -9,6 +9,9 @@ use std::sync::Arc;
 /// there is no cross-session root propagation.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RootCallInfo {
+    /// Control session that owns the IVR/queue visit of a split trunk reentry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +32,15 @@ pub struct RootCallInfo {
 pub struct EventCallContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Control session that owns the IVR/queue visit of a split trunk
+    /// re-entry (present only for a trusted split re-entry or its peer
+    /// dispatch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +91,17 @@ pub struct EventCallContext {
 /// Type alias for RWI event sender (used by the cc addon's agent event fanout).
 pub type RwiEventTx = tokio::sync::mpsc::UnboundedSender<RwiEvent>;
 
+/// Identifies the original customer call after the consultation target takes it over.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RetainedTransfer {
+    pub root_session_id: String,
+    pub direction: String,
+    pub agent_id: String,
+    /// The original parties (display names) captured by the dispatching node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<RootCallInfo>,
+}
+
 pub use crate::rwi::event::RwiEvent;
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -93,6 +116,13 @@ pub struct CallMeta {
     /// (inbound root Call-ID, generated root for originates, inherited by
     /// transfer/consult children). See `call::uui`.
     pub session_id: Option<String>,
+    /// Present only for a trusted split trunk re-entry or its peer dispatch.
+    pub routing_session_id: Option<String>,
+    /// Verified business parent of a device-dialed consultation (see
+    /// `proxy_call::call_meta::CallMeta`).
+    pub consult_parent_session_id: Option<String>,
+    /// Originator's consultation ID for business events on the receiving node.
+    pub consult_session_id: Option<String>,
     pub caller: Option<String>,
     pub callee: Option<String>,
     pub caller_name: Option<String>,
@@ -132,6 +162,9 @@ impl From<CallMeta> for EventCallContext {
     fn from(m: CallMeta) -> Self {
         EventCallContext {
             session_id: m.session_id,
+            routing_session_id: m.routing_session_id,
+            consult_parent_session_id: m.consult_parent_session_id,
+            consult_session_id: m.consult_session_id,
             caller: m.caller,
             callee: m.callee,
             caller_name: m.caller_name,
@@ -295,6 +328,7 @@ mod tests {
             caller_name: Some("alice".to_string()),
             callee_name: Some("2002".to_string()),
             root: Some(RootCallInfo {
+                routing_session_id: None,
                 caller: Some("2001".to_string()),
                 caller_name: Some("alice".to_string()),
                 callee: Some("2002".to_string()),

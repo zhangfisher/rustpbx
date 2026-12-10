@@ -4,33 +4,143 @@ use sea_orm::{
     QuerySelect, Set,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::Config;
 use crate::models::config_entry;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum GeneratedConfigStore {
-    FileSystem { root: PathBuf },
-    Database { db: DatabaseConnection },
+    FileSystem {
+        root: PathBuf,
+        /// Config-scoped cipher; `None` = passthrough (docs at rest stay
+        /// plaintext). Callers that reach a store without an AppState must
+        /// only handle categories without credentials (queue / ivr /
+        /// cc_transfer today) — see `with_cipher`.
+        cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    },
+    Database {
+        db: DatabaseConnection,
+        cipher: Option<Arc<dyn rustpbx_crypto::FieldCipher>>,
+    },
 }
 
 impl GeneratedConfigStore {
     pub fn fs(root: PathBuf) -> Self {
-        Self::FileSystem { root }
+        Self::FileSystem {
+            root,
+            cipher: None,
+        }
     }
 
     pub fn db(db: DatabaseConnection) -> Self {
-        Self::Database { db }
+        Self::Database {
+            db,
+            cipher: None,
+        }
     }
 
     pub fn from_config(config: &Config, db: &DatabaseConnection) -> Self {
         if config.proxy.use_db_config() {
-            Self::Database { db: db.clone() }
+            Self::Database {
+                db: db.clone(),
+                cipher: None,
+            }
         } else {
             Self::FileSystem {
                 root: config.config_dir(),
+                cipher: None,
             }
         }
+    }
+
+    fn cipher_field(&self) -> Option<Arc<dyn rustpbx_crypto::FieldCipher>> {
+        match self {
+            Self::FileSystem { cipher, .. } | Self::Database { cipher, .. } => cipher.clone(),
+        }
+    }
+
+    /// Attach the config-scoped cipher (from the app's
+    /// `core.cipher.handles().config`). Every store that reads or writes
+    /// categories which may carry credentials (trunk / sipflow / storage /
+    /// release / acd / console settings) MUST attach it; stores for
+    /// credential-free categories (queue / ivr / cc_transfer) and tests may
+    /// stay passthrough.
+    pub fn with_cipher(mut self, cipher: Arc<dyn rustpbx_crypto::FieldCipher>) -> Self {
+        match &mut self {
+            Self::FileSystem { cipher: slot, .. } | Self::Database { cipher: slot, .. } => {
+                *slot = Some(cipher);
+            }
+        }
+        self
+    }
+
+    /// Decrypt a stored document. Parses it as TOML first, then JSON; the
+    /// walk is byte-faithful — content with nothing to decrypt is returned
+    /// untouched.
+    async fn decipher_content(
+        &self,
+        cipher: &Arc<dyn rustpbx_crypto::FieldCipher>,
+        content: String,
+    ) -> Result<String> {
+        if let Ok(mut doc) = toml::from_str::<toml::Value>(&content) {
+            if rustpbx_crypto::walk::decode_toml_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(toml::to_string_pretty(&doc)?);
+            }
+            return Ok(content);
+        }
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&content) {
+            if rustpbx_crypto::walk::decode_json_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(serde_json::to_string(&doc)?);
+            }
+        }
+        Ok(content)
+    }
+
+    /// Encrypt sensitive values before persisting a document. Crypto
+    /// failures FAIL the write: a config save must not silently store
+    /// plaintext secrets (availability-first applies to CDRs, not here).
+    async fn encipher_content(
+        &self,
+        cipher: &Arc<dyn rustpbx_crypto::FieldCipher>,
+        content: &str,
+    ) -> Result<String> {
+        if let Ok(mut doc) = toml::from_str::<toml::Value>(content) {
+            if rustpbx_crypto::walk::encode_toml_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(toml::to_string_pretty(&doc)?);
+            }
+            return Ok(content.to_string());
+        }
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(content) {
+            if rustpbx_crypto::walk::encode_json_values(
+                cipher.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await?
+            {
+                return Ok(serde_json::to_string(&doc)?);
+            }
+        }
+        Ok(content.to_string())
     }
 
     /// Parse a virtual config-store URI of the form `db://<category>/<name>`.
@@ -52,8 +162,8 @@ impl GeneratedConfigStore {
     }
 
     pub async fn read(&self, category: &str, name: &str) -> Result<Option<String>> {
-        match self {
-            Self::FileSystem { root } => {
+        let content = match self {
+            Self::FileSystem { root, .. } => {
                 let path = root.join(category).join(name);
                 match tokio::fs::read_to_string(&path).await {
                     Ok(content) => Ok(Some(content)),
@@ -62,7 +172,7 @@ impl GeneratedConfigStore {
                         .with_context(|| format!("failed to read config file {}", path.display())),
                 }
             }
-            Self::Database { db } => {
+            Self::Database { db, .. } => {
                 let result = config_entry::Entity::find()
                     .filter(config_entry::Column::Category.eq(category))
                     .filter(config_entry::Column::EntryName.eq(name))
@@ -71,12 +181,26 @@ impl GeneratedConfigStore {
                     .map_err(|e| anyhow!("db config read error: {e}"))?;
                 Ok(result.map(|m| m.content))
             }
+        }?;
+        let cipher = self.cipher_field();
+        match content {
+            Some(content) => match cipher {
+                Some(cipher) => Ok(Some(self.decipher_content(&cipher, content).await?)),
+                None => Ok(Some(content)),
+            },
+            None => Ok(None),
         }
     }
 
     pub async fn write(&self, category: &str, name: &str, content: &str) -> Result<()> {
+        // No cipher attached = passthrough: only credential-free categories
+        // and tests are allowed to reach this path (see `with_cipher`).
+        let content = match &self.cipher_field() {
+            Some(cipher) => self.encipher_content(cipher, content).await?,
+            None => content.to_string(),
+        };
         match self {
-            Self::FileSystem { root } => {
+            Self::FileSystem { root, .. } => {
                 let path = root.join(category).join(name);
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent).await.with_context(|| {
@@ -88,13 +212,13 @@ impl GeneratedConfigStore {
                     .with_context(|| format!("failed to write config file {}", path.display()))?;
                 Ok(())
             }
-            Self::Database { db } => self.write_inner(db, category, name, content).await,
+            Self::Database { db, .. } => self.write_inner(db, category, name, &content).await,
         }
     }
 
     pub async fn delete(&self, category: &str, name: &str) -> Result<()> {
         match self {
-            Self::FileSystem { root } => {
+            Self::FileSystem { root, .. } => {
                 let path = root.join(category).join(name);
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => Ok(()),
@@ -104,7 +228,7 @@ impl GeneratedConfigStore {
                     }),
                 }
             }
-            Self::Database { db } => {
+            Self::Database { db, .. } => {
                 config_entry::Entity::delete_many()
                     .filter(config_entry::Column::Category.eq(category))
                     .filter(config_entry::Column::EntryName.eq(name))
@@ -118,7 +242,7 @@ impl GeneratedConfigStore {
 
     pub async fn list_names(&self, category: &str) -> Result<Vec<String>> {
         match self {
-            Self::FileSystem { root } => {
+            Self::FileSystem { root, .. } => {
                 let dir = root.join(category);
                 let mut entries = match tokio::fs::read_dir(&dir).await {
                     Ok(entries) => entries,
@@ -140,7 +264,7 @@ impl GeneratedConfigStore {
                 names.sort();
                 Ok(names)
             }
-            Self::Database { db } => {
+            Self::Database { db, .. } => {
                 let results = config_entry::Entity::find()
                     .filter(config_entry::Column::Category.eq(category))
                     .select_only()
@@ -158,8 +282,8 @@ impl GeneratedConfigStore {
 
     pub async fn exists(&self, category: &str, name: &str) -> Result<bool> {
         match self {
-            Self::FileSystem { root } => Ok(root.join(category).join(name).exists()),
-            Self::Database { db } => {
+            Self::FileSystem { root, .. } => Ok(root.join(category).join(name).exists()),
+            Self::Database { db, .. } => {
                 let count = config_entry::Entity::find()
                     .filter(config_entry::Column::Category.eq(category))
                     .filter(config_entry::Column::EntryName.eq(name))
@@ -167,6 +291,40 @@ impl GeneratedConfigStore {
                     .await
                     .map_err(|e| anyhow!("db config count error: {e}"))?;
                 Ok(count > 0)
+            }
+        }
+    }
+
+    pub async fn cleanup_category(&self, category: &str) -> Result<()> {
+        match self {
+            Self::FileSystem { root, .. } => {
+                let dir = root.join(category);
+                if !dir.exists() {
+                    return Ok(());
+                }
+                let mut entries = tokio::fs::read_dir(&dir)
+                    .await
+                    .with_context(|| format!("failed to read directory {}", dir.display()))?;
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    if path.is_file() {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            if name.ends_with(".generated.toml") {
+                                let _ = tokio::fs::remove_file(&path).await;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Database { db, .. } => {
+                config_entry::Entity::delete_many()
+                    .filter(config_entry::Column::Category.eq(category))
+                    .filter(config_entry::Column::EntryName.like("%.generated.toml"))
+                    .exec(db)
+                    .await
+                    .map_err(|e| anyhow!("db config cleanup error: {e}"))?;
+                Ok(())
             }
         }
     }
@@ -223,7 +381,7 @@ impl GeneratedConfigStore {
     /// Get the root path (only meaningful for FileSystem mode)
     pub fn root_path(&self) -> Option<&Path> {
         match self {
-            Self::FileSystem { root } => Some(root),
+            Self::FileSystem { root, .. } => Some(root),
             Self::Database { .. } => None,
         }
     }
@@ -327,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn db_write_read_roundtrip() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store
             .write("ivr", "test.generated.toml", "some_content")
@@ -375,7 +533,7 @@ mod tests {
     #[tokio::test]
     async fn db_exists() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "exists_test.toml", "x").await.unwrap();
 
@@ -386,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn db_list_names() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "a.toml", "1").await.unwrap();
         store.write("ivr", "b.toml", "2").await.unwrap();
@@ -402,7 +560,7 @@ mod tests {
     #[tokio::test]
     async fn db_delete() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "del_test.toml", "x").await.unwrap();
         assert!(store.exists("ivr", "del_test.toml").await.unwrap());
@@ -412,9 +570,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn db_cleanup_category_preserves_non_generated() {
+        let db = setup_db().await;
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+
+        store.write("ivr", "a.generated.toml", "x").await.unwrap();
+        store.write("ivr", "b.generated.toml", "y").await.unwrap();
+        store.write("ivr", "handwritten.toml", "z").await.unwrap();
+
+        store.cleanup_category("ivr").await.unwrap();
+
+        // generated files should be removed
+        assert!(!store.exists("ivr", "a.generated.toml").await.unwrap());
+        assert!(!store.exists("ivr", "b.generated.toml").await.unwrap());
+        // handwritten should survive
+        assert!(store.exists("ivr", "handwritten.toml").await.unwrap());
+    }
+
+    #[tokio::test]
     async fn db_upsert_overwrites_content() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db: db.clone() };
+        let store = GeneratedConfigStore::Database { db: db.clone(), cipher: None };
 
         store.write("ivr", "upsert.toml", "first").await.unwrap();
         store.write("ivr", "upsert.toml", "second").await.unwrap();
@@ -437,7 +613,7 @@ mod tests {
     #[tokio::test]
     async fn db_read_nonexistent_returns_none() {
         let db = setup_db().await;
-        let store = GeneratedConfigStore::Database { db };
+        let store = GeneratedConfigStore::Database { db, cipher: None };
         let content = store.read("ivr", "nonexistent.toml").await.unwrap();
         assert_eq!(content, None);
     }
@@ -477,5 +653,115 @@ mod tests {
             !store.is_db(),
             "should use FileSystem variant when generated_db=false"
         );
+    }
+}
+
+#[cfg(test)]
+mod cipher_tests {
+    use super::*;
+    use sea_orm::Database;
+
+    /// Config-scope envelope fake: `e1.cfg.<value>`.
+    pub(crate) struct CfgCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for CfgCipher {
+        async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        String::new()
+                    } else {
+                        format!("e1.cfg.{v}")
+                    }
+                })
+                .collect())
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values
+                .iter()
+                .map(|v| {
+                    v.strip_prefix("e1.cfg.")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect())
+        }
+    }
+
+    const TRUNK_DOC: &str = r#"
+name = "trunk-a"
+host = "sip.example.com"
+auth_password = "hunter2"
+"#;
+
+    /// Crypto-outage fake: encode fails, decode passthrough.
+    pub(crate) struct DeadCipher;
+
+    #[async_trait::async_trait]
+    impl rustpbx_crypto::FieldCipher for DeadCipher {
+        async fn encode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("cipher service unavailable")
+        }
+
+        async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+            Ok(values.iter().map(|v| v.to_string()).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn write_enciphers_sensitive_keys_and_read_deciphers() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
+
+        let stored = store.encipher_content(&cipher, TRUNK_DOC).await.unwrap();
+        // Sensitive keys map to envelopes; structure stays plaintext.
+        assert!(stored.contains("auth_password = \"e1.cfg.hunter2\""));
+        assert!(stored.contains("host = \"sip.example.com\""));
+
+        let roundtripped = store.decipher_content(&cipher, stored.clone()).await.unwrap();
+        assert!(roundtripped.contains("auth_password = \"hunter2\""));
+
+        // Idempotent: re-decrypting the stored doc succeeds, and the
+        // deciphered doc is semantically the original (key order may differ
+        // after re-serialization).
+        let again = store.decipher_content(&cipher, roundtripped).await.unwrap();
+        let parsed: toml::Value = toml::from_str(&again).unwrap();
+        let original: toml::Value = toml::from_str(TRUNK_DOC).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[tokio::test]
+    async fn decipher_passes_legacy_plaintext_docs_through() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
+        let out = store.decipher_content(&cipher, TRUNK_DOC.to_string())
+            .await
+            .unwrap();
+        assert_eq!(out, TRUNK_DOC);
+    }
+
+    #[tokio::test]
+    async fn encipher_failure_fails_the_write_closed() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(DeadCipher);
+        // Security-first policy for config docs: an outage must fail the
+        // save instead of silently storing plaintext secrets.
+        let result = store.encipher_content(&cipher, TRUNK_DOC).await;
+        assert!(result.is_err(), "doc write must fail closed on crypto outage");
+    }
+
+    #[tokio::test]
+    async fn json_docs_roundtrip_through_the_same_walk() {
+        let store = GeneratedConfigStore::db(Database::connect("sqlite::memory:").await.unwrap());
+        let cipher: Arc<dyn rustpbx_crypto::FieldCipher> = Arc::new(CfgCipher);
+        let doc = r#"{"name":"rel","storage":{"access_key":"AKIA","bucket":"cdrs"}}"#;
+        let stored = store.encipher_content(&cipher, doc).await.unwrap();
+        assert!(stored.contains("e1.cfg.AKIA"));
+        assert!(stored.contains("\"bucket\":\"cdrs\""));
+        let roundtripped = store.decipher_content(&cipher, stored).await.unwrap();
+        assert!(roundtripped.contains("AKIA"));
     }
 }

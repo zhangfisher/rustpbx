@@ -535,6 +535,22 @@ pub trait AgentRegistry: Send + Sync {
             .await
     }
 
+    /// Select while excluding caller/previous-offer identities. Backends
+    /// with assignment or reservation side effects must filter before them.
+    async fn select_agent_with_exclusions(
+        &self,
+        required_skills: &[String],
+        strategy: RoutingStrategy,
+        policy: Option<&str>,
+        call_id: &str,
+        priority: i32,
+        excluded_agent_ids: &[String],
+    ) -> Option<AgentRecord> {
+        self.select_agent_with_priority(required_skills, strategy, policy, call_id, priority)
+            .await
+            .filter(|agent| !excluded_agent_ids.contains(&agent.agent_id))
+    }
+
     /// Resolve the escalation plan for a queue target URI (e.g.
     /// `"skill-group:support"`): which skill groups to widen to, after how
     /// many queued seconds, and whether the widened set is scheduled fairly.
@@ -659,6 +675,27 @@ pub trait AgentRegistry: Send + Sync {
             !excluded_agent_ids.contains(&id) && seen.insert(uri.clone())
         });
         uris
+    }
+
+    /// Resolve escalation targets and report the skill group of the reserved head.
+    /// Backends that return an unattributed union can leave the group absent.
+    async fn resolve_escalation_targets_with_group(
+        &self,
+        primary_target_uri: &str,
+        add_group_ids: &[String],
+        call_id: &str,
+        fair: bool,
+        include_primary: bool,
+        excluded_agent_ids: &[String],
+    ) -> (Vec<String>, Option<String>) {
+        let uris = self.resolve_escalation_targets(
+            primary_target_uri, add_group_ids, call_id, fair, include_primary, excluded_agent_ids,
+        ).await;
+        let group = match add_group_ids {
+            [group] if !include_primary && !uris.is_empty() => Some(group.clone()),
+            _ => None,
+        };
+        (uris, group)
     }
 
     /// Notify the dispatcher that a queued call was abandoned by the caller

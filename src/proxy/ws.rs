@@ -1,7 +1,12 @@
 use crate::handler::middleware::clientaddr::ClientAddr;
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
-use rsipstack::sip::{SipMessage, prelude::HeadersExt};
+use rsipstack::sip::{
+    SipMessage,
+    prelude::HeadersExt,
+    headers::Via as UntypedVia,
+    ToTypedHeader,
+};
 use rsipstack::{
     transaction::endpoint::EndpointInnerRef,
     transport::{SipAddr, SipConnection, TransportEvent, channel::ChannelConnection},
@@ -58,6 +63,60 @@ impl Drop for WsChannelCleanupGuard {
         }
         debug!(addr = %self.addr, "ws channel cleanup: transport entry removed");
     }
+}
+
+
+/// Force-stamp the first Via of a WebSocket-received SIP message with the
+/// axum channel identity (transport + received/rport), unconditionally.
+///
+/// [`SipConnection::update_msg_received`] mirrors the UDP NAT behavior and
+/// SKIPS stamping when the Via sent-by host equals the connection source
+/// host. For SIP-over-WS that skip is wrong whenever a TLS-terminating
+/// proxy (socat / nginx / LB) sits between the UA and us: the Via sent-by
+/// is the UA's own socket (unroutable from our side), while the channel is
+/// keyed by the proxy's peer address. Without the stamp the registrar's
+/// location.destination and the B-leg INVITE delivery both resolve to the
+/// unreachable UA socket and every call to that callee 408s.
+///
+/// The stamped transport is the CHANNEL's transport (the plaintext leg as
+/// seen by this process), so `transport_layer.lookup` finds the registered
+/// channel by its exact key.
+fn force_channel_via_stamp(
+    msg: &mut rsipstack::sip::SipMessage,
+    channel_addr: std::net::SocketAddr,
+    transport: rsipstack::sip::transport::Transport,
+) -> Result<(), rsipstack::Error> {
+    use rsipstack::sip::param::Received;
+    use rsipstack::sip::Param;
+    let via = match msg {
+        rsipstack::sip::SipMessage::Request(req) => req.via_header_mut()?,
+        rsipstack::sip::SipMessage::Response(res) => res.via_header_mut()?,
+    };
+    let ip = channel_addr.ip().to_string();
+    let port = channel_addr.port();
+    let typed_via = via
+        .typed()
+        .map_err(|e| rsipstack::Error::Error(format!("via typed: {}", e)))?;
+    let mut params = typed_via.params.clone();
+    params.retain(|p| {
+        !matches!(
+            p,
+            Param::Rport(_) | Param::Received(_) | Param::Transport(_)
+        )
+    });
+    params.push(Param::Transport(transport));
+    params.push(Param::Received(Received::new(ip)));
+    params.push(Param::Rport(Some(port)));
+    // Rebuild the full Via value: the params Display carries the leading
+    // ';' for each parameter, so it concatenates cleanly after host:port.
+    let params_str = params
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join("");
+    via.replace(format!("SIP/2.0/{transport} {}{}", typed_via.uri.host_with_port, params_str));
+    let _ = UntypedVia;
+    Ok(())
 }
 
 pub async fn sip_ws_handler(
@@ -168,7 +227,18 @@ pub async fn sip_ws_handler(
                     match message {
                         Message::Text(text) => {
                             let text = text.to_string();
-                            match SipMessage::try_from(text.as_str()) {
+                            // Scheme-lenient ingest (same contract as the UDP
+                            // transport): legacy clients put bare host:port in
+                            // the Request-Line; rsipstack 0.8 drops those.
+                            // keep the raw text for the (TRACE) wire log — the
+                            // parse buffer gets the scheme inserted in place
+                            let mut bytes = text.clone().into_bytes();
+                            let raw_len = bytes.len();
+                            let len = crate::proxy::scheme_lenient_udp::normalize_scheme_less_request_uri(
+                                &mut bytes,
+                                raw_len,
+                            );
+                            match SipMessage::try_from(&bytes[..len]) {
                                 Ok(sip_msg) => {
                                     // Full SIP dumps are extremely chatty on a
                                     // busy proxy; TRACE keeps them available
@@ -179,8 +249,15 @@ pub async fn sip_ws_handler(
                                         raw_message = text,
                                         "WebSocket received"
                                     );
+                                    let mut msg = sip_msg;
+                                    if let Err(e) =
+                                        force_channel_via_stamp(&mut msg, client_addr.addr, transport_type)
+                                    {
+                                        warn!(addr = %local_addr_clone, "error stamping via: {}", e);
+                                        continue;
+                                    }
                                     let msg = match SipConnection::update_msg_received(
-                                        sip_msg,
+                                        msg,
                                         client_addr.addr,
                                         transport_type,
                                     ) {
@@ -204,7 +281,15 @@ pub async fn sip_ws_handler(
                                 }
                             }
                         }
-                        Message::Binary(bin) => match SipMessage::try_from(bin) {
+                        Message::Binary(bin) => {
+                            let mut bin = bin.to_vec();
+                            let raw_bin_len = bin.len();
+                            let bin_len =
+                                crate::proxy::scheme_lenient_udp::normalize_scheme_less_request_uri(
+                                    &mut bin,
+                                    raw_bin_len,
+                                );
+                            match SipMessage::try_from(&bin[..bin_len]) {
                             Ok(sip_msg) => {
                                 debug!(
                                     addr = %local_addr_clone,
@@ -233,6 +318,7 @@ pub async fn sip_ws_handler(
                             }
                             Err(e) => {
                                 warn!(addr = %local_addr_clone, "error parsing binary SIP message from WebSocket: {}", e);
+                            }
                             }
                         },
                         Message::Close(_) => {

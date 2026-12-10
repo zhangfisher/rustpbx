@@ -21,6 +21,7 @@ pub mod add_user_mfa_columns;
 pub mod add_user_session_epoch;
 pub mod alter_rewrite_columns_length;
 pub mod call_record;
+pub mod call_record_created_at_index;
 pub mod call_record_dashboard_index;
 pub mod call_record_from_number_index;
 pub mod call_record_indices;
@@ -73,6 +74,41 @@ impl Default for DatabasePoolConfig {
             max_lifetime_secs: None,
         }
     }
+}
+
+/// Bring a Windows file path inside a `sqlite:` URL into URL form.
+///
+/// `database_url` comes from the configuration, where a Windows user writes
+/// `sqlite://C:\data\rustpbx.db`. `sea_orm::Database::connect` validates the
+/// string as a URL first and rejects that (it reads `C` as the host and
+/// `\data\…` as the port). Windows accepts `/` as a path separator, so the
+/// path part is rewritten to `C:/data/rustpbx.db`; the query string is kept.
+///
+/// On other platforms a backslash is an ordinary file-name character, so the
+/// URL is returned unchanged.
+pub fn normalize_sqlite_url(database_url: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    if database_url.starts_with("sqlite:") {
+        let (path, query) = match database_url.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (database_url, None),
+        };
+        if path.contains('\\') {
+            let mut url = path.replace('\\', "/");
+            if let Some(query) = query {
+                url.push('?');
+                url.push_str(query);
+            }
+            return std::borrow::Cow::Owned(url);
+        }
+    }
+    std::borrow::Cow::Borrowed(database_url)
+}
+
+/// `sqlite://` URL for a database file, valid on every platform.
+/// Append a query such as `?mode=rwc` as needed.
+pub fn sqlite_url(path: &std::path::Path) -> String {
+    normalize_sqlite_url(&format!("sqlite://{}", path.display())).into_owned()
 }
 
 pub async fn prepare_sqlite_database(database_url: &str) -> Result<()> {
@@ -135,10 +171,30 @@ fn apply_pool_config(pool_config: Option<&DatabasePoolConfig>, opt: &mut Connect
     }
 }
 
+/// SQLite tuning applied to every connection built here.
+///
+/// The sqlx defaults are a 5s busy timeout and a rollback journal (sqlx
+/// deliberately leaves `journal_mode` unset). With a rollback journal,
+/// readers block writers, so a slow console query can make unrelated writes
+/// fail with `SQLITE_BUSY` ("database is locked") once the 5s wait expires.
+/// WAL lets readers and the single writer proceed concurrently,
+/// `synchronous=NORMAL` is the recommended WAL pairing (FULL adds an fsync
+/// to every commit, lengthening the write-lock window), and a 30s busy
+/// timeout makes writers queue instead of erroring.
+fn apply_sqlite_tuning(opt: &mut ConnectOptions) {
+    use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+    opt.map_sqlx_sqlite_opts(|o| {
+        o.journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(30))
+    });
+}
+
 pub async fn connect_db(
     database_url: &str,
     pool_config: Option<&DatabasePoolConfig>,
 ) -> Result<DatabaseConnection> {
+    let database_url = &*normalize_sqlite_url(database_url);
     if database_url.starts_with("sqlite://") {
         prepare_sqlite_database(database_url).await.map_err(|e| {
             tracing::error!("failed to prepare SQLite database {database_url} {:?}", e);
@@ -149,6 +205,9 @@ pub async fn connect_db(
 
     let mut opt = ConnectOptions::new(database_url.to_owned());
     apply_pool_config(pool_config, &mut opt);
+    if database_url.starts_with("sqlite:") {
+        apply_sqlite_tuning(&mut opt);
+    }
     Database::connect(opt).await.map_err(|e: sea_orm::DbErr| {
         tracing::error!("failed to connect to database {:?}", e);
         let msg = format!("failed to connect to database {database_url}: {e}");
@@ -232,6 +291,7 @@ pub async fn create_db(
     database_url: &str,
     pool_config: Option<&DatabasePoolConfig>,
 ) -> Result<DatabaseConnection> {
+    let database_url = &*normalize_sqlite_url(database_url);
     if database_url.starts_with("sqlite://") {
         prepare_sqlite_database(database_url).await.map_err(|e| {
             tracing::error!("failed to prepare SQLite database {database_url} {:?}", e);
@@ -242,6 +302,9 @@ pub async fn create_db(
 
     let mut opt = ConnectOptions::new(database_url.to_owned());
     apply_pool_config(pool_config, &mut opt);
+    if database_url.starts_with("sqlite:") {
+        apply_sqlite_tuning(&mut opt);
+    }
     let db = Database::connect(opt).await.map_err(|e: sea_orm::DbErr| {
         tracing::error!("failed to connect to database {:?}", e);
         let msg = format!("failed to connect to database {database_url}: {e}");
@@ -263,6 +326,33 @@ mod tests {
     use sea_orm::{ActiveValue, EntityTrait};
     use sea_orm_migration::seaql_migrations;
 
+    #[test]
+    fn normalize_sqlite_url_leaves_portable_urls_alone() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite://rustpbx.sqlite3",
+            "sqlite:///var/lib/rustpbx/db.sqlite3?mode=rwc",
+            "mysql://user:pass@host/db",
+        ] {
+            assert_eq!(normalize_sqlite_url(url), url);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_sqlite_url_converts_windows_paths() {
+        assert_eq!(
+            normalize_sqlite_url(r"sqlite://C:\data\rustpbx.db?mode=rwc"),
+            "sqlite://C:/data/rustpbx.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url(r"sqlite:C:\data\x.db"),
+            "sqlite:C:/data/x.db"
+        );
+    }
+
+    // On Windows `temp_db_url` yields `sqlite://C:\…`, so the tests below that
+    // call `connect_db` also cover the normalization end to end.
     fn temp_db_url() -> String {
         // pid + nanos + a process-wide sequence: tests run in parallel and
         // two calls in the same nanosecond must not share one SQLite file
@@ -279,6 +369,35 @@ mod tests {
             std::process::id()
         ));
         format!("sqlite://{}", path.display())
+    }
+
+    #[tokio::test]
+    async fn connect_db_tunes_sqlite_for_concurrent_writers() {
+        use sea_orm::ConnectionTrait;
+
+        let url = temp_db_url();
+        let db = connect_db(&url, None).await.expect("connect");
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "PRAGMA journal_mode".to_owned(),
+            ))
+            .await
+            .expect("journal_mode query")
+            .expect("journal_mode row");
+        let journal: String = row.try_get("", "journal_mode").expect("journal_mode value");
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "PRAGMA busy_timeout".to_owned(),
+            ))
+            .await
+            .expect("busy_timeout query")
+            .expect("busy_timeout row");
+        let busy: i64 = row.try_get("", "timeout").expect("busy_timeout value");
+        assert_eq!(busy, 30_000);
     }
 
     #[tokio::test(flavor = "multi_thread")]

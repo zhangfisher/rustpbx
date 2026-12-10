@@ -524,6 +524,11 @@ impl SipSession {
                 .severity(crate::call_errors::ErrSeverity::Info),
             );
         }
+        // Mirror legs: the local controlling socket sees the transition, the
+        // registration node keeps the hooks and the webhook.
+        if self.notify_mirror_hold_owner(&leg_id, entered_hold) {
+            return;
+        }
         let ctx = self.session_hook_ctx();
         let leg_id_str = leg_id.to_string();
         for hook in self.server.session_hooks.iter() {
@@ -604,22 +609,31 @@ impl SipSession {
                 self.update_leg_state(&leg_id, LegState::Hold);
                 info!(session_id = %self.id, %leg_id, "Hold re-INVITE sent successfully");
 
-                if !self.server.session_hooks.is_empty() {
-                    let ctx = self.session_hook_ctx();
-                    let leg_id_str = leg_id.to_string();
-                    for hook in self.server.session_hooks.iter() {
-                        hook.on_call_held(&ctx, &leg_id_str).await;
+                // Home-proxy mirror legs stay silent (see the unified
+                // hold-transition reporter): the registration node's session
+                // owns this dialog's hold reporting.
+                if !self
+                    .legs
+                    .get(&leg_id)
+                    .is_some_and(|leg| leg.remote_registered)
+                {
+                    if !self.server.session_hooks.is_empty() {
+                        let ctx = self.session_hook_ctx();
+                        let leg_id_str = leg_id.to_string();
+                        for hook in self.server.session_hooks.iter() {
+                            hook.on_call_held(&ctx, &leg_id_str).await;
+                        }
                     }
-                }
 
-                // Core hold event — agent attribution (agent_id / agent_name /
-                // queue_id) is injected from the RWI call meta published at
-                // ringing/connected time (replaces the former `cc_held`).
-                self.emit_typed_rwi_event(&crate::rwi::CallHeld {
-                    leg_role: self.leg_role_of(leg_id.as_str()),
-                    call_id: self.context.session_id.clone(),
-                    leg_id: leg_id.to_string(),
-                });
+                    // Core hold event — agent attribution (agent_id / agent_name /
+                    // queue_id) is injected from the RWI call meta published at
+                    // ringing/connected time (replaces the former `cc_held`).
+                    self.emit_typed_rwi_event(&crate::rwi::CallHeld {
+                        leg_role: self.leg_role_of(leg_id.as_str()),
+                        call_id: self.context.session_id.clone(),
+                        leg_id: leg_id.to_string(),
+                    });
+                }
 
                 // Switch the held leg's media egress to hold music (looping) or
                 // CNG/silence. Mirrors propagate_hold_to_callee / _to_caller: without
@@ -651,10 +665,21 @@ impl SipSession {
         let Some(peer) = self.media_leg(leg_id) else {
             return Ok(());
         };
-        if self
-            .bridge()
-            .is_some_and(|mb| mb.side_for_leg(leg_id).is_some())
-        {
+        // Detach the active route when the held leg is one of its sides. The
+        // side lookup must use the MEDIA peer's id (mirrors
+        // `propagate_hold_to_leg`): a parallel-fork winner's peer keeps its
+        // `fork-N` id after the logical leg is renamed `callee`, so matching
+        // by the logical id alone misses the bridge. Hold then left the route
+        // armed while switching the held leg's egress to hold music, and the
+        // subsequent unhold re-arm short-circuited as an idempotent no-op
+        // (`select_pair` ptr_eq + `bridge()` route_active/last_bridged guard,
+        // both silent) — the held party stayed on hold music forever
+        // (tier3 hold_unhold flake, 2026-12 forensics: media.route never
+        // re-selected after unhold, final `egress_mode="pcm_pacing"`).
+        let held_side = self.bridge().and_then(|mb| {
+            mb.side_for_leg(peer.id()).or_else(|| mb.side_for_leg(leg_id))
+        });
+        if held_side.is_some() {
             if let Some(mb) = self.bridge_mut() {
                 mb.unbridge().await?;
             }
@@ -712,11 +737,19 @@ impl SipSession {
     /// property of `hold_recording_*_without_private_speech` is preserved.
     pub(crate) fn apply_hold_recording_routes(&self) {
         let caller_id = LegId::from("caller");
+        // After an attended handoff the retained room leg IS the recorded
+        // peer — its hold lane must survive (the customer listens to MOH
+        // through it) instead of being muted like an ordinary held leg.
+        let retained_leg = self
+            .conference
+            .as_ref()
+            .filter(|_| self.transfer_partner.is_some())
+            .map(|room| &room.leg_id);
         for (id, leg) in self.legs.iter() {
             let Some(media) = self.media_leg(id) else {
                 continue;
             };
-            if leg.state == LegState::Hold {
+            if leg.state == LegState::Hold && retained_leg.is_none_or(|retained| retained == id) {
                 // Held party: drop their mic (ingress), keep the music they
                 // hear (egress) on their own lane so the recording timeline
                 // mirrors their experience (voice → MOH → voice).
@@ -820,9 +853,36 @@ impl SipSession {
                     "Unhold: logical bridge pair missing — recovered from media bridge"
                 );
                 self.bridge = BridgeConfig::bridge(pair[0].clone(), pair[1].clone());
+            } else {
+                // Diagnosability: the media bridge has no complete side pair —
+                // the logical bridge stays as-is and update_media_path below
+                // will report why it cannot re-arm.
+                debug!(
+                    session_id = %self.id,
+                    "Unhold: media bridge sides incomplete — logical pair left unrestored"
+                );
             }
         }
         if self.conference_bridge.conf_id.is_none() {
+            // Diagnostics for the unhold-restore forensics: which pair is
+            // requested and does the callee slot still resolve to a media peer
+            // (parallel-fork winner renames the logical leg to `callee` while
+            // the media peer keeps its `fork-N` id).
+            let callee_peer = self
+                .media_leg(&leg_id)
+                .map(|p| p.id().to_string())
+                .unwrap_or_else(|| "NONE".to_string());
+            debug!(
+                session_id = %self.id,
+                %leg_id,
+                logical_bridge = ?self.bridge.legs,
+                media_peer = %callee_peer,
+                media_bridge_sides = ?self.media.bridge.as_ref().map(|mb| [
+                    mb.leg(LegSide::A).map(|l| l.id().to_string()),
+                    mb.leg(LegSide::B).map(|l| l.id().to_string()),
+                ]),
+                "Unhold: restoring media path"
+            );
             self.update_media_path().await;
         }
         if let Some(peer) = self.media_leg(&leg_id) {
@@ -830,19 +890,28 @@ impl SipSession {
             peer.set_ingress_quiet_expected(false);
         }
         self.update_leg_state(&leg_id, LegState::Connected);
-        if !self.server.session_hooks.is_empty() {
-            let ctx = self.session_hook_ctx();
-            let leg_id_str = leg_id.to_string();
-            for hook in self.server.session_hooks.iter() {
-                hook.on_call_unheld(&ctx, &leg_id_str).await;
+        // Home-proxy mirror legs stay silent (see the unified hold-transition
+        // reporter): the registration node's session owns this dialog's hold
+        // reporting.
+        if !self
+            .legs
+            .get(&leg_id)
+            .is_some_and(|leg| leg.remote_registered)
+        {
+            if !self.server.session_hooks.is_empty() {
+                let ctx = self.session_hook_ctx();
+                let leg_id_str = leg_id.to_string();
+                for hook in self.server.session_hooks.iter() {
+                    hook.on_call_unheld(&ctx, &leg_id_str).await;
+                }
             }
+            // Core unhold event (replaces the former `cc_unheld`).
+            self.emit_typed_rwi_event(&crate::rwi::CallUnheld {
+                leg_role: self.leg_role_of(leg_id.as_str()),
+                call_id: self.context.session_id.clone(),
+                leg_id: leg_id.to_string(),
+            });
         }
-        // Core unhold event (replaces the former `cc_unheld`).
-        self.emit_typed_rwi_event(&crate::rwi::CallUnheld {
-            leg_role: self.leg_role_of(leg_id.as_str()),
-            call_id: self.context.session_id.clone(),
-            leg_id: leg_id.to_string(),
-        });
         self.restore_recording_routes();
         Ok(())
     }

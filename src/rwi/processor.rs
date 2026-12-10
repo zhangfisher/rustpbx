@@ -1213,6 +1213,7 @@ impl RwiCommandProcessor {
 
         // CDR data for call completion reporting
         let cdr_sender = server.callrecord_sender.clone();
+        let cdr_overflow = server.callrecord_overflow.clone();
         let cdr_start_time = chrono::Utc::now();
 
         let cancel_token = tokio_util::sync::CancellationToken::new();
@@ -1233,13 +1234,15 @@ impl RwiCommandProcessor {
             let cdr_callee = callee_display.clone();
             let cdr_start = cdr_start_time;
             let cdr_sender_owned = cdr_sender.clone();
+            let cdr_overflow_owned = cdr_overflow.clone();
             let cdr_record_files = record_files.clone();
             let mut cdr_ring_time: Option<chrono::DateTime<chrono::Utc>> = None;
             let mut cdr_answer_time: Option<chrono::DateTime<chrono::Utc>> = None;
             let mut cdr_rwi_call_record_guard = Some(rwi_call_record_guard);
             let mut cleanup =
                 move |ring_time: Option<chrono::DateTime<chrono::Utc>>,
-                      answer_time: Option<chrono::DateTime<chrono::Utc>>| {
+                      answer_time: Option<chrono::DateTime<chrono::Utc>>,
+                      terminal_hangup: Option<(CallRecordHangupReason, String)>| {
                     let Some(rwi_call_record_guard) = cdr_rwi_call_record_guard.take() else {
                         return;
                     };
@@ -1248,6 +1251,11 @@ impl RwiCommandProcessor {
                         use crate::callrecord::CallRecordHangupReason;
                         let end_time = chrono::Utc::now();
                         let answered = answer_time.is_some();
+                        let (hangup_reason, hangup_by) = match terminal_hangup {
+                            Some((reason, initiator)) => (reason, Some(initiator)),
+                            None if answered => (CallRecordHangupReason::BySystem, None),
+                            None => (CallRecordHangupReason::Canceled, None),
+                        };
                         // Attach the recorder media when a recording was started on
                         // this call (originate `record` option or mid-call
                         // record.start) so the CDR carries recording_url and the
@@ -1287,7 +1295,15 @@ impl RwiCommandProcessor {
                                             if size == 0 {
                                                 return None;
                                             }
-                                            let mut extra = std::collections::HashMap::new();
+                                            let mut extra: std::collections::HashMap<
+                                                String,
+                                                serde_json::Value,
+                                            > = segment
+                                                .metadata
+                                                .clone()
+                                                .into_iter()
+                                                .map(|(key, value)| (key, value))
+                                                .collect();
                                             extra.insert(
                                                 "session_id".to_string(),
                                                 serde_json::Value::String(cdr_call_id.clone()),
@@ -1392,11 +1408,7 @@ impl RwiCommandProcessor {
                             answer_time,
                             end_time,
                             status_code: if answered { 200 } else { 0 },
-                            hangup_reason: Some(if answered {
-                                CallRecordHangupReason::BySystem
-                            } else {
-                                CallRecordHangupReason::Canceled
-                            }),
+                            hangup_reason: Some(hangup_reason),
                             hangup_messages: vec![],
                             recorder,
                             sip_leg_roles: std::collections::HashMap::new(),
@@ -1412,6 +1424,12 @@ impl RwiCommandProcessor {
                                 to_number: Some(cdr_callee.clone()),
                                 metadata: {
                                     let mut meta = user_data_meta;
+                                    if let Some(initiator) = hangup_by {
+                                        meta.get_or_insert_with(Default::default).insert(
+                                            "hangup_by".to_string(),
+                                            serde_json::Value::String(initiator),
+                                        );
+                                    }
                                     if let Some(segments) = recording_segments_meta {
                                         meta.get_or_insert_with(Default::default).insert(
                                             "recording_segments".to_string(),
@@ -1425,18 +1443,16 @@ impl RwiCommandProcessor {
                             extensions: http::Extensions::new(),
                         };
                         record.extensions.insert(rwi_call_record_guard);
-                        // NOTE: on `Full`/`Closed` the record (and the
-                        // `RwiCallRecordGuard` inside its extensions) drops
-                        // synchronously right here, taking `gateway.write()`
-                        // in its Drop impl. Callers of `cleanup` must not hold
-                        // any gateway lock at that point.
-                        if let Err(e) = sender.try_send(record) {
-                            tracing::warn!(
-                                call_id = %cdr_call_id,
-                                error = %e,
-                                "call record channel unavailable; dropping RWI-originated CDR"
-                            );
-                        }
+                        // NOTE: on `Full`/`Closed` the record's extensions
+                        // (including `RwiCallRecordGuard`) drop synchronously
+                        // right here, taking `gateway.write()` in its Drop
+                        // impl. Callers of `cleanup` must not hold any gateway
+                        // lock at that point.
+                        crate::callrecord::send_call_record(
+                            sender,
+                            cdr_overflow_owned.as_deref(),
+                            record,
+                        );
                     }
                 };
 
@@ -1504,6 +1520,7 @@ impl RwiCommandProcessor {
             if let Some(hints) = routed_hints {
                 dialplan = dialplan.with_hints(hints);
             }
+            let call_created_at = chrono::Utc::now();
             let context = CallContext {
                 session_id: call_id.clone(),
                 dialplan: Arc::new(dialplan),
@@ -1512,7 +1529,7 @@ impl RwiCommandProcessor {
                 original_caller: caller_display.clone(),
                 original_callee: callee_display.clone(),
                 max_forwards: 70,
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: call_created_at.to_rfc3339(),
                 metadata: if metadata.is_empty() {
                     None
                 } else {
@@ -1554,7 +1571,7 @@ impl RwiCommandProcessor {
                         });
                     }
                     cancel_token.cancel();
-                    cleanup(cdr_ring_time, cdr_answer_time);
+                    cleanup(cdr_ring_time, cdr_answer_time, None);
                     return;
                 }
             };
@@ -1562,7 +1579,7 @@ impl RwiCommandProcessor {
 
             let originate_recording = record_on_media.as_ref().map(|rec| {
                 let path = if rec.storage.path.trim().is_empty() {
-                    default_originate_recorder_path(&server, &call_id)
+                    default_originate_recorder_path(&server, &call_id, call_created_at)
                 } else {
                     rec.storage.path.clone()
                 };
@@ -1654,6 +1671,7 @@ impl RwiCommandProcessor {
                         path: default_originate_recorder_path(
                             &server,
                             &format!("{call_id}-ringing"),
+                            call_created_at,
                         ),
                         max_duration_secs: None,
                         beep: false,
@@ -1866,55 +1884,61 @@ impl RwiCommandProcessor {
                                 }
                             }
                             Some(command) = cmd_rx.recv() => {
-                                if let CallCommand::Hangup(hangup) = &command {
-                                    setup_hangup = Some((
+                                let abort_hangup = match &command {
+                                    CallCommand::Hangup(hangup) => Some((
                                         hangup.reason.as_ref().map(ToString::to_string),
                                         hangup.code,
-                                    ));
-                                    let command_result = session.execute_command(command, None).await;
+                                    )),
+                                    CallCommand::Reject { reason, .. } => Some((
+                                        reason.clone().or_else(|| Some("rejected".to_string())),
+                                        None,
+                                    )),
+                                    _ => None,
+                                };
+                                if let Some((reason, code)) = abort_hangup {
+                                    setup_hangup = Some((reason, code));
+                                    let command_result =
+                                        Box::pin(session.execute_command(command, None)).await;
                                     if !command_result.success {
                                         tracing::warn!(
                                             call_id = %call_id,
                                             error = ?command_result.message,
-                                            "pre-answer hangup command failed"
+                                            "pre-answer terminate command failed"
                                         );
                                     }
                                     break None;
                                 }
 
-                                if matches!(
-                                    &command,
-                                    CallCommand::StartRecording { .. }
-                                        | CallCommand::PauseRecording
-                                        | CallCommand::ResumeRecording
-                                        | CallCommand::StopRecording
-                                        | CallCommand::QueryRecorderStatus { .. }
-                                ) {
-                                    let starts_recording =
-                                        matches!(&command, CallCommand::StartRecording { .. });
-                                    let stops_recording =
-                                        matches!(&command, CallCommand::StopRecording);
-                                    let command_result = session.execute_command(command, None).await;
-                                    if command_result.success {
-                                        if starts_recording {
-                                            originate_recording_started = true;
-                                        } else if stops_recording {
-                                            originate_recording_started = false;
-                                            // An explicit pre-answer stop also ends
-                                            // the ringback segment if it was the one rolling.
-                                            originate_ringing_active = false;
-                                        }
-                                    } else {
-                                        tracing::warn!(
-                                            call_id = %call_id,
-                                            error = ?command_result.message,
-                                            "pre-answer recording command failed"
-                                        );
-                                    }
+                                if !SipSession::is_pre_answer_command(&command) {
+                                    pending_commands.push_back(command);
                                     continue;
                                 }
 
-                                pending_commands.push_back(command);
+                                let starts_recording =
+                                    matches!(&command, CallCommand::StartRecording { .. });
+                                let stops_recording =
+                                    matches!(&command, CallCommand::StopRecording);
+                                let command_result =
+                                    Box::pin(session.execute_command(command, None)).await;
+                                if command_result.success {
+                                    if starts_recording {
+                                        originate_recording_started = true;
+                                    } else if stops_recording {
+                                        originate_recording_started = false;
+                                        // An explicit pre-answer stop also ends
+                                        // the ringback segment if it was the one rolling.
+                                        originate_ringing_active = false;
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        call_id = %call_id,
+                                        error = ?command_result.message,
+                                        "pre-answer command failed"
+                                    );
+                                }
+                                if session.cancel_token.is_cancelled() {
+                                    break None;
+                                }
                             }
                             recording_result = SipSession::recv_recorder_finished(
                                 &mut session.media.recording,
@@ -2082,6 +2106,12 @@ impl RwiCommandProcessor {
                                 tracing::warn!(call_id = %session_call_id, error = %e, "UAC session loop exited with error");
                             }
                             session_cancel.cancel();
+                            let hangup_by = session
+                                .extensions
+                                .read()
+                                .get::<crate::proxy::proxy_call::session_hooks::NormalizedHangupBy>()
+                                .map(|value| value.0.clone());
+                            session.meta.hangup_reason.clone().zip(hangup_by)
                         });
 
                         use crate::proxy::active_call_registry::ActiveProxyCallStatus;
@@ -2115,10 +2145,14 @@ impl RwiCommandProcessor {
                                 cancel_token.cancel();
                             }
                         }
-                        if let Err(e) = session_join.await {
-                            tracing::warn!(%call_id, error = %e, "UAC session join failed");
-                        }
-                        cleanup(cdr_ring_time, cdr_answer_time);
+                        let terminal_hangup = match session_join.await {
+                            Ok(result) => result,
+                            Err(e) => {
+                                tracing::warn!(%call_id, error = %e, "UAC session join failed");
+                                None
+                            }
+                        };
+                        cleanup(cdr_ring_time, cdr_answer_time, terminal_hangup);
                         return;
                     }
                     Ok(Some(Ok((_dialog, resp_opt)))) => {
@@ -2174,8 +2208,14 @@ impl RwiCommandProcessor {
                     }
                     Ok(None) => {
                         let (reason, sip_status) = setup_hangup.take().unwrap_or_default();
-                        // Pre-answer hangup command (CTI cancelled the call).
-                        setup_end_reason = Some(CallRecordHangupReason::Canceled);
+                        // Pre-answer hangup/reject command (CTI or live quality cancelled the call).
+                        setup_end_reason = Some(
+                            session
+                                .meta
+                                .hangup_reason
+                                .clone()
+                                .unwrap_or(CallRecordHangupReason::Canceled),
+                        );
                         let gw = gateway.read();
                         gw.send_to_owner(&crate::rwi::CallHangup {
                             scope: crate::rwi::CallHangupScope::Call,
@@ -2225,7 +2265,7 @@ impl RwiCommandProcessor {
             }
             cancel_token.cancel();
             registry.remove(&call_id);
-            cleanup(cdr_ring_time, cdr_answer_time);
+            cleanup(cdr_ring_time, cdr_answer_time, None);
         });
 
         Ok(CommandResult::Originated {
@@ -3177,6 +3217,9 @@ impl RwiCommandProcessor {
         let gw = self.gateway.read();
         gw.broadcast(&crate::rwi::ConferenceCreated {
             conf_id: conf_id.clone(),
+            call_id: None,
+            agent_id: None,
+            direction: None,
         });
 
         info!(conf_id = %conf_id, "Conference created");
@@ -3231,6 +3274,10 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberJoined {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                leg_id: None,
+                leg_role: None,
+                agent_id: None,
+                direction: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberAdded { conf_id, call_id },
             "added",
@@ -3251,6 +3298,10 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberLeft {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                leg_id: None,
+                leg_role: None,
+                agent_id: None,
+                direction: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberRemoved { conf_id, call_id },
             "removed",
@@ -3480,6 +3531,10 @@ impl RwiCommandProcessor {
                     gw.broadcast(&crate::rwi::ConferenceMemberJoined {
                         conf_id: conf_id.to_string(),
                         call_id: new_call_id.to_string(),
+                        leg_id: None,
+                        leg_role: None,
+                        agent_id: None,
+                        direction: None,
                     });
                 }
 
@@ -3494,6 +3549,10 @@ impl RwiCommandProcessor {
                         gw.broadcast(&crate::rwi::ConferenceMemberLeft {
                             conf_id: conf_id.to_string(),
                             call_id: old_call_id.to_string(),
+                            leg_id: None,
+                            leg_role: None,
+                            agent_id: None,
+                            direction: None,
                         });
                     }
                 }
@@ -3806,18 +3865,22 @@ pub enum CommandResult {
 }
 
 /// Default recorder file for an originated call's `record` option:
-/// `<[recording].path>/<sanitized call_id>.wav` (mirrors
-/// `AppState::get_recorder_file`), creating the directory when needed.
-fn default_originate_recorder_path(server: &SipServerRef, call_id: &str) -> String {
+/// `<output_dir>/<sanitized call_id>.wav` (honoring `[recording].subdir`
+/// `daily`/`hourly` using the call's start timestamp `at`), creating the
+/// directory when needed.
+fn default_originate_recorder_path(
+    server: &SipServerRef,
+    call_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> String {
     let policy_guard = server.recording_policy.load();
-    let root = policy_guard
+    let dir = policy_guard
         .as_ref()
         .as_ref()
-        .map(|policy| policy.recorder_path())
-        .unwrap_or_else(crate::config::default_config_recorder_path);
-    let root = std::path::Path::new(&root);
-    let _ = std::fs::create_dir_all(root);
-    let mut file = root.join(crate::utils::sanitize_id(call_id));
+        .map(|policy| policy.recording_output_dir(at))
+        .unwrap_or_else(|| std::path::PathBuf::from(crate::config::default_config_recorder_path()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut file = dir.join(crate::utils::sanitize_id(call_id));
     file.set_extension("wav");
     file.to_string_lossy().to_string()
 }

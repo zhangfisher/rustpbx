@@ -10,10 +10,60 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use rsipstack::dialog::dialog::DialogState;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
+
+/// The committed blind-transfer release rides the transferor's BYE in a
+/// standard RFC 3326 `Reason` header — the release IS why the leg ends —
+/// as `<protocol>;text="<base64url(JSON BlindTransferRelease)>"`. A quoted
+/// string has no length limit, so the ~0.5 KB payload fits; the RFC 7433 UUI
+/// header cannot carry it (256-octet cap) and custom `X-*` headers are not
+/// allowed on the wire.
+pub(super) const BLIND_RELEASE_REASON_PROTOCOL: &str = "RustPBX-Blind-Release";
+
+/// Build the `Reason` header carrying `release` for the transferor's BYE.
+pub(super) fn blind_release_reason_header(
+    release: &crate::rwi::event::BlindTransferRelease,
+) -> Option<rsipstack::sip::Header> {
+    use base64::Engine as _;
+
+    let body = serde_json::to_vec(release).ok()?;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body);
+    Some(rsipstack::sip::Header::Reason(rsipstack::sip::Reason::new(
+        format!("{BLIND_RELEASE_REASON_PROTOCOL};text=\"{encoded}\""),
+    )))
+}
+
+/// Read the committed release from a BYE's `Reason` headers: exactly one
+/// header with our protocol token and a well-formed payload, else `None`.
+pub(super) fn blind_release_from_reason(
+    headers: &rsipstack::sip::Headers,
+) -> Option<crate::rwi::event::BlindTransferRelease> {
+    use base64::Engine as _;
+
+    let mut facts = headers.iter().filter_map(|header| match header {
+        rsipstack::sip::Header::Reason(reason)
+            if reason.value().trim_start().starts_with(BLIND_RELEASE_REASON_PROTOCOL) =>
+        {
+            let text = reason
+                .value()
+                .split_once("text=\"")
+                .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?;
+            Some(text.trim().to_string())
+        }
+        _ => None,
+    });
+    let encoded = facts.next()?;
+    if facts.next().is_some() {
+        return None;
+    }
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()?;
+    serde_json::from_slice(&data).ok()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferDisposition {
@@ -598,6 +648,29 @@ enum BlindTransferRoute {
     },
 }
 
+/// A routed IVR jump in flight: the route point resolved to a SIP forward
+/// target while the executor advertised `_ivr_resume`, so the customer leg is
+/// being anchored onto a freshly dialled `transfer-*` leg instead of falling
+/// back to the IVR app. Completion/failure is owned by
+/// [`SipSession::complete_routed_jump`] / [`SipSession::fail_routed_jump`].
+pub(super) struct RoutedJump {
+    route_point: String,
+    params: HashMap<String, String>,
+    preserve_on_failure: bool,
+    hints: Option<crate::config::DialplanHints>,
+}
+
+/// Outcome of resolving a route point for a transfer: either an application
+/// was started in-session, or the route resolved to a SIP forward target that
+/// the caller should dial as a routed jump (see [`RoutedJump`]).
+enum RoutePointHandoff {
+    Application,
+    Forward(
+        rsipstack::dialog::invitation::InviteOption,
+        Option<crate::config::DialplanHints>,
+    ),
+}
+
 /// Parse a raw transfer target string into a typed `TransferTarget`.
 ///
 /// Delegates prefix dispatch to [`TransferEndpoint::parse`] and enriches the
@@ -992,22 +1065,109 @@ impl SipSession {
         operator_agent: Option<&str>,
         operator_leg_hint: Option<&str>,
     ) -> Option<LegId> {
+        // Diagnosability (tier3 api_blind full-load forensics): the resolved
+        // transferor depends on per-leg stamps that land at different edges
+        // under load — snapshot the inputs whenever a customer-anchored
+        // transfer resolves.
+        let snap = |id: &LegId| {
+            self.legs.get(id).map(|leg| {
+                (
+                    leg.agent_id.clone().unwrap_or_default(),
+                    leg.purpose
+                        .as_ref()
+                        .map(|p| format!("{p:?}"))
+                        .unwrap_or_default(),
+                )
+            })
+        };
+        debug!(
+            session_id = %self.id,
+            direction = %self.context.dialplan.direction,
+            queue = ?self.meta.queue_name,
+            pinned = ?self.pinned_agent_id(),
+            caller = ?snap(&LegId::from("caller")),
+            callee = ?snap(&LegId::from("callee")),
+            "resolve_cc_agent_leg: state"
+        );
         let callee = LegId::from("callee");
+        // The CALLER leg is the CUSTOMER side of a SERVED call: the call
+        // carries separate served-agent attribution — a queue context, or
+        // the callee leg stamped with a DIFFERENT agent than the caller.
+        // The REST transfer's `operator_leg_hint` carries the CALL's id, and
+        // that id is the caller dialog's Call-ID, so the hint would
+        // otherwise pin the customer leg as the "agent leg": the
+        // transfer_source then attributed the transfer to the customer's
+        // caller stamp and the release targeted the wrong leg (tier3
+        // transfer_events_via_webhook: agent_id=1001/customer instead of
+        // 1002/served agent).
+        //
+        // When the callee side carries NO separate attribution, the caller
+        // is the only agent on the call — the dialing agent — and the hint
+        // must resolve it. This shape includes an inbound-signaled session
+        // whose DIRECTION CLASSIFICATION RACED: the agent-dialed internal
+        // call classified Inbound when the callee's realm/locator lookup
+        // missed under load (tier3 api_blind_transfer_to_ivr_outbound solo
+        // vs full-load runs of the same session shape: direction internal
+        // x14 vs inbound x15; owns_originating_seat then stamps no purpose
+        // on the caller, and the dialing agent's stamp lands on BOTH legs —
+        // so direction/purpose are NOT reliable discriminators here, the
+        // callee's separate attribution is).
+        let queue_served = self.meta.queue_name.is_some();
+        let caller_is_customer_side = queue_served
+            || {
+                let callee_agent = self
+                    .legs
+                    .get(&LegId::from("callee"))
+                    .and_then(|c| c.agent_id.as_deref());
+                let caller_agent = self
+                    .legs
+                    .get(&LegId::from("caller"))
+                    .and_then(|l| l.agent_id.as_deref());
+                match callee_agent {
+                    // No served attribution on the callee: the caller is the
+                    // only/owning agent (agent-dialed shape).
+                    None => false,
+                    // Callee attributed: customer side unless it is the very
+                    // same dialing agent's stamp reaching both legs.
+                    Some(a) => caller_agent != Some(a),
+                }
+            };
         // Priority 0 — the operation NAMES its leg: the CTI request's
         // `call_id` is the operator's own dialog Call-ID (the agent's leg is
         // the one the client is on). Exact match only; the `-r{n}` sibling
         // scheme keeps every leg's dialog id unique.
         if let Some(hint) = operator_leg_hint
             && !hint.is_empty()
-            && let Some((id, _)) = self.legs.iter().find(|(id, _)| {
-                id.as_str() == hint
-                    || self
-                        .legs
-                        .get_dialog(id)
-                        .is_some_and(|dialog| dialog.id().call_id == hint)
-            })
         {
-            return Some(id.clone());
+            // Collect EVERY match: on sessions whose dialogs share the call
+            // id (the PBX's outbound dialog reuses the session id), the hint
+            // matches BOTH the caller and the callee dialogs — HashMap order
+            // then decides 50/50 which leg "the operator named", which is no
+            // decision at all (tier3 api_blind_transfer_to_ivr_outbound was
+            // exactly this coin flip: solo runs drew the caller, full-load
+            // runs drew the callee and inverted the parties). An ambiguous
+            // hint is not identifying — the identity-based priorities below
+            // decide; a single match is.
+            let matched: Vec<LegId> = self
+                .legs
+                .iter()
+                .filter(|(id, _)| {
+                    id.as_str() == hint
+                        || self
+                            .legs
+                            .get_dialog(id)
+                            .is_some_and(|dialog| dialog.id().call_id == hint)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if let [id] = matched.as_slice() {
+                if !(caller_is_customer_side && id.as_str() == "caller") {
+                    return Some(id.clone());
+                }
+                // Customer-side caller: fall through to the identity-based
+                // priorities below (the operator-identity match and the
+                // served agent resolve the transferor for the served shape).
+            }
         }
         let callee_live = self
             .legs
@@ -1042,18 +1202,16 @@ impl SipSession {
         let served = self
             .pinned_agent_id()
             .or_else(|| self.session_ext_get("agent_id"));
-        // An INBOUND session's caller leg is the CUSTOMER dialog — even when
-        // the customer device is itself a registered agent (SELF-DISPATCH:
-        // 1003 dialed *81support and ACD handed the call BACK to 1003, whose
-        // device is a support agent). The LegConnected endpoint stamp still
-        // pins agent_id on that customer leg, which used to make the
-        // served-agent match below release THE CUSTOMER on single-step
-        // transfer (production 2026-11-15: the whole call dropped).
-        let inbound_caller_is_customer = self.context.dialplan.direction
-            == crate::call::DialDirection::Inbound;
+        // The same customer-side invariant as the hint branch above (production
+        // 2026-11-15 SELF-DISPATCH: 1003 dialed *81support and ACD handed the
+        // call BACK to 1003, whose device is a support agent — the LegConnected
+        // endpoint stamp pins agent_id on that customer leg, which used to make
+        // the served-agent match release THE CUSTOMER on single-step transfer,
+        // dropping the whole call). Internal A2A calls are covered too: the
+        // attribution contract leaves them to the callee/served side.
         if let Some(agent_id) = served {
             if let Some((id, _)) = self.legs.iter().find(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg.agent_id.as_deref() == Some(agent_id.as_str())
             }) {
                 return Some(id.clone());
@@ -1068,7 +1226,7 @@ impl SipSession {
             // outbound-direction single-step transfer: customer torn down, the
             // agent stayed bridged to the target).
             if let Some((id, _)) = self.legs.iter().find(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg
                         .endpoint
                         .as_deref()
@@ -1087,7 +1245,7 @@ impl SipSession {
             .legs
             .iter()
             .filter(|(id, leg)| {
-                !(inbound_caller_is_customer && id.as_str() == "caller")
+                !(caller_is_customer_side && id.as_str() == "caller")
                     && leg.agent_id.is_some()
             })
             .map(|(id, _)| id.clone());
@@ -1133,12 +1291,25 @@ impl SipSession {
                 return Some(peer.clone());
             }
         }
-        // 2) Positional fallback only when no bridge is armed (the transfer
+        // 2) Virtual transferor (single-leg originate): an RWI originate is a
+        // ONE-leg outbound call — the originator (agent) has no dialog of its
+        // own; the only live leg IS the customer dialog occupying the caller
+        // slot. The customer-anchored transfer dials the target anchored on
+        // that leg; the transferor releases presence only (no BYE — see the
+        // `agent_leg == customer_leg` guards at the release sites). The
+        // endpoint-based callee gate keeps every shape that actually dialed a
+        // callee (device-dialed calls, even pre-answer) on the old
+        // resolution — there the caller slot is the agent's dialog, not the
+        // customer's.
+        let caller = LegId::from("caller");
+        let callee = LegId::from("callee");
+        if agent_leg == &caller && self.virtual_transferor_session(agent_leg) && live(&caller) {
+            return Some(caller);
+        }
+        // 3) Positional fallback only when no bridge is armed (the transfer
         // arrived between bridge re-configurations). Classic inbound keeps
         // working (customer == caller); agent-dialed calls reach here only in
         // the degenerate no-bridge window.
-        let caller = LegId::from("caller");
-        let callee = LegId::from("callee");
         if agent_leg == &caller || agent_leg == &callee {
             let customer = if agent_leg == &caller { callee } else { caller };
             return live(&customer).then_some(customer);
@@ -1190,6 +1361,25 @@ impl SipSession {
             .get(&agent_leg)
             .is_some_and(|leg| matches!(leg.state, LegState::Connected | LegState::Hold))
         {
+            return None;
+        }
+        // The peer-handoff invariant is a hand-off to a DIALOG destination:
+        // the agent exits, its live peer is re-anchored on the SIP target.
+        // Application-scheme targets (`queue:` / `voicemail:` / `toivr:` /
+        // `ivr:` / conference / realtime presets) have their own machinery —
+        // the call itself continues INTO the app. Intercepting those
+        // hijacked app-driven hand-offs into the transfer machinery: an IVR
+        // caller that merely carries an agent stamp (the device username is
+        // a registered agent) was "released" as a virtual transferor when
+        // the IVR handed the call to a queue, the dispatch inherited
+        // `ctx.transferred=true`, and the CSAT survey gate then treated the
+        // served agent's later exit as a transfer-initiator exit — the
+        // survey never started (tier3 test_csat_survey_score_persisted:
+        // csat_score=None).
+        if !matches!(
+            crate::call::TransferEndpoint::parse(target),
+            Some(crate::call::TransferEndpoint::Uri(_))
+        ) {
             return None;
         }
         // The transferee: the transferor's bridge peer (`resolve_cc_customer_leg`
@@ -1417,7 +1607,22 @@ impl SipSession {
                 .await;
             return match result {
                 Ok(()) => {
-                    self.release_api_transfer_agent_leg(&agent_leg).await;
+                    // A routed IVR jump releases the transferor only after the
+                    // jump actually answers (complete_routed_jump owns it) —
+                    // a dial failure must leave the agent in place.
+                    if !self
+                        .pending_customer_transfer_release
+                        .as_ref()
+                        .is_some_and(|pending| pending.routed_jump.is_some())
+                    {
+                        // Virtual transferor (single-leg originate): presence
+                        // only — the "agent leg" is the customer dialog.
+                        if self.virtual_transferor_session(&agent_leg) {
+                            self.release_virtual_transfer_agent(&agent_leg).await;
+                        } else {
+                            self.release_api_transfer_agent_leg(&agent_leg).await;
+                        }
+                    }
                     crate::call::runtime::CommandResult::success()
                 }
                 Err(e) => crate::call::runtime::CommandResult::failure(e.to_string()),
@@ -1756,6 +1961,9 @@ impl SipSession {
         prepared_route: Option<crate::config::RouteResult>,
     ) -> Result<()> {
         let target = parse_transfer_target(&target);
+        // The customer's media leg snapshot, taken before any successor
+        // starts — the routed IVR jump anchors its dial on it.
+        let previous_media_leg = self.app_media_leg.read().clone();
         if disposition == TransferDisposition::AwaitResult
             && !matches!(target, TransferTarget::Sip { .. })
         {
@@ -1878,15 +2086,98 @@ impl SipSession {
                 let mut params = params;
                 self.inject_transfer_origin_params(&leg_id, &mut params)
                     .await;
-                let result = self
-                    .start_route_point_app(
+                let routed = self
+                    .route_point_handoff(
                         &name,
-                        params,
-                        headers,
+                        &params,
+                        &headers,
                         prepared_route,
                         disposition == TransferDisposition::PreserveOnFailure,
                     )
                     .await;
+                let result = match routed {
+                    Ok(RoutePointHandoff::Forward(option, hints)) => {
+                        // Routed IVR jump (`_ivr_resume`): anchor the customer
+                        // leg and dial the route target on a dedicated
+                        // `transfer-*` leg. The answer edge completes the
+                        // handoff (`complete_routed_jump`); a dial failure
+                        // falls back to the IVR app (`fail_routed_jump`).
+                        let customer_leg = previous_media_leg.unwrap_or_else(|| {
+                            if self.context.dialplan.direction
+                                == crate::call::DialDirection::Outbound
+                                && self.legs.get(&LegId::from("callee")).is_some_and(|leg| {
+                                    matches!(leg.state, LegState::Connected | LegState::Hold)
+                                })
+                            {
+                                LegId::from("callee")
+                            } else {
+                                LegId::from("caller")
+                            }
+                        });
+                        let agent_leg = if leg_id != customer_leg {
+                            leg_id.clone()
+                        } else if customer_leg == LegId::from("caller") {
+                            self.resolve_transfer_leg()
+                        } else {
+                            LegId::from("caller")
+                        };
+                        let realm = self.server.proxy_config.load().select_realm("");
+                        let target = crate::call::build_sip_uri(&name, &realm);
+                        let base = crate::call::Location {
+                            aor: option.callee.clone(),
+                            ..Default::default()
+                        };
+                        let location =
+                            Self::forward_transfer_location(&base, option, hints.as_ref());
+                        let target_leg = LegId::new(format!("transfer-{}", uuid::Uuid::new_v4()));
+                        let jump_headers = headers
+                            .iter()
+                            .map(|(name, value)| {
+                                rsipstack::sip::headers::make_header(name, value.clone())
+                            })
+                            .collect();
+                        let jump = RoutedJump {
+                            route_point: name.clone(),
+                            params: params.clone(),
+                            preserve_on_failure: disposition
+                                == TransferDisposition::PreserveOnFailure,
+                            hints,
+                        };
+                        let dial = self
+                            .handle_add_leg_routed(
+                                target.clone(),
+                                Some(target_leg.clone()),
+                                jump_headers,
+                                Some(customer_leg.clone()),
+                                None,
+                                location,
+                                None,
+                            )
+                            .await;
+                        match dial {
+                            Ok(_) => {
+                                self.pending_customer_transfer_release =
+                                    Some(PendingCustomerTransferRelease {
+                                        agent_leg,
+                                        customer_leg,
+                                        target_leg,
+                                        target_display: target,
+                                        transfer_source: self.stashed_transfer_source(),
+                                        attribution_handed_over: false,
+                                        routed_jump: Some(jump),
+                                    });
+                                // The jump owns the lifecycle from here: no
+                                // `toivr:` app event, no Detach leg removal —
+                                // the answer edge completes the handoff (or
+                                // falls back to `toivr:`).
+                                return Ok(());
+                            }
+                            Err(error) => self.fail_routed_jump(jump, error).await,
+                        }
+                    }
+                    Ok(RoutePointHandoff::Application) => Ok(()),
+                    Err(error) => Err(error),
+                };
                 if result.is_ok() {
                     self.bind_suspended_ivr_exec_to_current_app().await;
                     self.meta.ivr_flow_suspended = false;
@@ -2463,6 +2754,7 @@ impl SipSession {
                                 target,
                                 headers,
                                 registered_location,
+                                None,
                             )
                             .await;
                     }
@@ -2483,9 +2775,16 @@ impl SipSession {
         };
         match routed {
             Ok(BlindTransferRoute::Dial(routed, hints)) => {
+                // The matched route's caller rewrite (from.user / from.host)
+                // is the identity the transfer leg must present.
+                let caller = hints
+                    .as_ref()
+                    .and_then(|hints| hints.rewritten_caller.clone());
                 self.track_routed_leg_hints(hints);
-                self.dial_customer_transfer_leg(agent_leg, customer_leg, target, headers, routed)
-                    .await
+                self.dial_customer_transfer_leg(
+                    agent_leg, customer_leg, target, headers, routed, caller,
+                )
+                .await
             }
             Ok(BlindTransferRoute::Queue { queue, hints }) => {
                 self.track_routed_leg_hints(hints);
@@ -2554,6 +2853,7 @@ impl SipSession {
         target: &str,
         headers: &HashMap<String, String>,
         location: crate::call::Location,
+        caller_override: Option<rsipstack::sip::Uri>,
     ) -> Result<()> {
         let target_leg = LegId::new(format!("transfer-{}", uuid::Uuid::new_v4()));
         if let Err(error) = self.handle_unhold(customer_leg.clone()).await {
@@ -2616,6 +2916,7 @@ impl SipSession {
             Some(customer_leg.clone()),
             target_agent,
             location,
+            caller_override,
         )
         .await?;
         // The transferring agent is released when the target ANSWERS
@@ -2634,6 +2935,7 @@ impl SipSession {
             target_display: target_display.clone(),
             transfer_source: source.clone(),
             attribution_handed_over: false,
+            routed_jump: None,
         });
         // The bridge defers until the target leg negotiates; LegConnected
         // re-runs it for the answered pair (the media pair is REGISTERED
@@ -2654,7 +2956,16 @@ impl SipSession {
         // The ATTRIBUTION hand-over stays on the target's answer edge (the
         // CC hook reads the session pin when the leg connects — the target
         // leg has no agent stamp at dial time).
-        self.release_api_transfer_agent_leg(agent_leg).await;
+        //
+        // Virtual transferor (single-leg originate): the agent has NO dialog
+        // — `agent_leg == customer_leg` is the same caller leg, and removing
+        // it would hang up the party that must keep talking. Release the
+        // transferor's presence only.
+        if agent_leg == customer_leg {
+            self.release_virtual_transfer_agent(agent_leg).await;
+        } else {
+            self.release_api_transfer_agent_leg(agent_leg).await;
+        }
         self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
             call_id: self.context.session_id.to_string(),
             transfer_target: Some(target_display.clone()),
@@ -2662,6 +2973,37 @@ impl SipSession {
             transfer_source: source.clone(),
         });
         Ok(())
+    }
+
+    /// Presence-only transferor release for the virtual-transferor originate
+    /// shape: the CC state must observe the agent's departure (transferred,
+    /// disconnect hooks) but there is no dialog to BYE — the "agent leg" is
+    /// the customer dialog that keeps talking.
+    async fn release_virtual_transfer_agent(&mut self, agent_leg: &LegId) {
+        self.mark_transferred_with(None);
+        let mut ctx = self.session_hook_ctx_for_leg(agent_leg);
+        ctx.transferred = true;
+        for hook in self.server.session_hooks.iter() {
+            hook.on_agent_disconnected(&ctx, &*self.app_runtime).await;
+        }
+    }
+
+    /// The single-leg originate shape: the transferring agent has no dialog
+    /// of its own — the resolved agent leg IS the customer dialog (the only
+    /// live leg, occupying the caller slot of an outbound originate). The
+    /// callee-slot check must match the constructor-seeded shell EXACTLY
+    /// (no endpoint, never left Initializing, never given a dialog): any real
+    /// dial stamps an endpoint onto it (device-dialed calls dial the customer
+    /// there — even pre-answer — so they never look single-leg here), and a
+    /// queue/app flow connects a live customer party through it.
+    fn virtual_transferor_session(&self, agent_leg: &LegId) -> bool {
+        agent_leg.as_str() == "caller"
+            && self.context.dialplan.direction == crate::call::DialDirection::Outbound
+            && self.legs.get(&LegId::from("callee")).is_none_or(|leg| {
+                leg.endpoint.is_none()
+                    && leg.state == LegState::Initializing
+                    && self.legs.get_dialog(&LegId::from("callee")).is_none()
+            })
     }
 
     /// Consume the pending customer-transfer release if `leg_id` is its
@@ -2740,13 +3082,235 @@ impl SipSession {
             agent_leg = %pending.agent_leg,
             "customer blind transfer complete; releasing the transferor"
         );
-        self.release_api_transfer_agent_leg(&pending.agent_leg).await;
-        self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+        // One committed release shared by both producers: the dispatcher's
+        // `call_transferred` and the transferor node's leg `call_hangup`.
+        // When the transferor's leg lives on another node, the release BYE
+        // carries the facts (RFC 3326 Reason) so that node publishes the same
+        // release instead of re-deriving it.
+        let transfer = crate::rwi::CallTransferred {
             call_id: self.context.session_id.to_string(),
             transfer_target: Some(pending.target_display),
             transfer_target_type: Some("sip".to_string()),
             transfer_source: pending.transfer_source,
-        });
+        };
+        // Virtual transferor (single-leg originate): the "agent leg" IS the
+        // customer dialog that must KEEP talking — no release BYE (and no
+        // blind-release Reason header, which rides the same dialog).
+        let virtual_transferor = pending.agent_leg == pending.customer_leg;
+        let mut blind_release = None;
+        if !virtual_transferor
+            && self
+                .legs
+                .get(&pending.agent_leg)
+                .is_some_and(|leg| leg.remote_registered)
+            && let Some(dialog) = self.legs.get_dialog(&pending.agent_leg)
+            && let Some(gateway) = &self.server.rwi_gateway
+            && let Some(release) = gateway.read().blind_transfer_release(&transfer)
+        {
+            self.blind_release_byes.insert(dialog.id(), release.clone());
+            blind_release = Some(release);
+        }
+        if virtual_transferor {
+            self.release_virtual_transfer_agent(&pending.agent_leg).await;
+        } else {
+            self.release_api_transfer_agent_leg(&pending.agent_leg).await;
+        }
+        if let Some(blind_transfer_release) = blind_release {
+            self.emit_typed_rwi_event(&crate::rwi::event::BlindTransferDispatched {
+                transfer,
+                blind_transfer_release,
+            });
+        } else {
+            self.emit_typed_rwi_event(&transfer);
+        }
+    }
+
+    /// A routed IVR jump (`_ivr_resume` route-point jump) answered: bridge the
+    /// customer onto the jump target, hand the lifecycle over, and release the
+    /// transferor. Any gate that fails tears the target leg down and falls
+    /// back to the IVR app (`fail_routed_jump`).
+    pub(super) async fn complete_routed_jump(
+        &mut self,
+        mut pending: PendingCustomerTransferRelease,
+        answer_sdp: Option<String>,
+    ) -> Result<()> {
+        let jump = pending
+            .routed_jump
+            .take()
+            .expect("routed IVR jump");
+        let customer = &pending.customer_leg;
+        let target = &pending.target_leg;
+
+        // A 200 alone cannot complete the handoff. Both parties must still
+        // be available and the media bridge must use the negotiated target.
+        let ready = answer_sdp.is_some()
+            && self
+                .legs
+                .get_dialog(target)
+                .is_some_and(|dialog| !dialog.state().is_terminated())
+            && self
+                .legs
+                .get_dialog(customer)
+                .is_none_or(|dialog| !dialog.state().is_terminated())
+            && self
+                .legs
+                .media_leg(target)
+                .is_some_and(|peer| peer.negotiated().is_some())
+            && self
+                .legs
+                .media_leg(customer)
+                .is_some_and(|peer| peer.negotiated().is_some())
+            && self.legs.get(customer).is_some_and(|leg| {
+                matches!(leg.state, LegState::Connected | LegState::Hold)
+            });
+        if !ready {
+            let _ = self
+                .handle_remove_leg(target.clone(), Some("missing_transfer_media".into()))
+                .await;
+            return self
+                .fail_routed_jump(jump, anyhow!("Routed IVR jump has no usable SIP answer"))
+                .await;
+        }
+
+        if self
+            .legs
+            .get(customer)
+            .is_some_and(|leg| leg.state == LegState::Hold)
+        {
+            self.handle_unhold(customer.clone()).await.ok();
+        }
+        if let Some(sdp) = answer_sdp {
+            self.legs.set_answer(target.clone(), sdp);
+        }
+        self.mark_leg_connected_if_not_held(target);
+        if !self.setup_bridge(customer.clone(), target.clone()).await
+            || !(self.bridge.active && self.bridge.legs.len() == 2)
+        {
+            let _ = self
+                .handle_remove_leg(target.clone(), Some("transfer_bridge_failed".into()))
+                .await;
+            return self
+                .fail_routed_jump(jump, anyhow!("Could not bridge the routed IVR jump"))
+                .await;
+        }
+
+        self.track_routed_leg_hints(jump.hints);
+        self.meta.transfer_return_app = None;
+        self.meta.transfer_in_progress = false;
+        self.meta.ivr_flow_suspended = false;
+        self.meta.ever_connected_callee = true;
+        self.mark_transferred_with(Some(
+            serde_json::json!({ "target": pending.target_display, "kind": "sip" }),
+        ));
+        self.sync_rtp_timeout_pause();
+
+        let transition_id = jump
+            .params
+            .get("handoff_id")
+            .filter(|id| !id.is_empty());
+        let source_node = pending
+            .transfer_source
+            .as_ref()
+            .and_then(|source| source.ivr_node_id.as_ref());
+        if let Some(id) = transition_id {
+            self.extensions.write().insert(crate::rwi::event::IvrJumpResult {
+                id: id.clone(),
+                target: pending.target_display.clone(),
+                node: source_node.cloned().unwrap_or_default(),
+                answered_at: chrono::Utc::now().to_rfc3339(),
+            });
+        }
+        let transfer = crate::rwi::CallTransferred {
+            call_id: self.context.session_id.to_string(),
+            transfer_target: Some(pending.target_display.clone()),
+            transfer_target_type: Some("sip".to_string()),
+            transfer_source: pending.transfer_source,
+        };
+        if let Some(id) = transition_id {
+            self.emit_typed_rwi_event(&crate::rwi::event::IvrJumpTransferred {
+                transfer,
+                handoff_id: id,
+            });
+        } else {
+            self.emit_typed_rwi_event(&transfer);
+        }
+        self.emit_suspended_flow_session_end(crate::call::app::ivr::provider::SessionEndReason {
+            reason: crate::call::app::ivr::provider::SessionEndTag::Transfer,
+            detail: Some(pending.target_display.clone()),
+        })
+        .await;
+
+        // Send the result to the requester before releasing the old leg.
+        self.complete_suspended_ivr_exec_transferred(pending.target_display.clone())
+            .await;
+        if pending.agent_leg != *customer
+            && self.legs.get(&pending.agent_leg).is_some_and(|leg| {
+                matches!(leg.state, LegState::Connected | LegState::Hold)
+            })
+        {
+            self.release_api_transfer_agent_leg(&pending.agent_leg).await;
+        }
+        self.clear_agent_attribution();
+        Ok(())
+    }
+
+    pub(super) async fn release_routed_jump_hints(&self, jump: RoutedJump) {
+        self.release_unused_route_hints(jump.hints).await;
+    }
+
+    async fn release_unused_route_hints(&self, hints: Option<crate::config::DialplanHints>) {
+        if let Some(hints) = hints
+            && !hints.concurrency_holds.is_empty()
+            && let Some(limiter) = self.server.frequency_limiter.as_ref()
+        {
+            crate::call::policy::PolicyGuard::release_concurrency_holds(
+                &hints.concurrency_holds,
+                limiter.as_ref(),
+            )
+            .await;
+        }
+    }
+
+    async fn fail_routed_jump(&mut self, jump: RoutedJump, error: anyhow::Error) -> Result<()> {
+        self.release_unused_route_hints(jump.hints).await;
+        self.meta.transfer_in_progress = false;
+        self.sync_rtp_timeout_pause();
+        let result = self
+            .try_route_point_fallback_or_terminate(
+                error,
+                &format!("toivr:{}", jump.route_point),
+                &jump.params,
+                jump.preserve_on_failure,
+            )
+            .await;
+        if let Err(error) = &result {
+            self.fail_suspended_ivr_handoff("handoff_start_failed", error.to_string())
+                .await;
+        } else {
+            self.bind_suspended_ivr_exec_to_current_app().await;
+            self.meta.ivr_flow_suspended = false;
+        }
+        result
+    }
+
+    /// Re-aim a pre-resolved location at the routed target: the jump INVITE
+    /// must present the route table's destination/credentials/headers (and
+    /// outbound trunk), not the bare route-point AOR.
+    fn forward_transfer_location(
+        location: &crate::call::Location,
+        option: rsipstack::dialog::invitation::InviteOption,
+        hints: Option<&crate::config::DialplanHints>,
+    ) -> crate::call::Location {
+        let mut routed = location.clone();
+        routed.contact_raw = Some(option.callee.to_string());
+        routed.aor = option.callee;
+        routed.destination = option.destination;
+        routed.credential = option.credential;
+        routed.headers = option.headers;
+        routed.outbound_trunk = hints
+            .and_then(|hints| hints.extensions.get::<crate::call::OutboundTrunkContext>())
+            .cloned();
+        routed
     }
 
     /// Target leg failed/ended before answering: restore the original
@@ -2758,6 +3322,12 @@ impl SipSession {
         pending: PendingCustomerTransferRelease,
         reason: &str,
     ) {
+        // A routed IVR jump that lost its target leg before answering is not
+        // a restore — it falls back to the IVR app (or terminates per policy).
+        if let Some(jump) = pending.routed_jump {
+            let _ = self.fail_routed_jump(jump, anyhow!("{reason}")).await;
+            return;
+        }
         warn!(
             session_id = %self.id,
             target = %pending.target_display,
@@ -2766,6 +3336,15 @@ impl SipSession {
         );
         self.meta.transfer_in_progress = false;
         self.sync_rtp_timeout_pause();
+        // Virtual transferor (single-leg originate): the transferor never
+        // left, so a failed target leaves the original single-leg call as it
+        // was — clear the deferred customer↔target bridge instead of
+        // re-arming (customer == agent would bridge a leg with itself).
+        if self.virtual_transferor_session(&pending.agent_leg) {
+            self.clear_bridge().await;
+            self.update_media_path().await;
+            return;
+        }
         let agent_alive = self.legs.get(&pending.agent_leg).is_some_and(|leg| {
             matches!(leg.state, LegState::Connected | LegState::Hold)
         });
@@ -3382,14 +3961,14 @@ impl SipSession {
         }
     }
 
-    async fn start_route_point_app(
+    async fn route_point_handoff(
         &mut self,
         route_point: &str,
-        variables: HashMap<String, String>,
-        transfer_headers: HashMap<String, String>,
+        variables: &HashMap<String, String>,
+        transfer_headers: &HashMap<String, String>,
         prepared_route: Option<crate::config::RouteResult>,
         preserve_on_failure: bool,
-    ) -> Result<()> {
+    ) -> Result<RoutePointHandoff> {
         let caller = self
             .context
             .dialplan
@@ -3397,7 +3976,7 @@ impl SipSession {
             .clone()
             .ok_or_else(|| anyhow!("route-point transfer has no caller identity"))?;
         let mut route_context = self
-            .transfer_app_route_context(route_point, variables.clone(), &transfer_headers)
+            .transfer_app_route_context(route_point, variables.clone(), transfer_headers)
             .await;
         let routed = if let Some(route) = prepared_route {
             Some(route)
@@ -3425,8 +4004,8 @@ impl SipSession {
                     option.headers.as_deref().unwrap_or_default(),
                 );
                 let transfer_headers = transfer_headers
-                    .into_iter()
-                    .map(|(name, value)| rsipstack::sip::Header::Other(name, value))
+                    .iter()
+                    .map(|(name, value)| rsipstack::sip::Header::Other(name.clone(), value.clone()))
                     .collect::<Vec<_>>();
                 route_context.sip_headers =
                     crate::call::app::merge_sip_headers(&routed_headers, &transfer_headers);
@@ -3444,12 +4023,13 @@ impl SipSession {
                         .try_route_point_fallback_or_terminate(
                             error,
                             &format!("toivr:{route_point}"),
-                            &variables,
+                            variables,
                             preserve_on_failure,
                         )
-                        .await;
+                        .await
+                        .map(|()| RoutePointHandoff::Application);
                 }
-                Ok(())
+                Ok(RoutePointHandoff::Application)
             }
             Some(crate::config::RouteResult::Abort(code, reason)) => {
                 let status = code.code();
@@ -3466,46 +4046,66 @@ impl SipSession {
                     Some(status),
                 )
                 .await
+                .map(|()| RoutePointHandoff::Application)
             }
             Some(crate::config::RouteResult::Forward(targets)) => {
+                // `_ivr_resume` + a dialable destination = routed IVR jump:
+                // the customer leg anchors onto the route target and the tree
+                // hands its lifecycle over (no toivr re-start). The hints ride
+                // the jump (tracked on completion, released on failure) —
+                // NOT tracked here.
+                if variables.get("_ivr_resume").is_some_and(|value| value == "1")
+                    && let Some(position) =
+                        targets.iter().position(|target| target.option.destination.is_some())
+                {
+                    let mut targets = targets;
+                    let target = targets.swap_remove(position);
+                    return Ok(RoutePointHandoff::Forward(target.option, target.hints));
+                }
                 // A transfer uses a single routed target.
-                self.track_routed_leg_hints(targets.into_iter().next().and_then(|target| target.hints));
+                self.track_routed_leg_hints(
+                    targets.into_iter().next().and_then(|target| target.hints),
+                );
                 self.try_route_point_fallback_or_terminate(
                     anyhow!("route point did not resolve to an application"),
                     &format!("toivr:{route_point}"),
-                    &variables,
+                    variables,
                     preserve_on_failure,
                 )
                 .await
+                .map(|()| RoutePointHandoff::Application)
             }
             Some(crate::config::RouteResult::NotHandled(_, hints)) => {
                 self.track_routed_leg_hints(hints);
                 self.try_route_point_fallback_or_terminate(
                     anyhow!("route point did not resolve to an application"),
                     &format!("toivr:{route_point}"),
-                    &variables,
+                    variables,
                     preserve_on_failure,
                 )
                 .await
+                .map(|()| RoutePointHandoff::Application)
             }
             Some(crate::config::RouteResult::Queue { hints, .. }) => {
                 self.track_routed_leg_hints(hints);
                 self.try_route_point_fallback_or_terminate(
                     anyhow!("route point resolved to an unsupported queue"),
                     &format!("toivr:{route_point}"),
-                    &variables,
+                    variables,
                     preserve_on_failure,
                 )
                 .await
+                .map(|()| RoutePointHandoff::Application)
             }
             None => {
                 self.try_route_point_fallback_or_terminate(
                     anyhow!("route point was not handled"),
                     &format!("toivr:{route_point}"),
-                    &variables,
+                    variables,
                     preserve_on_failure,
                 )
                 .await
+                .map(|()| RoutePointHandoff::Application)
             }
         }
     }

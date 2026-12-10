@@ -16,6 +16,18 @@ pub struct CallMeta {
     /// network boundary via the RFC 7433 `User-to-User` header
     /// (`purpose=call-center`, see `call::uui`).
     pub root_session_id: Option<String>,
+    /// Verified business parent of a device-dialed consultation.
+    pub consult_parent_session_id: Option<String>,
+    /// Main-call direction captured when the consultation parent was
+    /// verified. The synthesized local-3-way conference family attributes
+    /// its business facts to the MAIN call, so its events must carry the
+    /// parent's direction, not the consult leg's `outbound` (2026-12-02
+    /// vendor report). `None` when the parent's meta was not resolvable at
+    /// consult setup — the event then falls back to the meta-level
+    /// enrichment like today.
+    pub consult_parent_direction: Option<String>,
+    /// Originator's consultation ID for business events on the receiving node.
+    pub consult_session_id: Option<String>,
     /// Declared dial intent inherited from the dispatching node when this
     /// session terminates a child-leg INVITE of another node's logical call
     /// (`"agent"` / `"consult"` / `"transfer"` — the UUI `leg=` parameter,
@@ -52,19 +64,26 @@ pub struct CallMeta {
     pub hangup_reason: Option<CallRecordHangupReason>,
     /// Diagnostics from the command that ended this call, persisted only in End.detail.
     pub hangup_trace_detail: Option<serde_json::Value>,
-    /// Which dialog sent the FIRST BYE of the terminal hangup — attribution
-    /// context for the RWI `call_hangup.hangup_by` normalization. `ByCallee`
-    /// means different parties in different call shapes: on an inbound CC
-    /// call the callee side IS the agent (`"agent"`), but on an outbound
-    /// (CTI click-to-dial) call the remote party of the caller/A dialog is
-    /// the CUSTOMER, so `ByCallee` must normalize to `"callee"`. Written
-    /// once, together with the FIRST `hangup_reason` assignment from a
-    /// dialog termination; later cascade BYEs must not overwrite it.
-    /// Values: `"caller_remote"` (remote BYE on the caller/A dialog —
-    /// stamped for OUTBOUND sessions only, where that remote is the
-    /// customer), `"callee_remote"` (remote BYE on a callee/agent dialog —
-    /// the agent hung up), `"local"` (we sent the BYE). `None` for
-    /// non-BYE terminal paths (cancel, autohangup, IVR/system hangup).
+    /// Which dialog sent the FIRST BYE of the terminal hangup, plus whether
+    /// that dialog's REMOTE party is a CC agent — attribution context for the
+    /// RWI `call_hangup.hangup_by` normalization (and the CDR / `cc_calls`
+    /// surfaces that consume the same normalized value). `ByCallee` means
+    /// different parties in different call shapes: on an inbound CC call the
+    /// callee side IS the agent (`"agent"`), but on an outbound direct
+    /// softphone dial the callee dialog's remote is the CUSTOMER
+    /// (`"callee"`), while the caller dialog's remote is the SEAT
+    /// (`"agent"`). Position alone is therefore never enough. Written once,
+    /// together with the FIRST `hangup_reason` assignment from a dialog
+    /// termination; later cascade BYEs must not overwrite it.
+    /// Values: `"caller_remote"` (legacy: remote BYE on the caller/A dialog,
+    /// stamped for OUTBOUND sessions where that remote is the customer),
+    /// `"callee_remote"` (legacy: remote BYE on a callee dialog, assumed to
+    /// be the agent), `"caller_remote_agent"` / `"callee_remote_agent"`
+    /// (remote BYE whose leg carries RAW agent attribution — `agent_id` or
+    /// `LegPurpose::Agent`), `"caller_remote_customer"` /
+    /// `"callee_remote_customer"` (remote BYE from a non-agent party), and
+    /// `"local"` (we sent the BYE). `None` for non-BYE terminal paths
+    /// (cancel, autohangup, IVR/system hangup).
     pub hangup_by_side: Option<String>,
     pub hangup_messages: Vec<SessionHangupMessage>,
     pub last_error: Option<(StatusCode, Option<String>)>,
@@ -149,6 +168,12 @@ pub struct CallMeta {
     /// One-shot: the `RelayArmFailure` command was already handled (bridge
     /// forced into transcode mode). Duplicate commands are ignored.
     pub relay_arm_failure_handled: bool,
+    /// One-shot: the shortened RTP watchdog (30 s) was armed after a relay
+    /// arm failure. Transcoding only helps if media eventually flows —
+    /// without this watchdog a call whose peer never produces usable ICE
+    /// (field 2026-12-09: browser with only private host candidates) stayed
+    /// "connected" but silent for 70 s until the generic RTP watchdog.
+    pub relay_arm_grace_armed: bool,
     /// One-shot: the media-health snapshot monitor has been spawned for this
     /// session's bridge (writes `media_health` trace entries + fires
     /// `proxy.media_stalled`).

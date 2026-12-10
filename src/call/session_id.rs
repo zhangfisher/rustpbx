@@ -125,6 +125,164 @@ pub fn normalize_custom(candidate: &str) -> Option<String> {
     Some(v.to_string())
 }
 
+/// Additive consultation identity for cluster delivery — RFC 7433 UUI data
+/// segments (`consult-parent=` / `consult-session=` parameters on the CC
+/// UUI header, see `call::uui::set_uui_consult_params`). Callers must first
+/// verify the source is a cluster peer with a declared child-leg intent;
+/// the params are correlation hints, never hard constraints.
+pub(crate) fn extract_peer_consultation_ids(request: &Request) -> Option<(String, String)> {
+    let uui = crate::call::uui::extract_cc_uui(&request.headers)?;
+    let parent = normalize_custom(uui.consult_parent.as_deref()?)?;
+    let child = normalize_custom(uui.consult_session.as_deref()?)?;
+    (child != parent).then_some((parent, child))
+}
+
+/// Attended-transfer commit facts ride the `consult-state=talk` UUI header
+/// (RFC 7433) as parameters — never a custom header. The dispatching node
+/// stamps them on the UPDATE toward the retained participant's registration
+/// node; that node trusts them only from a cluster transport peer AND only
+/// when they match the consult ids captured by the original cluster INVITE.
+pub(crate) const COMMIT_ROOT: &str = "commit-root";
+pub(crate) const COMMIT_CONSULT: &str = "commit-consult";
+pub(crate) const COMMIT_DIRECTION: &str = "commit-direction";
+pub(crate) const COMMIT_TRANSFEROR: &str = "commit-transferor";
+pub(crate) const COMMIT_PARTIES: &str = "commit-parties";
+pub(crate) const COMMIT_PARAMS: [&str; 5] = [
+    COMMIT_ROOT,
+    COMMIT_CONSULT,
+    COMMIT_DIRECTION,
+    COMMIT_TRANSFEROR,
+    COMMIT_PARTIES,
+];
+
+/// The commit facts read from one `consult-state` UUI header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttendedCommit {
+    pub root: String,
+    pub consult: String,
+    pub direction: String,
+    pub transferor: Option<String>,
+    /// JSON `RootCallInfo`, when the dispatching node captured the parties.
+    pub parties: Option<String>,
+}
+
+/// Parse the commit facts: exactly one UUI header may carry them.
+pub(crate) fn attended_commit_from_headers(
+    headers: &rsipstack::sip::Headers,
+) -> Option<AttendedCommit> {
+    let commits: Vec<String> = headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME))
+        .map(|h| h.value().to_string())
+        .filter(|v| crate::call::uui::uui_param(v, COMMIT_ROOT).is_some())
+        .collect();
+    if commits.len() != 1 {
+        return None;
+    }
+    let value = &commits[0];
+    Some(AttendedCommit {
+        root: crate::call::uui::uui_param(value, COMMIT_ROOT)?,
+        consult: crate::call::uui::uui_param(value, COMMIT_CONSULT)?,
+        direction: crate::call::uui::uui_param(value, COMMIT_DIRECTION)?,
+        transferor: crate::call::uui::uui_param(value, COMMIT_TRANSFEROR),
+        parties: crate::call::uui::uui_param(value, COMMIT_PARTIES),
+    })
+}
+
+/// Build the `consult-state=talk` UUI value carrying the commit facts.
+pub(crate) fn attended_commit_uui_value(
+    root: &str,
+    consult: &str,
+    direction: &str,
+    transferor: &str,
+    parties: Option<&serde_json::Value>,
+) -> String {
+    let mut params: Vec<(&str, &str)> = vec![
+        (COMMIT_ROOT, root),
+        (COMMIT_CONSULT, consult),
+        (COMMIT_DIRECTION, direction),
+        (COMMIT_TRANSFEROR, transferor),
+    ];
+    let parties_json = parties.map(serde_json::Value::to_string);
+    if let Some(parties) = parties_json.as_deref() {
+        params.push((COMMIT_PARTIES, parties));
+    }
+    crate::call::uui::append_uui_params("consult-state=talk", &params)
+}
+
+/// A From-header URI parameter (RFC 3261) by which a dispatching node opts
+/// its routed consultation leg into the DATA JOIN: the registration node
+/// then correlates the attended-transfer outcome with the selected peer
+/// dialog (`call_consultation_outcome`). A URI parameter — not a header —
+/// because older dispatchers copy custom headers from registrations and
+/// could not produce the matching outcome.
+pub(crate) const CONSULT_DATA_JOIN_PARAM: &str = "cc-consult-data-join-v1";
+
+/// Whether the peer's INVITE opted into the consultation data join: exactly
+/// one generated From marker (see [`generated_from_marker`]).
+pub(crate) fn peer_consultation_uses_data_join(request: &Request) -> bool {
+    generated_from_marker(request, CONSULT_DATA_JOIN_PARAM)
+}
+
+/// Whether the request's generated From header carries exactly one
+/// valueless `marker` URI parameter (RFC 3261). Only the dispatcher that
+/// generated the From can supply it: location-supplied headers can carry
+/// arbitrary copied metadata from older nodes, so a header alone never
+/// proves the origin.
+fn generated_from_marker(request: &Request, marker: &str) -> bool {
+    use rsipstack::sip::{Param, ToTypedHeader};
+
+    let mut from_headers = request.headers.iter().filter(|header| {
+        header.name().eq_ignore_ascii_case("From") || header.name().eq_ignore_ascii_case("f")
+    });
+    let Some(rsipstack::sip::Header::From(from)) = from_headers.next() else {
+        return false;
+    };
+    if from_headers.next().is_some() {
+        return false;
+    }
+    let Ok(from) = from.typed() else {
+        return false;
+    };
+    let mut markers = from.params.iter().filter(|param| {
+        matches!(param, Param::Other(name, _) if name.value().eq_ignore_ascii_case(marker))
+    });
+    matches!(markers.next(), Some(Param::Other(_, None))) && markers.next().is_none()
+}
+
+/// Logical root a peer dispatches an independently controlled trunk leg
+/// under. It rides the CC UUI header as the `reentry-root=` data segment
+/// (RFC 7433; the 0.5.1 X-RustPBX-Reentry-Root header is not absorbed) and
+/// is trusted only behind the generated From marker
+/// `rustpbx-reentry-v1`.
+pub(crate) const PEER_REENTRY_FROM_PARAM: &str = "rustpbx-reentry-v1";
+pub(crate) const PEER_REENTRY_ROOT_PARAM: &str = "reentry-root";
+
+pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
+    if !generated_from_marker(request, PEER_REENTRY_FROM_PARAM) {
+        return None;
+    }
+    // The CC UUI header's raw value carries the data segments; the param is
+    // read from it directly (exactly one CC UUI header, as everywhere).
+    let mut values = request.headers.iter().filter(|header| {
+        header.name().eq_ignore_ascii_case(crate::call::uui::UUI_HEADER_NAME)
+            && crate::call::uui::parse_uui(&header.value()).is_some()
+    }).map(|header| header.value().to_string());
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let root = crate::call::uui::uui_param(&value, PEER_REENTRY_ROOT_PARAM)?;
+    normalize_custom(&root)
+}
+
+/// Stamp the logical root onto the CC UUI header for a peer-dispatched
+/// trunk leg (the producer side of [`extract_peer_reentry_root`]). The
+/// From marker is the caller's job (it must be on the generated From).
+pub(crate) fn set_peer_reentry_root(headers: &mut Vec<rsipstack::sip::Header>, root: &str) {
+    crate::call::uui::set_uui_param(headers, PEER_REENTRY_ROOT_PARAM, root);
+}
+
 /// Serialisation lock for settings-swapping tests: the generator settings
 /// are process-global, so tests in this crate that install their own
 /// settings hold this lock for the whole test — sibling swaps (negative
@@ -278,6 +436,32 @@ pub fn extract_from_source_header(request: &Request, name: &str) -> Option<Strin
 /// Derive the session id for a call we originate, honouring
 /// `session_id_inherit_callid`: when disabled the caller-provided id is never
 /// reused and a fresh id is generated (the Call-ID keeps its wire role only).
+/// Whether a NON-peer device INVITE's CC-UUI data part may seed root linkage
+/// as a CUSTOM (non-hex) correlation string.
+///
+/// The operator must opt in (`proxy.session_id_device_custom_root`). The INVITE
+/// cannot be trunk-sourced (external callers keep the UUID-shape entropy
+/// gate — custom business ids are guessable), the source cannot be a cluster
+/// peer (the peer seam has its own unconditional custom channel), and the
+/// UUI must declare a known `leg=` dial intent (root linkage is a CC-leg
+/// concept; arbitrary UUI data parts never root calls). The fixed
+/// `self-dial` marker (restsend cannot echo its wire root) declares intent
+/// WITHOUT carrying a root id and never links. The caller still applies
+/// `normalize_custom` to the data part itself.
+pub fn device_custom_root_linkage_allowed(
+    enabled: bool,
+    from_peer: bool,
+    from_trunk: bool,
+    leg: Option<&str>,
+    data: &str,
+) -> bool {
+    enabled
+        && !from_peer
+        && !from_trunk
+        && leg.is_some_and(crate::call::uui::is_known_leg_role)
+        && !data.eq_ignore_ascii_case("self-dial")
+}
+
 pub fn derive_from_call_id(candidate: &str) -> String {
     if settings().inherit_callid {
         normalize_or_generate(candidate)
@@ -428,6 +612,107 @@ pub fn set_correlation_header(headers: &mut Vec<Header>, name: &str, value: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The peer re-entry root rides the CC UUI `reentry-root=` segment and
+    /// is trusted only behind the generated From marker; a copied
+    /// X-RustPBX-Reentry-Root header never counts (0.5.1's wire shape is
+    /// not absorbed).
+    #[test]
+    fn peer_reentry_root_requires_generated_from_marker_and_uui_segment() {
+        use crate::call::uui::{UUI_HEADER_NAME, build_uui_header, set_uui_param};
+        use rsipstack::sip::{Header, Param, ToTypedHeader};
+
+        fn request(markers: usize, with_uui: bool, with_x_header: bool) -> Request {
+            let mut request = crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                "dispatcher",
+                None,
+                "example.test",
+                None,
+            );
+            if with_uui {
+                let mut headers = vec![build_uui_header(
+                    "dispatch-call",
+                    None,
+                    None,
+                    None,
+                    Some("agent"),
+                )];
+                set_uui_param(&mut headers, PEER_REENTRY_ROOT_PARAM, "trunk-root");
+                request.headers.extend(headers);
+            }
+            if with_x_header {
+                request
+                    .headers
+                    .push(Header::Other("X-RustPBX-Reentry-Root".into(), "trunk-root".into()));
+            }
+            for header in request.headers.iter_mut() {
+                if let Header::From(from) = header {
+                    let mut from = from.typed().unwrap();
+                    from.params.extend((0..markers).map(|_| {
+                        Param::Other(PEER_REENTRY_FROM_PARAM.into(), None)
+                    }));
+                    *header = from.into();
+                    break;
+                }
+            }
+            request
+        }
+
+        assert_eq!(
+            extract_peer_reentry_root(&request(1, true, false)).as_deref(),
+            Some("trunk-root")
+        );
+        // No generated marker: never trusted, whatever headers are present.
+        assert!(extract_peer_reentry_root(&request(0, true, true)).is_none());
+        // Duplicated marker: not a generated From.
+        assert!(extract_peer_reentry_root(&request(2, true, false)).is_none());
+        // The 0.5.1 header alone (or beside the UUI segment) is not a channel.
+        assert!(extract_peer_reentry_root(&request(1, false, true)).is_none());
+        let mut both = request(1, false, true);
+        both.headers.push(Header::Other(UUI_HEADER_NAME.into(), build_uui_header(
+            "x", None, None, None, None,
+        ).value().to_string()));
+        assert!(extract_peer_reentry_root(&both).is_none());
+    }
+
+    #[test]
+    fn device_custom_root_linkage_gates_every_dimension() {
+        // Default off: a device-chosen string never plants a root.
+        assert!(!device_custom_root_linkage_allowed(
+            false, false, false, Some("consult"), "business-root"
+        ));
+        // On: a LAN device (not peer, not trunk) with a known leg= passes.
+        assert!(device_custom_root_linkage_allowed(
+            true, false, false, Some("consult"), "business-root"
+        ));
+        assert!(device_custom_root_linkage_allowed(
+            true, false, false, Some("transfer"), "business-root"
+        ));
+        // Peers keep their own unconditional custom channel.
+        assert!(!device_custom_root_linkage_allowed(
+            true, true, false, Some("consult"), "business-root"
+        ));
+        // Trunk sources keep the entropy gate (guessable external strings).
+        assert!(!device_custom_root_linkage_allowed(
+            true, false, true, Some("consult"), "business-root"
+        ));
+        // No leg= / unknown leg= never passes (root linkage is a CC-leg concept).
+        assert!(!device_custom_root_linkage_allowed(
+            true, false, false, None, "business-root"
+        ));
+        assert!(!device_custom_root_linkage_allowed(
+            true, false, false, Some("weird"), "business-root"
+        ));
+        // The reserved `self-dial` marker declares intent only — never a root
+        // (restsend cannot echo its wire root on the consult INVITE).
+        assert!(!device_custom_root_linkage_allowed(
+            true, false, false, Some("consult"), "self-dial"
+        ));
+        assert!(!device_custom_root_linkage_allowed(
+            true, false, false, Some("consult"), "Self-Dial"
+        ));
+    }
 
     #[test]
     fn bare_hex_is_normalized() {

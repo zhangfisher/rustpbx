@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use rsipstack::{
+    sip::transport::Transport,
     sip::uri::ParamsExt,
-    transaction::endpoint::{TargetLocator, TransportEventInspector},
+    transaction::endpoint::{EndpointInner, TargetLocator, TransportEventInspector},
     transport::{SipAddr, TransportEvent},
 };
 use serde::Serialize;
@@ -86,12 +87,100 @@ pub struct LocatorStats {
     pub non_webrtc_locations: usize,
 }
 
+/// Current bindings pinned while an operation authorized by a registration
+/// is applied. Shared stores hold their row lock for the snapshot's lifetime.
+#[derive(Default)]
+pub struct ActiveRegistrationSnapshot {
+    pub bindings: Vec<Location>,
+    pub(super) _database_lock: Option<sea_orm::DatabaseTransaction>,
+    pub(super) _local_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 pub type LocatorEventSender = tokio::sync::broadcast::Sender<LocatorEvent>;
 pub type LocatorEventReceiver = tokio::sync::broadcast::Receiver<LocatorEvent>;
 pub type LocatorEventLock = Arc<tokio::sync::Mutex<()>>;
 pub type LocatorCreationFuture = Pin<Box<dyn Future<Output = Result<Box<dyn Locator>>> + Send>>;
 pub type RealmChecker =
     Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Whether a stream binding's connection is still reachable, answered from
+/// the endpoint's live connection table.
+///
+/// The table already tracks every live stream connection keyed by remote
+/// address, with NAT port reuse modeled as several connections per address —
+/// so reachability is a lookup, not a guess. The endpoint is attached after
+/// it is built, so every answer can also be `None` ("not answerable"):
+/// callers must fail open and keep the time-grace behavior.
+#[derive(Clone, Default)]
+pub struct StreamBindingLiveness {
+    endpoint: Option<Arc<EndpointInner>>,
+    /// Answer override — tests inject reachability without an endpoint.
+    oracle: Option<Arc<dyn Fn(&SipAddr) -> Option<bool> + Send + Sync>>,
+}
+
+impl StreamBindingLiveness {
+    /// Created before the endpoint exists; [`Self::attach`] fills it in once
+    /// the endpoint is built. Queries before that answer `None`.
+    pub fn detached() -> Self {
+        Self::default()
+    }
+
+    /// Created for an already-built endpoint (e.g. the registrar, which sees
+    /// `SipServerRef.endpoint`).
+    pub fn attached(inner: Arc<EndpointInner>) -> Self {
+        Self {
+            endpoint: Some(inner),
+            oracle: None,
+        }
+    }
+
+    /// Answers from `oracle` instead of a real connection table — tests.
+    pub fn with_oracle(oracle: Arc<dyn Fn(&SipAddr) -> Option<bool> + Send + Sync>) -> Self {
+        Self {
+            endpoint: None,
+            oracle: Some(oracle),
+        }
+    }
+
+    pub fn attach(&mut self, inner: Arc<EndpointInner>) {
+        self.endpoint = Some(inner);
+    }
+
+    /// `Some(true)` = a live stream connection exists for this remote address
+    /// (the binding is reachable), `Some(false)` = none (the connection behind
+    /// the binding is gone), `None` = not answerable: non-stream address (UDP
+    /// rides the shared listener and has no per-client connection) or the
+    /// endpoint is not attached yet.
+    pub fn has_live_stream_connection(&self, addr: &SipAddr) -> Option<bool> {
+        if !is_stream_transport(addr.r#type) {
+            return None;
+        }
+        if let Some(oracle) = &self.oracle {
+            return oracle(addr);
+        }
+        let endpoint = self.endpoint.as_ref()?;
+        let transport_layer = &endpoint.transport_layer;
+        let listens: HashSet<SipAddr> = transport_layer.get_listen_addrs().into_iter().collect();
+        // `get_addrs()` = listeners + every tracked connection address. A
+        // connection address equal to a listener address would be our own
+        // socket, never a peer's, so subtracting keeps the peer set.
+        Some(
+            transport_layer
+                .get_addrs()
+                .into_iter()
+                .any(|a| a == *addr && !listens.contains(addr)),
+        )
+    }
+}
+
+/// Transport kinds that own a dedicated connection per client (as opposed to
+/// UDP, where every binding rides the shared listener socket).
+fn is_stream_transport(transport: Option<Transport>) -> bool {
+    matches!(
+        transport,
+        Some(Transport::Tcp | Transport::Tls | Transport::TlsSctp | Transport::Ws | Transport::Wss)
+    )
+}
 
 #[async_trait]
 pub trait Locator: Send + Sync {
@@ -160,8 +249,74 @@ pub trait Locator: Send + Sync {
         }
         self.has_active_bindings(username, Some("localhost")).await
     }
+    /// Read exact active bindings without emitting expiry or registration
+    /// events. Shared stores hold a row lock across the caller's authorized
+    /// operation (the snapshot's lifetime); `local_lock` is the node's
+    /// locator-event lock, taken for stores without row locks.
+    async fn lock_active_registrations(
+        &self,
+        _username: &str,
+        _realm: Option<&str>,
+        _local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        Ok(ActiveRegistrationSnapshot::default())
+    }
     async fn unregister(&self, username: &str, realm: Option<&str>) -> Result<()>;
     async fn unregister_with_address(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>>;
+    /// Strict removal of ONE user's bindings riding `addr` — the
+    /// connection-scoped offline-PUBLISH goodbye. Unlike
+    /// [`Self::unregister_with_address`] this skips the reconnect-grace
+    /// window entirely (the transport close was confirmed, not suspected)
+    /// and keeps sibling identities that share the same connection (a
+    /// browser holding a seat and a plain user, two extensions behind one
+    /// NAT address): only bindings whose identity (key prefix or AoR user
+    /// part) matches `username` go.
+    /// Unsupported backends return an error; the caller falls back to the
+    /// offline watchdog's durable-loss reclaim.
+    async fn unregister_user_with_address_now(
+        &self,
+        _username: &str,
+        _addr: &SipAddr,
+    ) -> Result<Option<Vec<Location>>> {
+        anyhow::bail!("unregister_user_with_address_now not supported by this locator backend")
+    }
+    /// The user's currently active (non-expired) bindings under ANY realm
+    /// key — the enumerated form of [`Self::has_active_binding_for_user`]
+    /// (same identity matching), for callers holding only a presence identity
+    /// and no REGISTER realm, so they can judge each binding's reachability.
+    /// Unsupported backends return an error; callers must fail open (treat
+    /// as nothing to judge).
+    async fn active_bindings_for_user(&self, _username: &str) -> Result<Vec<Location>> {
+        anyhow::bail!("active_bindings_for_user not supported by this locator backend")
+    }
+    /// Grace-free [`Self::unregister_with_address`]: remove every binding on
+    /// this address regardless of how recently it was (re)registered.
+    ///
+    /// Callers may only use it when the transport layer confirms no live
+    /// connection holds the address anymore — then freshness cannot belong to
+    /// a reconnect, and the grace that protects a replacement's registration
+    /// only delays the inevitable. Backends that have no notion of connection
+    /// liveness fall back to the grace-protected removal.
+    async fn unregister_with_address_now(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>> {
+        self.unregister_with_address(addr).await
+    }
+    /// The user's currently active (non-expired) bindings for one exact
+    /// identity — the same scope [`Self::has_active_bindings`] answers for,
+    /// but enumerated so callers can judge each binding's reachability.
+    /// Unsupported backends return an error; callers must fail open.
+    async fn active_bindings(&self, _username: &str, _realm: Option<&str>) -> Result<Vec<Location>> {
+        anyhow::bail!("active_bindings not supported by this locator backend")
+    }
+    /// Realm-agnostic removal of every binding for a user — same identity
+    /// matching as [`Self::has_active_binding_for_user`] (authenticated
+    /// username, AoR user part across realms, metadata marker), because the
+    /// caller knows the presence identity but not the REGISTER's auth realm.
+    /// Returns the removed bindings so the caller can publish the
+    /// `Unregistered` event. Unsupported backends return an error; callers
+    /// must fail soft (the offline watchdog bounds the leak).
+    async fn unregister_all_for_user(&self, _username: &str) -> Result<Vec<Location>> {
+        anyhow::bail!("unregister_all_for_user not supported by this locator backend")
+    }
     async fn lookup(&self, uri: &rsipstack::sip::Uri) -> Result<Vec<Location>>;
     /// Read persisted registration leases without expiry cleanup or presence events.
     /// Unsupported backends must remain unknown instead of reporting a cached view.
@@ -217,6 +372,101 @@ pub async fn locations_without_active_bindings(
         }
     }
     offline
+}
+
+/// [`locations_without_active_bindings`] refined with connection liveness: a
+/// remaining binding that belongs to this node and rides a stream transport
+/// whose connection is gone no longer counts as "the user remains
+/// registered".
+///
+/// Why: a binding whose WebSocket died inside the unregister grace window
+/// (renewed 1.5s before the reset, say) lingers until its TTL lapses. During
+/// that window an explicit REGISTER expires=0 for the surviving Contact
+/// removed only itself, saw the dead sibling, and skipped the
+/// `Unregistered` event — so the CC agent's business state (and the login
+/// interval behind `agent_unregistered`) stayed open until the next login
+/// (production 2026-11-26: logout swallowed, `away:999` open overnight).
+///
+/// Only bindings homed on THIS node are judged (`home_proxy` mismatch = the
+/// peer node owns the connection and decides); UDP bindings and any
+/// unanswerable liveness query fail open to the plain remaining-bindings
+/// check. The final judgment stays the locator's: bindings are fetched
+/// through [`Locator::active_bindings`], and a backend that cannot enumerate
+/// them keeps the old behavior.
+pub async fn locations_without_active_bindings_with_stream_liveness(
+    locator: &dyn Locator,
+    removed: Vec<Location>,
+    liveness: &StreamBindingLiveness,
+    self_home: Option<&SipAddr>,
+) -> Vec<Location> {
+    let mut grouped = HashMap::<(String, Option<String>), Vec<Location>>::new();
+    for location in removed {
+        let Some(username) = location.registered_username.clone() else {
+            warn!(binding = %location.aor, "Removed binding has no registered username");
+            continue;
+        };
+        grouped
+            .entry((username, location.registered_realm.clone()))
+            .or_default()
+            .push(location);
+    }
+
+    let mut offline = Vec::new();
+    for ((username, realm), locations) in grouped {
+        match locator.has_active_bindings(&username, realm.as_deref()).await {
+            Ok(false) => offline.extend(locations),
+            Ok(true) => match locator.active_bindings(&username, realm.as_deref()).await {
+                Ok(active) => {
+                    let all_unreachable = active
+                        .into_iter()
+                        .all(|binding| !binding_counts_as_alive(&binding, liveness, self_home));
+                    if all_unreachable {
+                        debug!(
+                            %username,
+                            "all remaining bindings ride dead stream connections"
+                        );
+                        offline.extend(locations);
+                    } else {
+                        debug!(%username, "Binding removed while user remains registered");
+                    }
+                }
+                // Backend cannot enumerate: keep the plain check's verdict.
+                Err(error) => {
+                    debug!(%username, error = %error, "binding enumeration unsupported");
+                    debug!(%username, "Binding removed while user remains registered");
+                }
+            },
+            Err(error) => warn!(
+                %username,
+                error = %error,
+                "Failed to verify remaining bindings after removal"
+            ),
+        }
+    }
+    offline
+}
+
+/// Whether one remaining binding still proves the user is registered.
+/// Peer-homed bindings, UDP bindings and unanswerable liveness queries all
+/// count as alive (fail open); a locally-homed stream binding counts only
+/// while a live connection holds its address.
+pub fn binding_counts_as_alive(
+    binding: &Location,
+    liveness: &StreamBindingLiveness,
+    self_home: Option<&SipAddr>,
+) -> bool {
+    if !is_stream_transport(binding.transport) {
+        return true;
+    }
+    if let (Some(home), Some(own)) = (binding.home_proxy.as_ref(), self_home)
+        && home.addr != own.addr
+    {
+        return true; // peer's to judge
+    }
+    let Some(destination) = binding.destination.as_ref() else {
+        return true;
+    };
+    !matches!(liveness.has_live_stream_connection(destination), Some(false))
 }
 
 pub async fn sweep_offline_locations(locator: &dyn Locator) -> Result<Vec<Location>> {
@@ -621,6 +871,11 @@ pub struct TransportInspectorLocator {
     locator_events: LocatorEventSender,
     locator: Arc<Box<dyn Locator>>,
     locator_event_lock: LocatorEventLock,
+    /// Answers `Some(false)` only when the transport layer confirms no live
+    /// connection holds this address anymore, so the close handler can drop
+    /// the freshness grace. Tests inject their own oracle via
+    /// [`StreamBindingLiveness::with_oracle`].
+    stream_liveness: StreamBindingLiveness,
 }
 
 impl TransportInspectorLocator {
@@ -629,11 +884,13 @@ impl TransportInspectorLocator {
         locator: Arc<Box<dyn Locator>>,
         locator_events: LocatorEventSender,
         locator_event_lock: LocatorEventLock,
+        stream_liveness: StreamBindingLiveness,
     ) -> Box<dyn TransportEventInspector> {
         Box::new(Self {
             locator,
             locator_events,
             locator_event_lock,
+            stream_liveness,
         }) as Box<dyn TransportEventInspector>
     }
 }
@@ -644,8 +901,30 @@ impl TransportEventInspector for TransportInspectorLocator {
         if let TransportEvent::Closed(conn) = &event {
             let addr = conn.get_remote_addr().unwrap_or_else(|| conn.get_addr());
             let _event_guard = self.locator_event_lock.lock().await;
-            match self.locator.unregister_with_address(addr).await {
+            // When the transport layer confirms no live connection holds this
+            // address anymore, freshness cannot belong to a reconnect: remove
+            // the bindings without the unregister grace. This is what closes
+            // the gap where a binding renewed seconds before its WebSocket
+            // died lingered for a full TTL and swallowed the client's
+            // explicit logout ("Binding removed while user remains
+            // registered", production 2026-11-26). When a sibling connection
+            // still shares the address (NAT port reuse) or liveness is not
+            // answerable, the grace-protected removal keeps protecting the
+            // replacement.
+            let strict = matches!(
+                self.stream_liveness.has_live_stream_connection(&addr),
+                Some(false)
+            );
+            let removal = if strict {
+                self.locator.unregister_with_address_now(&addr).await
+            } else {
+                self.locator.unregister_with_address(&addr).await
+            };
+            match removal {
                 Ok(Some(removed)) => {
+                    if strict {
+                        debug!(%addr, "strict removal: no live connection holds this address");
+                    }
                     let offline =
                         locations_without_active_bindings(self.locator.as_ref().as_ref(), removed)
                             .await;
@@ -830,6 +1109,77 @@ impl Locator for MemoryLocator {
             .is_some_and(|map| map.values().any(|location| !location.is_expired_at(now))))
     }
 
+    async fn lock_active_registrations(
+        &self,
+        username: &str,
+        realm: Option<&str>,
+        local_lock: &LocatorEventLock,
+    ) -> Result<ActiveRegistrationSnapshot> {
+        let identifier = self.get_identifier(username, realm).await;
+        let lock = local_lock.clone().lock_owned().await;
+        let now = Instant::now();
+        let bindings = self.locations.get(&identifier).map_or_else(Vec::new, |entry| {
+            entry
+                .values()
+                .filter(|location| !location.is_expired_at(now))
+                .cloned()
+                .collect()
+        });
+        Ok(ActiveRegistrationSnapshot {
+            bindings: sort_locations_by_recency(bindings),
+            _local_lock: Some(lock),
+            ..Default::default()
+        })
+    }
+
+    /// Same identity scope as [`Self::has_active_bindings`], enumerated and
+    /// filtered to currently-active bindings.
+    async fn active_bindings(&self, username: &str, realm: Option<&str>) -> Result<Vec<Location>> {
+        let identifier = self.get_identifier(username, realm).await;
+        if identifier.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Instant::now();
+        Ok(self
+            .locations
+            .get(&identifier)
+            .map(|map| {
+                map.values()
+                    .filter(|location| !location.is_expired_at(now))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn active_bindings_for_user(&self, username: &str) -> Result<Vec<Location>> {
+        let user = username.trim().to_ascii_lowercase();
+        if user.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_prefix = format!("{user}@");
+        let now = Instant::now();
+        let mut bindings = Vec::new();
+        for entry in self.locations.iter() {
+            let ident_match =
+                entry.key() == &user || entry.key().starts_with(key_prefix.as_str());
+            for loc in entry.value().values() {
+                if loc.is_expired_at(now) {
+                    continue;
+                }
+                let aor_match = uri_user_matches(&loc.aor, &user)
+                    || loc
+                        .registered_aor
+                        .as_ref()
+                        .is_some_and(|aor| uri_user_matches(aor, &user));
+                if ident_match || aor_match {
+                    bindings.push(loc.clone());
+                }
+            }
+        }
+        Ok(bindings)
+    }
+
     /// Full scan: a registration may be keyed under ANY realm
     /// (`user`, `user@localhost`, `user@domain`) and the AOR user part can
     /// differ from the authenticated username, so a plain identifier lookup
@@ -862,6 +1212,40 @@ impl Locator for MemoryLocator {
             }
         }
         Ok(false)
+    }
+
+    /// Realm-agnostic removal: same identity scan as
+    /// [`Self::has_active_binding_for_user`], deleting every matching
+    /// binding regardless of which realm key it was registered under.
+    async fn unregister_all_for_user(&self, username: &str) -> Result<Vec<Location>> {
+        let user = username.trim().to_ascii_lowercase();
+        if user.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_prefix = format!("{user}@");
+        let mut removed = Vec::new();
+        self.locations.retain(|key, map| {
+            let ident_match = key == &user || key.starts_with(key_prefix.as_str());
+            let keys_to_remove: Vec<String> = map
+                .iter()
+                .filter_map(|(map_key, loc)| {
+                    let aor_match = uri_user_matches(&loc.aor, &user)
+                        || loc
+                            .registered_aor
+                            .as_ref()
+                            .is_some_and(|aor| uri_user_matches(aor, &user));
+                    (ident_match || aor_match).then(|| map_key.clone())
+                })
+                .collect();
+            for map_key in &keys_to_remove {
+                if let Some(loc) = map.remove(map_key) {
+                    debug!(aor = %loc.aor, %user, "removed location (publish-offline logout)");
+                    removed.push(loc);
+                }
+            }
+            !map.is_empty()
+        });
+        Ok(removed)
     }
 
     async fn unregister_with_address(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>> {
@@ -916,6 +1300,101 @@ impl Locator for MemoryLocator {
                 count = removed_locations.len(),
                 %addr,
                 "unregistered locations by address"
+            );
+            Ok(Some(removed_locations))
+        }
+    }
+
+    /// Grace-free removal: the caller has proven no live connection holds
+    /// this address, so freshness cannot belong to a reconnect.
+    async fn unregister_with_address_now(&self, addr: &SipAddr) -> Result<Option<Vec<Location>>> {
+        let mut removed_locations = Vec::new();
+
+        self.locations.retain(|_, map| {
+            let keys_to_remove: Vec<String> = map
+                .iter()
+                .filter_map(|(key, loc)| {
+                    loc.destination
+                        .as_ref()
+                        .filter(|dest| *dest == addr)
+                        .map(|_| key.clone())
+                })
+                .collect();
+
+            for key in &keys_to_remove {
+                if let Some(loc) = map.remove(key) {
+                    debug!(
+                        aor = %loc.aor,
+                        %addr,
+                        "removed location on confirmed-dead connection"
+                    );
+                    removed_locations.push(loc);
+                }
+            }
+            !map.is_empty()
+        });
+
+        if removed_locations.is_empty() {
+            Ok(None)
+        } else {
+            info!(
+                count = removed_locations.len(),
+                %addr,
+                "unregistered locations by address (connection confirmed dead)"
+            );
+            Ok(Some(removed_locations))
+        }
+    }
+
+    async fn unregister_user_with_address_now(
+        &self,
+        username: &str,
+        addr: &SipAddr,
+    ) -> Result<Option<Vec<Location>>> {
+        let user = username.trim().to_ascii_lowercase();
+        let key_prefix = format!("{user}@");
+        let mut removed_locations = Vec::new();
+
+        self.locations.retain(|identifier, map| {
+            let ident_match =
+                identifier.as_str() == user || identifier.starts_with(key_prefix.as_str());
+            let keys_to_remove: Vec<String> = map
+                .iter()
+                .filter_map(|(key, loc)| {
+                    let dest_match =
+                        loc.destination.as_ref().filter(|dest| *dest == addr).is_some();
+                    let identity_match = ident_match
+                        || uri_user_matches(&loc.aor, &user)
+                        || loc
+                            .registered_aor
+                            .as_ref()
+                            .is_some_and(|aor| uri_user_matches(aor, &user));
+                    (dest_match && identity_match).then(|| key.clone())
+                })
+                .collect();
+
+            for key in &keys_to_remove {
+                if let Some(loc) = map.remove(key) {
+                    debug!(
+                        aor = %loc.aor,
+                        %user,
+                        %addr,
+                        "removed the user's location on their confirmed-dead connection"
+                    );
+                    removed_locations.push(loc);
+                }
+            }
+            !map.is_empty()
+        });
+
+        if removed_locations.is_empty() {
+            Ok(None)
+        } else {
+            info!(
+                count = removed_locations.len(),
+                %user,
+                %addr,
+                "strict-unregistered the user's locations (connection confirmed dead)"
             );
             Ok(Some(removed_locations))
         }
@@ -1364,6 +1843,97 @@ mod tests {
         assert_eq!(locations.len(), 2);
         assert_eq!(locations[0].instance_id.as_deref(), Some("primary"));
         assert_eq!(locations[1].instance_id.as_deref(), Some("secondary"));
+    }
+
+    #[tokio::test]
+    async fn unregister_user_with_address_now_keeps_sibling_identities() {
+        let locator = MemoryLocator::new();
+
+        let addr: SipAddr = SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: HostWithPort::try_from("127.0.0.1:5060").unwrap(),
+        };
+        // Two identities share ONE connection (a seat browser + a plain user
+        // behind the same NAT address). The seat's 1001 binding is
+        // distinguished by its instance_id (same AOR may register on several
+        // devices; binding_key = aor|instance=<id>).
+        locator
+            .register(
+                "1001",
+                Some("rustpbx.com"),
+                Location {
+                    aor: "sip:1001@rustpbx.com".try_into().unwrap(),
+                    expires: 3600,
+                    destination: Some(addr.clone()),
+                    instance_id: Some("seat".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        locator
+            .register(
+                "1002",
+                Some("rustpbx.com"),
+                Location {
+                    aor: "sip:1002@rustpbx.com".try_into().unwrap(),
+                    expires: 3600,
+                    destination: Some(addr.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // The same user also has a binding on a DIFFERENT connection (mobile).
+        let other_addr: SipAddr = SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: HostWithPort::try_from("127.0.0.1:6060").unwrap(),
+        };
+        locator
+            .register(
+                "1001",
+                Some("rustpbx.com"),
+                Location {
+                    aor: "sip:1001@rustpbx.com".try_into().unwrap(),
+                    expires: 3600,
+                    destination: Some(other_addr),
+                    instance_id: Some("mobile".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Strict goodbye for 1001 on the confirmed-dead connection: exactly
+        // one binding goes — the seat's, not the sibling identity's, not the
+        // same user's other connection.
+        let removed = locator
+            .unregister_user_with_address_now("1001", &addr)
+            .await
+            .unwrap()
+            .expect("the seat binding should be removed");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].aor.user().unwrap_or(""), "1001");
+
+        // Sibling identity on the same connection survives.
+        let sibling = locator
+            .lookup(&"sip:1002@rustpbx.com".try_into().expect("invalid uri"))
+            .await
+            .unwrap();
+        assert_eq!(sibling.len(), 1);
+        // Same user on a different connection survives.
+        let mobile = locator
+            .lookup(&"sip:1001@rustpbx.com".try_into().expect("invalid uri"))
+            .await
+            .unwrap();
+        assert_eq!(mobile.len(), 1);
+
+        // Unknown user removes nothing.
+        let none = locator
+            .unregister_user_with_address_now("nobody", &addr)
+            .await
+            .unwrap();
+        assert!(none.is_none());
     }
 
     #[tokio::test]
@@ -2513,5 +3083,236 @@ mod tests {
         let locations = locator.lookup(&old_aor).await.unwrap();
         assert!(locations.is_empty(), "expired old AoR should not be found");
     }
-}
 
+    // ── reachability-refined remaining-binding judgment (2026-11-26) ────
+
+    fn ws_dest(port: u16) -> SipAddr {
+        SipAddr {
+            r#type: Some(Transport::Ws),
+            addr: HostWithPort {
+                host: "192.0.2.10".try_into().unwrap(),
+                port: Some(port.into()),
+            },
+        }
+    }
+
+    fn self_home_addr() -> SipAddr {
+        SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: HostWithPort {
+                host: "198.51.100.1".try_into().unwrap(),
+                port: Some(5060.into()),
+            },
+        }
+    }
+
+    fn alice_binding(dest_port: u16, home: Option<SipAddr>) -> Location {
+        Location {
+            aor: "sip:alice@pbx.example.com".parse().unwrap(),
+            expires: 3600,
+            destination: Some(ws_dest(dest_port)),
+            transport: Some(Transport::Ws),
+            last_modified: Some(Instant::now()),
+            registered_username: Some("alice".to_string()),
+            registered_realm: Some("pbx.example.com".to_string()),
+            registered_aor: Some("sip:alice@pbx.example.com".parse().unwrap()),
+            home_proxy: home,
+            ..Default::default()
+        }
+    }
+
+    fn oracle_all(value: bool) -> StreamBindingLiveness {
+        StreamBindingLiveness::with_oracle(Arc::new(move |_addr: &SipAddr| Some(value)))
+    }
+
+    fn realm() -> Option<&'static str> {
+        Some("pbx.example.com")
+    }
+
+    /// 陈娅 2026-11-26: after the explicit logout removed its own Contact,
+    /// the only remaining binding rode a WebSocket whose connection was
+    /// already gone (it was renewed seconds before dying, so the row lingers
+    /// until its TTL). The remaining-bindings judgment must treat it as dead
+    /// and let the `Unregistered` event fire instead of suppressing the
+    /// logout — otherwise the CC business state and the login interval
+    /// behind `agent_unregistered` stay open until the next login.
+    #[tokio::test]
+    async fn logout_fires_when_the_only_remaining_binding_rides_a_dead_connection() {
+        let locator = MemoryLocator::new();
+        let logged_out = alice_binding(50701, Some(self_home_addr()));
+        let stale_sibling = alice_binding(50679, Some(self_home_addr()));
+        locator
+            .register("alice", realm(), logged_out.clone())
+            .await
+            .unwrap();
+        locator
+            .register("alice", realm(), stale_sibling.clone())
+            .await
+            .unwrap();
+
+        let offline = locations_without_active_bindings_with_stream_liveness(
+            &locator,
+            vec![logged_out],
+            &oracle_all(false),
+            Some(&self_home_addr()),
+        )
+        .await;
+        assert_eq!(
+            offline.len(),
+            1,
+            "the dead sibling must not keep the user registered"
+        );
+        // The judgment never touches the store: the stale row is still there
+        // (its removal belongs to the sweep / strict close handler).
+        assert!(
+            locator
+                .has_active_bindings("alice", realm())
+                .await
+                .unwrap()
+        );
+    }
+
+    /// The mirror image: a LIVE sibling (the replacement registered from a
+    /// new socket, or a delayed unregister observation) keeps the user
+    /// registered — the logout of one Contact must not end the login.
+    #[tokio::test]
+    async fn logout_is_suppressed_while_a_siblings_connection_is_live() {
+        let locator = MemoryLocator::new();
+        let logged_out = alice_binding(50701, Some(self_home_addr()));
+        let live_sibling = alice_binding(50999, Some(self_home_addr()));
+        locator
+            .register("alice", realm(), logged_out.clone())
+            .await
+            .unwrap();
+        locator
+            .register("alice", realm(), live_sibling)
+            .await
+            .unwrap();
+
+        let offline = locations_without_active_bindings_with_stream_liveness(
+            &locator,
+            vec![logged_out],
+            &oracle_all(true),
+            Some(&self_home_addr()),
+        )
+        .await;
+        assert!(offline.is_empty(), "a live sibling keeps the login alive");
+    }
+
+    /// Peer-homed bindings are their node's to judge: this node's connection
+    /// table knows nothing about them, so they always count as alive.
+    #[tokio::test]
+    async fn peer_homed_siblings_are_never_judged_dead_here() {
+        let locator = MemoryLocator::new();
+        let logged_out = alice_binding(50701, Some(self_home_addr()));
+        let peer_homed = alice_binding(50888, Some(ws_dest(1)));
+        locator
+            .register("alice", realm(), logged_out.clone())
+            .await
+            .unwrap();
+        locator
+            .register("alice", realm(), peer_homed)
+            .await
+            .unwrap();
+
+        let offline = locations_without_active_bindings_with_stream_liveness(
+            &locator,
+            vec![logged_out],
+            &oracle_all(false),
+            Some(&self_home_addr()),
+        )
+        .await;
+        assert!(offline.is_empty(), "peer-homed bindings stay their node's to judge");
+    }
+
+    /// UDP has no per-client connection to judge reachability from — fail
+    /// open to alive and let the TTL sweep handle it.
+    #[tokio::test]
+    async fn udp_siblings_fail_open_to_alive() {
+        let locator = MemoryLocator::new();
+        let logged_out = alice_binding(50701, Some(self_home_addr()));
+        let mut udp_sibling = alice_binding(5060, Some(self_home_addr()));
+        udp_sibling.transport = Some(Transport::Udp);
+        udp_sibling.destination = Some(SipAddr {
+            r#type: Some(Transport::Udp),
+            addr: udp_sibling.destination.unwrap().addr,
+        });
+        locator
+            .register("alice", realm(), logged_out.clone())
+            .await
+            .unwrap();
+        locator
+            .register("alice", realm(), udp_sibling)
+            .await
+            .unwrap();
+
+        let offline = locations_without_active_bindings_with_stream_liveness(
+            &locator,
+            vec![logged_out],
+            &oracle_all(false),
+            Some(&self_home_addr()),
+        )
+        .await;
+        assert!(offline.is_empty(), "UDP bindings cannot be judged here");
+    }
+
+    /// `lock_active_registrations` lists only the live bindings, newest
+    /// first, and pins the node's locator-event lock for the snapshot's
+    /// lifetime (the operation it authorizes must not race a close handler).
+    #[tokio::test]
+    async fn lock_active_registrations_pins_the_event_lock_and_lists_live_bindings() {
+        let locator = MemoryLocator::new();
+        let lock: LocatorEventLock = Arc::new(tokio::sync::Mutex::new(()));
+        // Distinct devices: the memory locator keys a binding by AoR unless
+        // the Contact carries an instance id.
+        let mut older = alice_binding(50679, Some(self_home_addr()));
+        older.instance_id = Some("urn:uuid:older".into());
+        let mut newer = alice_binding(50701, Some(self_home_addr()));
+        newer.instance_id = Some("urn:uuid:newer".into());
+        newer.last_modified = Some(Instant::now());
+        let mut expired = alice_binding(5060, Some(self_home_addr()));
+        expired.instance_id = Some("urn:uuid:expired".into());
+        expired.expires = 1;
+        expired.last_modified = Some(Instant::now() - Duration::from_secs(3600));
+        locator.register("alice", realm(), older).await.unwrap();
+        locator.register("alice", realm(), newer).await.unwrap();
+        locator.register("alice", realm(), expired).await.unwrap();
+
+        let snapshot = locator
+            .lock_active_registrations("alice", realm(), &lock)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.bindings.len(), 2, "only the live bindings");
+        assert!(lock.try_lock().is_err(), "held while the snapshot lives");
+        drop(snapshot);
+        assert!(lock.try_lock().is_ok(), "released with the snapshot");
+    }
+
+    /// The strict removal: with the connection provably dead, even a binding
+    /// renewed inside the grace window goes — that is what closes the gap a
+    /// stale sibling leaves behind. The grace-protected removal keeps it.
+    #[tokio::test]
+    async fn strict_close_removes_a_fresh_binding_the_grace_keeps() {
+        let locator = MemoryLocator::new();
+        let fresh = alice_binding(50679, Some(self_home_addr()));
+        locator.register("alice", realm(), fresh).await.unwrap();
+        let dest = ws_dest(50679);
+
+        // Grace-protected: the row was just touched, nothing removed.
+        let kept = locator.unregister_with_address(&dest).await.unwrap();
+        assert!(kept.is_none(), "the grace spares the fresh row");
+        assert!(locator.lookup(&"sip:alice@pbx.example.com".parse().unwrap()).await.unwrap().len() == 1);
+
+        // Strict: the address has no live connection — freshness cannot
+        // belong to a reconnect.
+        let removed = locator.unregister_with_address_now(&dest).await.unwrap();
+        assert_eq!(removed.map(|r| r.len()), Some(1));
+        assert!(
+            locator
+                .lookup(&"sip:alice@pbx.example.com".parse().unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

@@ -179,6 +179,10 @@ impl SipSession {
         let refer_to_clone = refer_to.clone();
         let server = self.server.clone();
         let original_session_id = original_handle.session_id().to_string();
+        // Resolve the root from the ORIGINAL session before the task spawns:
+        // the live session is the authority for its root (the gateway meta
+        // may already be gone by the time the transfer executes).
+        let root_session_id = self.root_session_id_str();
         crate::utils::spawn(async move {
             info!("Spawned inbound REFER background task");
 
@@ -198,7 +202,7 @@ impl SipSession {
             let (target_uri, _) = Self::parse_refer_to(&refer_to_clone);
 
             let result = Self::execute_inbound_refer_transfer(
-                &server, &original_handle, &original_session_id,
+                &server, &original_handle, &original_session_id, &root_session_id,
                 &target_uri,
             ).await;
 
@@ -360,10 +364,48 @@ impl SipSession {
             Some(host_port) => Self::rewrite_refer_to_host(refer_to, &host_port),
             None => refer_to.to_string(),
         };
+        // Stamp the trunk correlation header ([proxy].session_id_default_header
+        // / trunk `session_id_header`) with the ROOT session id so the
+        // transferee's takeover INVITE re-enters under the SAME logical call.
+        // AudioCodes-style SBCs relay unknown in-dialog REFER headers onto
+        // the INVITE they generate; the configured header is the only
+        // correlation channel when the re-entry carries no Replaces ties
+        // (e.g. a transfer back into a queue extension over the trunk).
+        // Mirrors the standalone REFER execution branch below.
+        let mut relay_headers: Vec<rsipstack::sip::Header> = Vec::new();
+        if let Dialog::Invite(invite) = &peer_dialog {
+            let remote_uri = invite.snapshot().remote_uri.clone();
+            let header_name = self
+                .server
+                .data_context
+                .session_id_header_for_destination(
+                    &remote_uri.host().to_string(),
+                    remote_uri
+                        .host_with_port
+                        .port
+                        .map(|port| port.0)
+                        .unwrap_or(5060),
+                );
+            if let Some(name) = header_name
+                && let Some(root) =
+                    crate::call::session_id::normalize_custom(&self.root_session_id_str())
+            {
+                crate::call::session_id::set_correlation_header(
+                    &mut relay_headers,
+                    &name,
+                    &root,
+                );
+                info!(
+                    session_id = %self.context.session_id,
+                    header = %name,
+                    "Transfer REFER relay stamped with the trunk correlation header"
+                );
+            }
+        }
         let response = match peer_dialog {
             Dialog::Invite(invite) => {
                 invite
-                    .refer(refer_to.clone(), None, None)
+                    .refer(refer_to.clone(), Some(relay_headers), None)
                     .await
                     .map_err(|e| anyhow!("REFER relay failed: {e}"))?
             }
@@ -546,6 +588,27 @@ impl SipSession {
                             replaces: replaces.to_string(),
                             started_at: std::time::Instant::now(),
                         });
+                        // Materialization registry: the replacement must
+                        // arrive here as an INVITE(Replaces) — the Refer-To
+                        // is rewritten to a node-reachable address, so a
+                        // compliant transferee UA's INVITE traverses this
+                        // server and consumes the entry (call.rs). A final
+                        // 2xx NOTIFY with the entry still present is a
+                        // VACUOUS success (the UA reported a replacement it
+                        // never performed) — handle_dialog_notify routes it
+                        // into the transfer-room fallback instead of
+                        // tearing down both live dialogs.
+                        {
+                            let replaced_call_id = replaces.split(';').next().unwrap_or_default().trim().to_string();
+                            if !replaced_call_id.is_empty() {
+                                let mut awaited =
+                                    self.server.relayed_refer_replacements.lock();
+                                // Hygiene: drop entries from relays that
+                                // already terminated without consuming.
+                                awaited.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(60));
+                                awaited.insert(replaced_call_id, std::time::Instant::now());
+                            }
+                        }
                         // Watchdog: a silent transferee must not hold the
                         // referrer hostage past the dial timeout.
                         if let Some(cmd_tx) = self.cmd_tx.clone() {
@@ -584,17 +647,59 @@ impl SipSession {
                 *status
             }
         };
-        if status == 200 {
+        self.finish_attended_refer(source_dialog, refer_to_raw, status)
+            .await;
+        Ok(())
+    }
+
+    /// Complete the attended REFER from its final outcome: on success stash
+    /// the transfer source, mark the session transferred and publish
+    /// `call_transferred`; the transferor's release reason follows the
+    /// committed outcome.
+    pub(super) async fn finish_attended_refer(
+        &mut self,
+        source_dialog: &DialogId,
+        refer_to_raw: &str,
+        status: u16,
+    ) {
+        if (200..300).contains(&status) {
             let target_uri = refer_to_raw.split('?').next().unwrap_or(refer_to_raw).to_string();
-            let source = if let Some(leg) = self.leg_id_for_dialog(&source_dialog.to_string()) {
-                self.transfer_source_snapshot(&leg).await
+            let transferor_leg = self.leg_id_for_dialog(&source_dialog.to_string());
+            let source = if let Some(leg) = transferor_leg.as_ref() {
+                self.transfer_source_snapshot(leg).await
             } else { None };
+            // An agent-home child owns only the departing seat. The
+            // dispatcher retains the customer's independent hangup reason.
+            let owns_departing_seat = self.meta.child_leg_role.as_deref() == Some("agent")
+                && transferor_leg.as_ref().is_some_and(|leg| leg.as_str() == "callee");
+            if owns_departing_seat {
+                self.meta
+                    .hangup_reason
+                    .get_or_insert(crate::callrecord::CallRecordHangupReason::ByRefer);
+            }
             self.stash_transfer_source(source.clone());
             self.mark_transferred_with(Some(serde_json::json!({"target": target_uri, "kind": "sip"})));
-            self.emit_typed_rwi_event(&crate::rwi::CallTransferred {
+            let transfer = crate::rwi::CallTransferred {
                 call_id: self.context.session_id.clone(), transfer_target: Some(target_uri.to_string()),
                 transfer_target_type: Some("sip".into()), transfer_source: source,
-            });
+            };
+            if let Some(gateway) = self.server.rwi_gateway.as_ref() {
+                self.refresh_rwi_meta();
+                let mut event = crate::rwi::RwiEvent::from_spec(&transfer, None);
+                // Advertise the fallback only when this actor still owns the
+                // departing seat's corresponding REFER hangup: the companion
+                // hangup can take over the release.
+                if owns_departing_seat
+                    && matches!(self.meta.hangup_reason, Some(crate::callrecord::CallRecordHangupReason::ByRefer))
+                    && !self.child_role_hangup_reported()
+                    && transfer.transfer_source.as_ref().is_some_and(|source| {
+                        source.source_type == "agent" && source.agent_id.is_some()
+                    })
+                {
+                    event.payload["release_companion"] = serde_json::Value::Bool(true);
+                }
+                gateway.read().send_flat_to_owner(&event);
+            }
         }
         // Finish the REFER subscription before any cleanup can remove B's dialog.
         // Failure to deliver NOTIFY must not prevent teardown of a failed setup.
@@ -609,7 +714,6 @@ impl SipSession {
                 info!(session_id = %self.id, status, "Sent final attended REFER NOTIFY");
             }
         }
-        Ok(())
     }
 
     /// Execute the transfer-room fallback for an attended REFER: merge the
@@ -660,6 +764,11 @@ impl SipSession {
         manager.create_conference(room.clone(), Some(2)).await.map_err(|e| (500, e.to_string()))?;
         self.meta.transfer_in_progress = true;
         self.sync_rtp_timeout_pause();
+        // The REFER completes when the owner session has bound its side of
+        // the room; peer delivery of the commit UPDATE runs afterwards.
+        let binding_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(RELAYED_REFER_TIMEOUT_SECS);
+        let mut room_committed = false;
         let result: Result<()> = async {
             let local_leg = self.handle_join_conference_peer(room.0.clone(), source_dialog.clone()).await?;
             let (reply, completed) = tokio::sync::oneshot::channel();
@@ -673,34 +782,104 @@ impl SipSession {
                 return Err(anyhow!("Caller left before transfer completed"));
             }
             let remote_participant = LegId::from(format!("{}-{}", owner.session_id(), remote_leg));
-            manager.bind_transfer_owner(&room, &self.participant_leg(&local_leg), &remote_participant)?;
-            // Bind the cross-session hold path: after the transferor
-            // departs, each session's in-session bridged peer is the
-            // retired consult dialog — hold/unhold for the room peer must
-            // route to the partner session (its own proven propagate
-            // path applies the hold re-INVITE + hold music on the leg).
             let cmd_tx = self
                 .cmd_tx
                 .clone()
                 .ok_or_else(|| anyhow!("Session command queue is closed"))?;
-            owner
-                .send_command(crate::call::domain::CallCommand::BindTransferPartner {
-                    cmd_tx,
-                    partner_session: self.id.to_string(),
-                    their_leg: local_leg.clone(),
+            let partner_commands = owner.command_sender();
+            let transferor_agent = match self.leg_id_for_dialog(&source_dialog.to_string()) {
+                Some(leg) => self
+                    .transfer_source_snapshot(&leg)
+                    .await
+                    .and_then(|source| source.agent_id),
+                None => None,
+            };
+            let root_session_id = self.root_session_id_str();
+            let original_parties = self.server.rwi_gateway.as_ref().and_then(|gateway| {
+                let meta = gateway.read().meta_store.get_sync(&self.context.session_id)?;
+                let root = meta.root.unwrap_or_default();
+                Some(crate::rwi::RootCallInfo {
+                    call_id: Some(root_session_id.clone()),
+                    caller_name: root.caller_name.or(meta.caller_name),
+                    callee_name: root.callee_name.or(meta.callee_name),
+                    ..Default::default()
                 })
-                .map_err(|e| anyhow!("Failed to bind transfer partner: {e}"))?;
-            self.transfer_partner = Some(super::TransferPartnerBinding {
-                cmd_tx: owner.command_sender(),
-                partner_session: owner.session_id().to_string(),
-                their_leg: remote_leg.clone(),
             });
-            info!(
-                session_id = %self.id,
-                peer_session = %owner.session_id(),
-                %local_leg, %remote_leg,
-                "Transfer partner bound — hold/unhold routes cross-session"
+            // Do not commit teardown ownership if the peer cannot accept
+            // the binding. No fallible send remains after the commit.
+            let permit = partner_commands
+                .clone()
+                .try_reserve_owned()
+                .map_err(|e| anyhow!("Failed to reserve transfer partner command: {e}"))?;
+            let local_participant = self.participant_leg(&local_leg);
+            manager.bind_transfer_owner(&room, &local_participant, &remote_participant)?;
+            // From here the local room owns teardown: a binding error can no
+            // longer roll that ownership back safely.
+            room_committed = true;
+            // Which session's room leg is the retained (consult target) leg?
+            // The two room legs are `opposite(REFER dialog)` (ours) and
+            // `opposite(Replaces dialog)` (the owner's). When the REFER rode
+            // the consult dialog — this session IS the consult session
+            // (`dial_leg_role = consult`, stamped from the device's UUI
+            // `leg=consult`) — our room leg is the retained one and the commit
+            // duty runs HERE; the owner only binds the hold path. Otherwise
+            // (REFER on the original dialog, Replaces naming the consult
+            // dialog) the owner's room leg is the retained one and the owner
+            // keeps the duty. Production 2026-11-26: the duty rode the binding
+            // blindly and died on the customer-side leg, so CCF never saw the
+            // handoff fact and the consult target never received its talk edge.
+            let consult_side = self.meta.dial_leg_role.as_deref() == Some("consult");
+            let (completion, bound) = tokio::sync::oneshot::channel();
+            permit.send(crate::call::domain::CallCommand::BindTransferPartner {
+                cmd_tx,
+                partner_session: self.id.to_string(),
+                root_session_id: root_session_id.clone(),
+                direction: self.context.dialplan.direction,
+                transferor_agent: transferor_agent.clone(),
+                original_parties: original_parties.clone(),
+                their_leg: local_leg.clone(),
+                execute_commit: !consult_side,
+                completion: Some(completion),
+            });
+            self.bind_transfer_partner(
+                partner_commands,
+                owner.session_id().to_string(),
+                remote_leg.clone(),
             );
+            if consult_side {
+                self.run_retained_commit(
+                    &local_leg,
+                    root_session_id,
+                    self.context.dialplan.direction,
+                    transferor_agent,
+                    original_parties,
+                );
+            }
+            match tokio::time::timeout_at(binding_deadline, bound).await {
+                Ok(result) => {
+                    result?.map_err(|error| anyhow!(error))?;
+                    info!(
+                        session_id = %self.id,
+                        peer_session = %owner.session_id(),
+                        %local_leg, %remote_leg,
+                        "Transfer partner bound — hold/unhold routes cross-session"
+                    );
+                }
+                Err(_) => {
+                    // The conference manager owns the media commit. A delayed
+                    // local command still runs if both committed legs remain.
+                    let still_connected = manager.get_conference(&room).await.is_some_and(|state| {
+                        state.is_host(&local_participant)
+                            && state.participants.contains_key(&local_participant)
+                            && state.participants.contains_key(&remote_participant)
+                    });
+                    if !still_connected {
+                        return Err(anyhow!("Local transfer partner binding did not complete"));
+                    }
+                    warn!(session_id = %self.id, peer_session = %owner.session_id(), room = %room.0,
+                        "Attended transfer room committed with local partner binding pending");
+                }
+            }
             info!(session_id = %self.id, peer_session = %owner.session_id(), %local_leg, %remote_leg,
                 room = %room.0, "Attended REFER connected existing participants across sessions");
             Ok(())
@@ -708,30 +887,23 @@ impl SipSession {
         self.meta.transfer_in_progress = false;
         self.sync_rtp_timeout_pause();
         if let Err(error) = &result {
+            if room_committed {
+                // The local room already owns teardown. A binding error
+                // cannot safely roll that ownership back: keep the
+                // established room and report the uncertainty.
+                warn!(session_id = %self.id, room = %room.0, %error,
+                    "Attended transfer local partner binding failed");
+                return Err((504, error.to_string()));
+            }
             // R2: roll back atomically — customer restored held with the
-            // agent, both sessions stay up, no zombie room.
+            // agent, both sessions stay up, no zombie room. The restore
+            // target is the participant's PRE-TRANSFER state (held customer
+            // with the agent), captured when the room joined the leg.
             let manager = self.server.conference_server.manager_raw().clone();
-            let mut rolled_back_leg = None;
-            if self.conference.as_ref().is_some_and(|attachment| attachment.conference_id == room) {
-                let leg = self.conference.as_ref().unwrap().leg_id.clone();
-                if let Err(error) = self.leave_conference_leg(&leg).await {
-                    warn!(%error, %leg, "Failed to detach transfer room participant");
-                }
-                rolled_back_leg = Some(leg);
-            }
             if let Err(error) = manager.destroy_conference(&room).await {
-                warn!(%error, "Failed to destroy incomplete transfer room");
+                warn!(session_id = %self.id, %error, "Failed to destroy incomplete transfer room");
             }
-            if let Some(leg) = rolled_back_leg {
-                // Restore the held state media-only, then re-select the pair.
-                self.update_leg_state(&leg, crate::call::domain::LegState::Hold);
-                if let Err(error) = self.apply_hold_media(&leg, None).await {
-                    warn!(session_id = %self.id, %leg, %error, "Failed to restore hold media after transfer rollback");
-                }
-                self.update_media_path().await;
-                self.sync_rtp_timeout_pause();
-                info!(session_id = %self.id, %leg, room = %room.0, "Attended REFER rolled back; customer restored to held state");
-            }
+            self.rollback_attended_room(&room).await;
             warn!(session_id = %self.id, %error, "Transfer room fallback failed");
             return Err((500, error.to_string()));
         }
@@ -1008,6 +1180,7 @@ impl SipSession {
         server: &SipServerRef,
         original_handle: &crate::proxy::proxy_call::sip_session::SipSessionHandle,
         original_session_id: &str,
+        root_session_id: &str,
         target_uri: &str,
     ) -> Result<(), (u16, String)> {
         info!(target_uri, "Starting inbound REFER transfer execution");
@@ -1028,18 +1201,9 @@ impl SipSession {
 
         // Resolve the root session id from the original session so the
         // transfer-target leg stays correlated with the whole logical call
-        // (RFC 7433 UUI, purpose=call-center). Falls back to the original
-        // session id when no meta is available.
-        let root_session_id = server
-            .rwi_gateway
-            .as_ref()
-            .and_then(|gw| {
-                gw.read()
-                    .meta_store
-                    .get_sync(original_session_id)
-                    .and_then(|m| m.session_id)
-            })
-            .unwrap_or_else(|| original_session_id.to_string());
+        // (RFC 7433 UUI, purpose=call-center) — resolved by the caller from
+        // the live session.
+        let root_session_id = root_session_id.to_string();
 
         let mut headers = vec![rsipstack::sip::Header::Other(
             "Max-Forwards".into(),

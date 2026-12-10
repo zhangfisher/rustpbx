@@ -2364,7 +2364,7 @@ pub(crate) async fn update_proxy_settings(
     };
 
     let mut modified = false;
-    let mut rwi_webhook_value = None;
+    let mut rwi_webhook_value: Option<crate::config::LocatorWebhookConfig> = None;
     let mut remove_rwi_webhook = false;
     let table = ensure_table_mut(&mut doc, "proxy");
 
@@ -2430,10 +2430,7 @@ pub(crate) async fn update_proxy_settings(
         if webhook.url.is_empty() {
             remove_rwi_webhook = true;
         } else {
-            match serialize_to_item(&webhook, "rwi_webhook") {
-                Ok(item) => rwi_webhook_value = Some(item),
-                Err(resp) => return resp,
-            }
+            rwi_webhook_value = Some(webhook);
         }
     }
 
@@ -2499,8 +2496,22 @@ pub(crate) async fn update_proxy_settings(
     }
 
     // Write rwi_webhook at root level (after table borrow is done)
-    if let Some(value) = rwi_webhook_value {
-        doc["rwi_webhook"] = value;
+    if let Some(mut webhook) = rwi_webhook_value {
+        // Older clients omit this setting when saving the same endpoint:
+        // carry the previous value forward so a plain re-save does not
+        // silently drop the ACK contract.
+        if webhook.require_event_ack.is_none()
+            && let Some(previous) = doc.get("rwi_webhook").and_then(Item::as_table_like)
+            && previous.get("url").and_then(Item::as_str).map(str::trim)
+                == Some(webhook.url.trim())
+        {
+            webhook.require_event_ack =
+                previous.get("require_event_ack").and_then(Item::as_bool);
+        }
+        match serialize_to_item(&webhook, "rwi_webhook") {
+            Ok(item) => doc["rwi_webhook"] = item,
+            Err(resp) => return resp,
+        }
         modified = true;
     }
     if remove_rwi_webhook {
@@ -4266,7 +4277,6 @@ mod tests {
     #[tokio::test]
     async fn log_follow_resumes_rotated_files_and_reports_actual_loss() {
         use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
         use tower::ServiceExt;
         async fn router_for(path: &std::path::Path) -> (crate::app::AppState, axum::Router) {
             let app = crate::app::AppStateBuilder::new()
@@ -4335,7 +4345,7 @@ mod tests {
             }
             std::fs::write(&base, "old-prefix\n").expect("write old prefix");
             let metadata = std::fs::metadata(&base).expect("old metadata");
-            let identity = format!("{}-{}", metadata.dev(), metadata.ino());
+            let identity = crate::file_identity::of_path(&base, &metadata).expect("identity");
             let position = metadata.len();
             let (_app, router) = router_for(&base).await;
             let recent = get(&router, None, 1, None).await;
@@ -4407,7 +4417,7 @@ mod tests {
             let base = dir.path().join("runtime.log");
             std::fs::write(&base, "old-prefix-that-is-longer-than-new-file\n").expect("write old");
             let metadata = std::fs::metadata(&base).expect("metadata");
-            let identity = format!("{}-{}", metadata.dev(), metadata.ino());
+            let identity = crate::file_identity::of_path(&base, &metadata).expect("identity");
             if loss != "file_truncated" {
                 let archive = dir.path().join("runtime.log.2026-10-04-08");
                 std::fs::rename(&base, &archive).expect("rotate old");
@@ -4499,6 +4509,11 @@ mod tests {
             "2026-10-04T10:00:14Z DEBUG pc{label=call-abcdef}:ice{state=ready}suffix: malformed scope",
         ];
         // Use the same formatter as production for nested instrumented scopes.
+        // Serialized: the exact-content assertion races with sibling tests'
+        // LogCapture subscribers over tracing's process-wide callsite
+        // interest cache (a muted capture under parallel load looked like
+        // missing lines).
+        let _capture_serial = crate::log_capture::capture_test_lock();
         let (logs, _log_guard, _interest) = crate::log_capture::LogCapture::start();
         tracing::info_span!("pc", label = %"call-abcdef").in_scope(|| {
             tracing::info_span!("gather").in_scope(|| tracing::debug!("nested gather"));
@@ -4528,7 +4543,19 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let body: JsonValue = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["lines"], json!(expected));
+        // Failure forensics for the load-only flake (fixed rounds observed:
+        // sqlite pool `ConnectionAcquire(Timeout)` in setup_state; a muted
+        // LogCapture from parallel callsite-interest registration). If it
+        // ever resurfaces, these show WHICH mechanism fired.
+        let captured_lines = logs.text().lines().count();
+        assert_eq!(
+            body["lines"],
+            json!(expected),
+            "search mismatch: captured(capture_test_lock held)={captured_lines} lines, body has {} lines, complete={}, gaps={}",
+            body["lines"].as_array().map(|a| a.len()).unwrap_or(0),
+            body["complete"],
+            body["gaps"]
+        );
         assert_eq!(body["complete"], true);
         assert_eq!(body["gaps"], json!([]));
     }
@@ -4823,9 +4850,13 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::OK, "the stopped worker must release capacity");
             });
         }).join().unwrap();
-        std::os::unix::fs::symlink(&path, dir.path().join("runtime.log.2026-10-04.1")).unwrap();
-        let response = router.oneshot(request(search_url(""))).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a discovered symlink must never be followed");
+        // Creating symlinks on Windows needs extra privileges, so this check runs on Unix only.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&path, dir.path().join("runtime.log.2026-10-04.1")).unwrap();
+            let response = router.oneshot(request(search_url(""))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a discovered symlink must never be followed");
+        }
     }
 
     #[tokio::test]
@@ -5078,6 +5109,7 @@ mod tests {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_dir: None,
             storage: CallRecordStorageConfig::S3 {
                 vendor: crate::storage::S3Vendor::Minio,
                 bucket: "public".into(),

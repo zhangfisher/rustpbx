@@ -8,6 +8,7 @@ members = [
     "crates/rustpbx-sipflow",
     "crates/rustpbx-media",
     "crates/rustpbx-record-common",
+    "crates/rustpbx-crypto",
 ]
 
 [package]
@@ -125,9 +126,14 @@ chrono-tz = "0.10.4"
 # emitted as non-standard codes, adding audible quantization noise ("hiss")
 # on recordings when decoded by standard players/peers.
 audio-codec = "0.4.14"
-rsipstack = "0.8.9"
+# rsipstack: 0.8.12 ships the WaitAck in-dialog tolerance (F1 fix, upstream
+# commit 7115e1d, published 2026-12-04). rustpbx-stable used a frozen local
+# copy (../rsipstack-0.8.11-fix) until the version hit crates.io; the path pin
+# and the copy are retired now.
+rsipstack = "0.8.12"
 # Published fork keeps vendor APIs and adds correlated, rate-limited boundary logs.
-rustrtc = "0.6.8"
+# >=0.6.12 registers direct RTP sockets on the configured media runtime handle.
+rustrtc = "0.6.16"
 reqwest = { version = "0.13.4", default-features = false, features = [
     "json",
     "stream",
@@ -227,12 +233,19 @@ arc-swap = "1.9.2"
 # Workspace crates
 rustpbx-models = { path = "crates/rustpbx-models", version = "0.5.2-rc" }
 rustpbx-storage = { path = "crates/rustpbx-storage", version = "0.5.2-rc" }
+rustpbx-crypto = { path = "crates/rustpbx-crypto", version = "0.5.2-rc" }
 rustpbx-http-util = { path = "crates/rustpbx-http-util", version = "0.5.2-rc" }
 rustpbx-sipflow = { path = "crates/rustpbx-sipflow", version = "0.5.2-rc" }
 rustpbx-media = { path = "crates/rustpbx-media", version = "0.5.2-rc" }
 # Required by the `e2e-testing` feature (proxy::tests helpers pick free ports).
 portpicker = { version = "0.1.1", optional = true }
 
+# Log file identity (volume serial + file index) for the log viewer/search.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
 
 [[test]]
 name = "e2e_core"

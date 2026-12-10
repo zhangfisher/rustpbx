@@ -8,15 +8,27 @@ pub(super) fn normalize_call_hangup_by(
     has_resolved_agent: bool,
     hangup_by_side: Option<&str>,
 ) -> String {
-    // Outbound correction: on a CTI click-to-dial / originate call the
-    // caller/A dialog's UAS is the dialed CUSTOMER. A UAS BYE there is the
-    // customer hanging up (stamped `caller_remote`), so the CC-centric
-    // `ByCallee → "agent"` mapping must not fire — the initiator is the
-    // customer ("callee"). A remote BYE on a callee/agent dialog
-    // (`callee_remote`) IS the agent hanging up and keeps "agent"; inbound
-    // sessions never stamp `caller_remote` (their caller-dialog UAS is the
-    // proxy, so a UasBye there is the callee-side cascade, correctly
-    // attributed through the existing mapping below).
+    // FIRST-BYE dialog attribution (leg-local): the side stamp records where
+    // the terminal BYE came from AND whether that dialog's remote party is a
+    // CC agent (`*_agent`) or the customer/other party (`*_customer`).
+    // Position alone is not enough: on a direct softphone outbound the
+    // caller/A dialog's remote is the SEAT (agent) while the callee/B
+    // dialog's remote is the dialed CUSTOMER. The old position-only mapping
+    // (`ByCallee → "agent"`) mislabeled a customer hangup as agent.
+    if matches!(hangup_by, "caller" | "agent") {
+        match hangup_by_side {
+            Some("caller_remote_agent") | Some("callee_remote_agent") => {
+                return "agent".to_string();
+            }
+            Some("caller_remote_customer") | Some("callee_remote_customer") => {
+                return "callee".to_string();
+            }
+            _ => {}
+        }
+    }
+    // Legacy stamp (kept for existing callers/tests): on a CTI click-to-dial
+    // / originate call the caller/A dialog's remote is the dialed CUSTOMER,
+    // so the CC-centric `ByCallee → "agent"` mapping must not fire.
     if hangup_by == "agent" && hangup_by_side == Some("caller_remote") {
         return "callee".to_string();
     }
@@ -300,7 +312,13 @@ pub(super) fn inject_dtmf_into_app(
     source: crate::media::ingress_tap::DtmfSource,
 ) -> bool {
     if !app_runtime.is_running() {
-        return false;
+        // 0.5.1 early-digit semantics: buffer the digit for the NEXT app
+        // (e.g. the CSAT score pressed while the call-end processing was
+        // still running — the survey app starts moments later and the
+        // buffered digit is delivered to its DTMF collection).
+        app_runtime.buffer_dtmf_digit(digit);
+        debug!(session_id = %session_id, digit = %digit, "DTMF buffered (no app running)");
+        return true;
     }
     let digit_str = digit.to_string();
     let event = serde_json::json!({

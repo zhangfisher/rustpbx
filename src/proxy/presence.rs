@@ -3,11 +3,12 @@ use crate::call::Location;
 use crate::call::TransactionCookie;
 use crate::config::ProxyConfig;
 use crate::models::presence;
-use crate::proxy::cluster_event::{EventSource, event_etags};
+use crate::proxy::cluster_event::{EventSource, WebSocketPublishFlow, event_etags};
 use crate::proxy::cluster_sync::ClusterSync;
 use crate::proxy::locator::{Locator, LocatorEvent, LocatorEventLock};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use rsipstack::transport::SipAddr;
 use rsipstack::dialog::DialogId;
 use rsipstack::dialog::dialog::DialogState;
 use rsipstack::sip::prelude::{HeadersExt, ToTypedHeader};
@@ -299,7 +300,93 @@ pub trait BusinessStatusProvider: Send + Sync {
 /// state the agent meant to publish.
 #[async_trait]
 pub trait PresencePublishHook: Send + Sync {
-    async fn on_publish(&self, identity: &str, state: &PresenceState, body: &[u8]) -> bool;
+    /// `source` is the remote address of the connection the PUBLISH arrived
+    /// on (`None` when the transport cannot answer, e.g. some test paths).
+    /// A client-initiated offline publication must only retire the binding
+    /// that rode THIS connection — a stale socket's goodbye must never
+    /// remove a replacement registration's binding.
+    async fn on_publish(
+        &self,
+        identity: &str,
+        state: &PresenceState,
+        body: &[u8],
+        source: Option<&SipAddr>,
+    ) -> bool;
+
+    /// Addons can return a committed business result for an opted-in
+    /// publication. `response` (if present) is attached to the PUBLISH 200 OK
+    /// with `Content-Type: application/vnd.restsend.presence-result+json`,
+    /// mirroring the RFC 3842 MWI pattern (request opt-in via `Accept`,
+    /// committed state in the response body).
+    async fn confirm_publish(
+        &self,
+        identity: &str,
+        state: &PresenceState,
+        body: &[u8],
+        source: Option<&SipAddr>,
+    ) -> PresencePublishConfirmation {
+        PresencePublishConfirmation {
+            response: None,
+            consumed: self.on_publish(identity, state, body, source).await,
+            renew_lease: false,
+        }
+    }
+}
+
+/// Result of an opted-in PUBLISH seen by a [`PresencePublishHook`].
+pub struct PresencePublishConfirmation {
+    /// Business result body returned to the publisher (JSON), or `None` for
+    /// a plain 200 OK.
+    pub response: Option<Vec<u8>>,
+    /// The publication was fully consumed as an addon command.
+    pub consumed: bool,
+    /// Refresh the publication's lease expiry after the command committed.
+    pub renew_lease: bool,
+}
+
+/// MIME type of the committed business result carried in a PUBLISH 200 OK.
+pub(crate) const PRESENCE_RESULT_TYPE: &str = "application/vnd.restsend.presence-result+json";
+
+/// Whether a PUBLISH opted into a committed-result receipt.
+///
+/// The standard opt-in is an `Accept` header advertising the result MIME type
+/// (RFC 3261 §20.13 — body types acceptable in the response; the same pattern
+/// RFC 3842 MWI uses on REGISTER). The legacy `X-Restsend-Presence-Result:
+/// snapshot-v1` header is honoured for one transition release and will be
+/// removed — legacy clients trigger a deprecation warning.
+pub(crate) fn requests_presence_result(request: &rsipstack::sip::Request) -> bool {
+    if request.method != rsipstack::sip::Method::Publish {
+        return false;
+    }
+    let mut legacy = false;
+    for header in request.headers.iter() {
+        match header {
+            rsipstack::sip::Header::Accept(accept) => {
+                if accept
+                    .value()
+                    .split(',')
+                    .any(|mime| mime.trim().eq_ignore_ascii_case(PRESENCE_RESULT_TYPE))
+                {
+                    return true;
+                }
+            }
+            rsipstack::sip::Header::Other(name, value)
+                if name.eq_ignore_ascii_case("X-Restsend-Presence-Result")
+                    && value.trim() == "snapshot-v1" =>
+            {
+                legacy = true;
+            }
+            _ => {}
+        }
+    }
+    if legacy {
+        tracing::warn!(
+            "PUBLISH used the deprecated X-Restsend-Presence-Result opt-in; \
+             switch the client to `Accept: {PRESENCE_RESULT_TYPE}` (the legacy \
+             header is removed in the next release)"
+        );
+    }
+    legacy
 }
 
 /// Decision for a REGISTER recovering from Offline (pure, unit-tested): prefer
@@ -816,7 +903,7 @@ impl PresenceManager {
             // An addon may defer logout or reject the write. Admit expiry
             // before notifying subscribers, just like a client PUBLISH.
             if let Some(hub) = hub {
-                hub.emit_presence_change_locked(&identity, None, &state)
+                hub.emit_presence_change_locked(&identity, None, &state, None)
                     .await;
             } else {
                 self.update_state(&identity, state, &EventSource::Local)
@@ -1582,8 +1669,8 @@ impl PresenceModule {
 
         // If authenticated, use the authenticated username to avoid spoofing
         // and support non-extension users.
-        let identity = if let Some(user) = auth_user {
-            user.username
+        let identity = if let Some(user) = &auth_user {
+            user.username.clone()
         } else {
             match from.uri.user() {
                 Some(u) => u.to_string(),
@@ -1719,8 +1806,39 @@ impl PresenceModule {
         // mirror (CC does exactly that for agent presence).
         let publish_body = tx.original.body.clone();
         let mut consumed = false;
+        // Opted-in publications (standard `Accept` negotiation, or the
+        // deprecated legacy header) may carry a committed business result
+        // back to the publisher in the 200 OK — the RFC 3842 MWI pattern.
+        let wants_confirmation =
+            auth_user.is_some() && expires > 0 && requests_presence_result(&tx.original);
+        // The connection the PUBLISH rode in on: a client-initiated offline
+        // publication may only retire ITS OWN binding (a stale socket's
+        // goodbye must not remove a replacement registration's binding).
+        let publish_source = tx
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.get_remote_addr());
+        let mut confirmation = None;
         for hook in self.manager.publish_hooks() {
-            consumed |= hook.on_publish(&identity, &current, &publish_body).await;
+            if wants_confirmation {
+                let result = hook
+                    .confirm_publish(&identity, &current, &publish_body, publish_source)
+                    .await;
+                consumed |= result.consumed;
+                if result.renew_lease {
+                    let lock = self.manager.publication_lock(&identity);
+                    let _guard = lock.lock().await;
+                    self.manager
+                        .update_publication_expiry(&identity, current.expires_at);
+                }
+                if confirmation.is_none() {
+                    confirmation = result.response;
+                }
+            } else {
+                consumed |= hook
+                    .on_publish(&identity, &current, &publish_body, publish_source)
+                    .await;
+            }
         }
         if consumed {
             // The addon owns this publication (e.g. ring-timeout ack). It is
@@ -1734,7 +1852,33 @@ impl PresenceModule {
         // Addon admission precedes persistence and NOTIFY, so a rejected
         // automatic client request cannot overwrite the authoritative mirror.
         if let Some(hub) = &self.server.cluster_event_hub {
-            hub.emit_presence_change(&identity, Some(&old_state), &current)
+            use rsipstack::sip::Transport;
+            use rsipstack::transport::SipAddr;
+            // An offline PUBLISH on a WebSocket carries its flow so the addon
+            // can scope the logout to the seat on THAT connection (a seat
+            // live on another connection stays logged in).
+            let flow = if current.status == PresenceStatus::Offline {
+                tx.connection
+                    .as_ref()
+                    .and_then(|connection| connection.get_remote_addr())
+                    .filter(|addr| matches!(addr.r#type, Some(Transport::Ws | Transport::Wss)))
+                    .map(|remote| WebSocketPublishFlow {
+                        // The native From may contain a private socket address.
+                        // The registrar route is the identity domain on this ingress.
+                        realm: auth_user
+                            .and_then(|user| user.realm)
+                            .or_else(|| Some(tx.original.uri.host_with_port.to_string())),
+                        remote: remote.clone(),
+                        home_proxy: self.server.cluster_self_addr.clone().or_else(|| {
+                            self.server
+                                .default_contact_uri()
+                                .and_then(|uri| SipAddr::try_from(uri).ok())
+                        }),
+                    })
+            } else {
+                None
+            };
+            hub.emit_presence_change_from_flow(&identity, Some(&old_state), &current, flow.as_ref())
                 .await;
         } else {
             let publication_lock = self.manager.publication_lock(&identity);
@@ -1744,7 +1888,19 @@ impl PresenceModule {
                 .await;
         }
 
-        tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+        if let Some(body) = confirmation {
+            tx.reply_with(
+                rsipstack::sip::StatusCode::OK,
+                vec![rsipstack::sip::Header::ContentType(
+                    PRESENCE_RESULT_TYPE.into(),
+                )],
+                Some(body),
+            )
+            .await
+            .ok();
+        } else {
+            tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+        }
 
         Ok(())
     }

@@ -52,6 +52,9 @@ mod test_session_hook_e2e;
 #[path = "proxy_e2e/live_transcript_e2e.rs"]
 mod live_transcript_e2e;
 
+#[path = "proxy_e2e/test_cluster_cdr_single_writer_e2e.rs"]
+mod test_cluster_cdr_single_writer_e2e;
+
 #[path = "proxy_e2e/test_cluster_home_proxy_e2e.rs"]
 mod test_cluster_home_proxy_e2e;
 
@@ -63,6 +66,12 @@ mod test_hold_recording_e2e;
 
 #[path = "proxy_e2e/test_transcode_hold_resume_e2e.rs"]
 mod test_transcode_hold_resume_e2e;
+
+#[path = "proxy_e2e/test_cluster_reentry_adopts_root_e2e.rs"]
+mod test_cluster_reentry_adopts_root_e2e;
+
+#[path = "proxy_e2e/test_cluster_retained_commit_e2e.rs"]
+mod test_cluster_retained_commit_e2e;
 
 #[path = "proxy_e2e/test_cluster_session_registry.rs"]
 mod test_cluster_session_registry;

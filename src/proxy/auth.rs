@@ -3,7 +3,7 @@ use super::{
     dialog_auth_cache::{AuthCacheKey, DialogAuthCache},
     server::SipServerRef,
 };
-use crate::call::cookie::SpamResult;
+use crate::call::cookie::{AuthenticatedSipUser, SpamResult};
 use crate::call::user::SipUser;
 use crate::call::{CalleeDisplayName, TransactionCookie, TrunkContext};
 use crate::config::ProxyConfig;
@@ -392,9 +392,13 @@ impl ProxyModule for AuthModule {
             }
         }
 
-        // Only authenticate INVITE and REGISTER requests (out-of-dialog)
+        // A versioned PUBLISH receipt can disclose account state. Authenticate
+        // opt-in requests with the configured token backends. Unauthenticated
+        // PUBLISH retains historical SIP behavior and receives no receipt.
+        let presence_result = super::presence::requests_presence_result(&tx.original);
         if tx.original.method != rsipstack::sip::Method::Invite
             && tx.original.method != rsipstack::sip::Method::Register
+            && !presence_result
         {
             return Ok(ProxyAction::Continue);
         }
@@ -404,6 +408,7 @@ impl ProxyModule for AuthModule {
                 Ok(Some(mut user)) => {
                     user.merge_with(&tx_user);
                     cookie.set_user(user);
+                    cookie.insert_extension(AuthenticatedSipUser);
 
                     // Cache the authenticated dialog for in-dialog requests
                     if let (Some(ref cache), Some(source_addr)) =
@@ -429,6 +434,11 @@ impl ProxyModule for AuthModule {
         if cookie.is_spam() {
             return Ok(ProxyAction::Abort);
         }
+        // An opted-in PUBLISH that no backend authenticated still publishes,
+        // but the handler grants no receipt (identity stays unauthenticated).
+        if presence_result {
+            return Ok(ProxyAction::Continue);
+        }
 
         let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
         if is_from_trunk {
@@ -448,6 +458,7 @@ impl ProxyModule for AuthModule {
             Ok((authenticated, outcome, attempt_username)) => {
                 if let Some(user) = authenticated {
                     cookie.set_user(user);
+                    cookie.insert_extension(AuthenticatedSipUser);
 
                     // Cache the authenticated dialog for in-dialog requests
                     if let (Some(ref cache), Some(source_addr)) =
