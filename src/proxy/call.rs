@@ -24,7 +24,7 @@ use rsipstack::dialog::invitation::InviteOption;
 use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::transaction::key::TransactionRole;
 use rsipstack::transaction::transaction::Transaction;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -87,6 +87,7 @@ pub trait CallRouter: Send + Sync {
         route_invite: Box<dyn RouteInvite>,
         caller: &SipUser,
         cookie: &TransactionCookie,
+        server: &crate::proxy::server::SipServerInner,
     ) -> Result<Dialplan, RouteError>;
 }
 
@@ -485,6 +486,24 @@ pub struct CallModule {
     pub(crate) inner: Arc<CallModuleInner>,
 }
 
+/// Logical trunk identity for an inbound leg whose live root is already
+/// owned: the leg runs under its own control id while events, CDR and
+/// recordings attribute to this root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrunkReentryCorrelation(pub String);
+
+/// The inbound trunk leg that WON the canonical id (node reservation +
+/// cluster registry claim): owns the root's record identity and the
+/// recording file suffix, and releases the claim on teardown.
+pub(crate) struct TrunkPrimaryRegistration {
+    pub(crate) call_id: String,
+    pub(crate) record_id: String,
+    pub(crate) owner: parking_lot::Mutex<Option<(
+        crate::proxy::active_call_registry::PendingCallId,
+        crate::call::runtime::SessionGuard,
+    )>>,
+}
+
 impl CallModule {
     pub fn create(server: SipServerRef, config: Arc<ProxyConfig>) -> Result<Box<dyn ProxyModule>> {
         let module = CallModule::new(config, server);
@@ -560,49 +579,144 @@ impl CallModule {
     /// else keeps the legacy derivation: reuse the Call-ID when it is
     /// id-shaped (unless `session_id_inherit_callid` is disabled), else a
     /// fresh id; plain P2P internal calls keep the raw Call-ID verbatim.
-    pub(crate) fn resolve_inbound_session_id(
+    pub(crate) async fn resolve_inbound_session_id(
         server: &SipServerRef,
         cookie: &TransactionCookie,
         original: &rsipstack::sip::Request,
         dialog_id: &str,
         session_id_enabled: bool,
-    ) -> String {
+    ) -> (String, Option<TrunkReentryCorrelation>) {
         if let Some(root) = Self::inherited_child_session_id(server, cookie, original) {
-            return root;
+            return (root, None);
         }
-        if session_id_enabled {
-            // Custom correlation header — the TOP-priority adopt channel for
-            // trunk-sourced INVITEs (after cluster child-leg inheritance):
-            // trunk-level `session_id_header` wins over the global default,
-            // and both outrank the standard `Session-ID` header / Call-ID
-            // reuse. Registered clients and anonymous peers (no
-            // `TrunkContext`) cannot merge calls by planting the header.
-            if let Some(trunk) = cookie.get_extension::<TrunkContext>() {
-                let header_name = server.data_context.session_id_header_for(Some(&trunk.name));
-                if let Some(name) = header_name.as_deref() {
-                    if let Some(id) =
-                        crate::call::session_id::extract_from_source_header(original, name)
-                    {
-                        // Same back-off as the cluster child-leg adoption: a
-                        // live local session already holding this id (the
-                        // trunk reusing a correlation value while the previous
-                        // call is still tearing down) must not collapse into
-                        // it — fall through to the Call-ID derivation.
-                        if server.active_call_registry.get(&id).is_some() {
-                            debug!(
-                                root = %id,
-                                "trunk correlation id already live on this node; keeping a unique session id"
-                            );
-                        } else {
-                            return id;
-                        }
-                    }
-                }
+        if !session_id_enabled {
+            return (dialog_id.to_string(), None);
+        }
+        if let Some(root) = Self::trunk_correlation(server, cookie, original) {
+            // The root is free when no session on this node holds it AND no
+            // node in the cluster owns it; otherwise the re-entering leg
+            // either adopts (sharing the root logically, under a fresh
+            // control id) or backs off to a unique id.
+            let live_on_node = server.active_call_registry.get(&root).is_some();
+            let root_available = !live_on_node
+                && matches!(
+                    server.session_registry.lookup_owner_checked(&root).await,
+                    Ok(None)
+                );
+            if root_available {
+                return (root, None);
             }
-            crate::call::session_id::derive_from_call_id(dialog_id)
-        } else {
-            dialog_id.to_string()
+            return Self::split_trunk_id(server, root, dialog_id, live_on_node);
         }
+        (crate::call::session_id::derive_from_call_id(dialog_id), None)
+    }
+
+    /// The logical root a trunk-sourced INVITE declares on its configured
+    /// correlation header (`[proxy].session_id_default_header` / trunk
+    /// `session_id_header`). Registered clients and anonymous peers (no
+    /// `TrunkContext`) cannot merge calls by planting the header.
+    fn trunk_correlation(
+        server: &SipServerRef,
+        cookie: &TransactionCookie,
+        request: &rsipstack::sip::Request,
+    ) -> Option<String> {
+        let trunk = cookie.get_extension::<TrunkContext>()?;
+        let name = server.data_context.session_id_header_for(Some(&trunk.name))?;
+        crate::call::session_id::extract_from_source_header(request, &name)
+    }
+
+    /// The trunk root is taken (`live_on_node`: by a session on this node —
+    /// the G<->R multi-hop chain, where the far side re-dials BEFORE
+    /// releasing its bridge, so the overlap is structural; otherwise by
+    /// another node). `session_id_live_reentry_adopt = true` (default): the
+    /// leg runs under a FRESH control id and keeps the root as its logical
+    /// session (independent control id, CDR episode and recording upload,
+    /// one logical call). `false`: the unique-id back-off.
+    fn split_trunk_id(
+        server: &SipServerRef,
+        root: String,
+        dialog_id: &str,
+        live_on_node: bool,
+    ) -> (String, Option<TrunkReentryCorrelation>) {
+        let adopt = server.proxy_config.load().session_id_live_reentry_adopt;
+        let call_id = if adopt {
+            crate::call::session_id::generate()
+        } else {
+            let derived = crate::call::session_id::derive_from_call_id(dialog_id);
+            if derived == root {
+                crate::call::session_id::generate()
+            } else {
+                derived
+            }
+        };
+        if adopt {
+            let message = if live_on_node {
+                "trunk correlation id live on this node; adopting as the same logical call re-entering"
+            } else {
+                "trunk correlation id owned by another node; adopting as the same logical call re-entering"
+            };
+            info!(%call_id, session_id = %root, "{message}");
+            // Explicit re-bind record: root adopted onto a fresh session id.
+            info!(
+                target: "call.leg",
+                event = "leg_rebind",
+                session_id = %call_id,
+                root = %root,
+                "session re-bound to the adopted logical call root"
+            );
+            (call_id, Some(TrunkReentryCorrelation(root)))
+        } else {
+            let message = if live_on_node {
+                "trunk correlation id already live on this node; keeping a unique session id (session_id_live_reentry_adopt = false)"
+            } else {
+                "trunk correlation id owned by another node; keeping a unique session id (session_id_live_reentry_adopt = false)"
+            };
+            warn!(%call_id, session_id = %call_id, correlation_id = %root, "{message}");
+            (call_id, None)
+        }
+    }
+
+    /// Reserve `call_id` on this node and claim it in the cluster registry
+    /// for the inbound trunk leg that will own the root. `None` when either
+    /// is taken (the caller then splits the id).
+    async fn claim_trunk_primary(
+        server: &SipServerRef,
+        call_id: &str,
+        caller: String,
+        callee: String,
+        direction: DialDirection,
+    ) -> Option<Arc<TrunkPrimaryRegistration>> {
+        let local = server.active_call_registry.claim_pending_id(call_id)?;
+        let info = crate::call::runtime::SessionInfo {
+            call_id: call_id.to_owned(),
+            node_id: server
+                .cluster_self_addr
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "local".to_string()),
+            caller,
+            callee,
+            direction: direction.to_string(),
+            target_session_id: None,
+            started_at: chrono::Utc::now(),
+        };
+        let owner = match crate::call::runtime::SessionGuard::claim(
+            server.session_registry.clone(),
+            info,
+        )
+        .await
+        {
+            Ok(owner) => owner?,
+            Err(error) => {
+                warn!(%call_id, session_id = %call_id, %error, "Could not claim inbound trunk session ID");
+                return None;
+            }
+        };
+        Some(Arc::new(TrunkPrimaryRegistration {
+            call_id: call_id.to_owned(),
+            record_id: format!("cdr-{}", uuid::Uuid::new_v4().simple()),
+            owner: parking_lot::Mutex::new(Some((local, owner))),
+        }))
     }
 
     /// Root id a CLUSTER PEER declares for a child leg of an existing logical
@@ -647,6 +761,12 @@ impl CallModule {
             // `session_id_header`) — the bounded charset keeps it wire-safe.
             // The standard `Session-ID` header channel stays hex-gated.
             .or_else(|| crate::call::session_id::normalize_custom(&cc_uui.session_id))?;
+        // A peer dispatching an independently controlled trunk leg declares
+        // the logical root separately (CC UUI reentry-root + From marker):
+        // this leg runs under its own control id and correlates to the root.
+        if crate::call::session_id::extract_peer_reentry_root(original).is_some() {
+            return Some(crate::call::session_id::generate());
+        }
         if server.active_call_registry.get(&root).is_some() {
             debug!(
                 root = %root,
@@ -1230,13 +1350,35 @@ impl CallModule {
             && pending_app.is_none()
             && pending_queue.is_none()
             && !routed);
-        let session_id = Self::resolve_inbound_session_id(
+        let (mut session_id, mut correlation) = Self::resolve_inbound_session_id(
             &self.inner.server,
             cookie,
             original,
             &dialog_id,
             session_id_enabled,
-        );
+        )
+        .await;
+        // The leg that resolved to the trunk root itself owns the root:
+        // reserve it here (node + cluster). Lost races split the id.
+        let mut primary_registration = None;
+        if session_id_enabled
+            && correlation.is_none()
+            && Self::trunk_correlation(&self.inner.server, cookie, original).as_deref()
+                == Some(session_id.as_str())
+        {
+            primary_registration = Self::claim_trunk_primary(
+                &self.inner.server,
+                &session_id,
+                caller_uri.to_string(),
+                callee_uri.to_string(),
+                direction,
+            )
+            .await;
+            if primary_registration.is_none() {
+                (session_id, correlation) =
+                    Self::split_trunk_id(&self.inner.server, session_id, &dialog_id, false);
+            }
+        }
         let mut dialplan = Dialplan::new(session_id.clone(), original.clone(), direction)
             .with_session_id_enabled(session_id_enabled)
             .with_caller(routed_caller.unwrap_or(caller_uri))
@@ -1245,6 +1387,12 @@ impl CallModule {
             .with_route_invite(route_invite)
             .with_diversion_chain_from_request(original)
             .with_passthrough_failure(self.inner.server.proxy_config.load().passthrough_failure);
+        if let Some(correlation) = correlation {
+            dialplan.extensions.insert(correlation);
+        }
+        if let Some(registration) = primary_registration {
+            dialplan.extensions.insert(registration);
+        }
 
         // Cluster child legs (the peer declared the root id and this node
         // adopted it) keep their quality inspection on the ROOT session at
@@ -1261,24 +1409,12 @@ impl CallModule {
             .and_then(|ctx| self.inner.server.data_context.get_trunk(&ctx.name))
             && (trunk.profile.is_some() || trunk.external_ip.is_some() || trunk.bind_ip.is_some())
         {
-            let mut caller_media = dialplan.media.clone();
-            if let Some(id) = trunk.profile.as_deref() {
-                let profile = self
-                    .inner
-                    .server
-                    .network_profile(id)
-                    .unwrap_or_else(|| self.inner.server.default_network_profile());
-                self.inner
-                    .server
-                    .apply_network_profile_to_media(&profile, &mut caller_media);
-            }
-            if let Some(ip) = trunk.external_ip {
-                caller_media.external_ip = Some(ip);
-            }
-            if let Some(ip) = trunk.bind_ip {
-                caller_media.bind_ip = Some(ip);
-            }
-            dialplan.caller_media_network = crate::call::MediaNetworkConfig::from(&caller_media);
+            let profile = self.inner.server.resolve_network_profile(
+                trunk.profile.as_deref(),
+                trunk.external_ip.as_deref(),
+                trunk.bind_ip.as_deref(),
+            );
+            dialplan.caller_media_network = self.inner.server.media_network_for_profile(&profile);
         }
 
         // Resolve the original-header passthrough rule for the (direct) callee
@@ -1383,24 +1519,18 @@ impl CallModule {
             if let Some(video_policy) = hints.video_policy {
                 dialplan.media.video_policy = Some(video_policy);
             }
-            if let Some(profile_id) = hints.network_profile_id.as_deref() {
-                if let Some(profile) = self
-                    .inner
+            if hints.network_profile_id.is_some()
+                || hints.external_ip.is_some()
+                || hints.bind_ip.is_some()
+            {
+                let profile = self.inner.server.resolve_network_profile(
+                    hints.network_profile_id.as_deref(),
+                    hints.external_ip.take().as_deref(),
+                    hints.bind_ip.take().as_deref(),
+                );
+                self.inner
                     .server
-                    .network_profile(profile_id)
-                    .or_else(|| Some(self.inner.server.default_network_profile()))
-                {
-                    self.inner
-                        .server
-                        .apply_network_profile_to_media(&profile, &mut dialplan.media);
-                }
-            }
-            // Per-trunk external_ip / bind_ip overrides the profile/global value.
-            if let Some(external_ip) = hints.external_ip.take() {
-                dialplan.media.external_ip = Some(external_ip);
-            }
-            if let Some(bind_ip) = hints.bind_ip.take() {
-                dialplan.media.bind_ip = Some(bind_ip);
+                    .apply_network_profile_to_media(&profile, &mut dialplan.media);
             }
             // Per-trunk ice_lite: Some(true)/Some(false) override both the
             // global default and the per-extension `;+sip.ice` detection
@@ -1438,7 +1568,10 @@ impl CallModule {
                 dialplan.busy_wait = Some(busy_wait.to_plan());
             }
             dialplan.diversion_policy = hints.diversion_policy;
-            dialplan.extensions = std::mem::take(&mut hints.extensions);
+            dialplan.support_prack = hints.support_prack;
+            dialplan
+                .extensions
+                .extend(std::mem::take(&mut hints.extensions));
             *dialplan.concurrency_holds.lock() = std::mem::take(&mut hints.concurrency_holds);
             dialplan.concurrent_call_lease = hints.concurrent_call_lease;
         } else {
@@ -1455,111 +1588,19 @@ impl CallModule {
     }
 
     pub(crate) fn apply_recording_policy(&self, mut dialplan: Dialplan, caller: &SipUser) -> Dialplan {
-        let policy = match dialplan.recording_policy.as_ref() {
-            Some(overrides) => {
-                let mut merged = self
-                    .inner
-                    .server
-                    .proxy_config
-                    .load()
-                    .recording
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_else(|| overrides.clone());
-
-                if overrides.enabled.is_some() {
-                    merged.enabled = overrides.enabled;
-                }
-                if overrides.recording_type.is_some() {
-                    merged.recording_type = overrides.recording_type;
-                }
-                if !overrides.directions.is_empty() {
-                    merged.directions = overrides.directions.clone();
-                }
-                if !overrides.caller_allow.is_empty() {
-                    merged.caller_allow = overrides.caller_allow.clone();
-                }
-                if !overrides.caller_deny.is_empty() {
-                    merged.caller_deny = overrides.caller_deny.clone();
-                }
-                if !overrides.callee_allow.is_empty() {
-                    merged.callee_allow = overrides.callee_allow.clone();
-                }
-                if !overrides.callee_deny.is_empty() {
-                    merged.callee_deny = overrides.callee_deny.clone();
-                }
-                if overrides.auto_start.is_some() {
-                    merged.auto_start = overrides.auto_start;
-                }
-                if overrides.auto_start_at.is_some() {
-                    merged.auto_start_at = overrides.auto_start_at;
-                }
-                if !overrides.auto_start_except.is_empty() {
-                    merged.auto_start_except = overrides.auto_start_except.clone();
-                }
-                if overrides.discard_unanswered.is_some() {
-                    merged.discard_unanswered = overrides.discard_unanswered;
-                }
-                if overrides.filename_pattern.is_some() {
-                    merged.filename_pattern = overrides.filename_pattern.clone();
-                }
-                if overrides.samplerate.is_some() {
-                    merged.samplerate = overrides.samplerate;
-                }
-                if overrides.ptime.is_some() {
-                    merged.ptime = overrides.ptime;
-                }
-                if overrides.stereo_swap.is_some() {
-                    merged.stereo_swap = overrides.stereo_swap;
-                }
-                if overrides.stereo_mode.is_some() {
-                    merged.stereo_mode = overrides.stereo_mode;
-                }
-                if overrides.path.is_some() {
-                    merged.path = overrides.path.clone();
-                }
-                if overrides.url.is_some() {
-                    merged.url = overrides.url.clone();
-                }
-                if overrides.headers.is_some() {
-                    merged.headers = overrides.headers.clone();
-                }
-                if overrides.vendor.is_some() {
-                    merged.vendor = overrides.vendor.clone();
-                }
-                if overrides.bucket.is_some() {
-                    merged.bucket = overrides.bucket.clone();
-                }
-                if overrides.region.is_some() {
-                    merged.region = overrides.region.clone();
-                }
-                if overrides.access_key.is_some() {
-                    merged.access_key = overrides.access_key.clone();
-                }
-                if overrides.secret_key.is_some() {
-                    merged.secret_key = overrides.secret_key.clone();
-                }
-                if overrides.endpoint.is_some() {
-                    merged.endpoint = overrides.endpoint.clone();
-                }
-                if overrides.root.is_some() {
-                    merged.root = overrides.root.clone();
-                }
-                if overrides.recording_type.is_some() {
-                    merged.recording_type = overrides.recording_type;
-                }
-                // force_file is deprecated; still merged so
-                // effective_recording_type() can apply the migration hint.
-                if overrides.force_file.is_some() {
-                    merged.force_file = overrides.force_file;
-                }
-
-                merged
-            }
-            None => match self.inner.server.recording_policy.load().as_ref() {
-                Some(policy) => policy.clone(),
-                None => return dialplan,
-            },
+        let base_policy = self
+            .inner
+            .server
+            .recording_policy
+            .load()
+            .as_ref()
+            .clone()
+            .or_else(|| self.inner.server.proxy_config.load().recording.clone());
+        let policy = match (base_policy, dialplan.recording_policy.as_ref()) {
+            (Some(base), Some(overrides)) => base.merge_with(overrides),
+            (None, Some(overrides)) => overrides.clone(),
+            (Some(base), None) => base,
+            (None, None) => return dialplan,
         };
         if !policy.enabled.unwrap_or(false) {
             return dialplan;
@@ -1746,19 +1787,29 @@ impl CallModule {
             .as_ref()
             .cloned()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let root = policy.recorder_path();
+        let now = Utc::now();
+        let output_dir = policy.recording_output_dir(now);
         let pattern = policy.filename_pattern.as_deref().unwrap_or("{session_id}");
         let direction = dialplan.direction.to_string();
-        let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let timestamp = now.format("%Y%m%d-%H%M%S").to_string();
         let rendered =
             Self::render_filename(pattern, &session_id, caller, callee, &direction, &timestamp);
         let sanitized = Self::sanitize_filename_component(&rendered, &session_id);
-        let mut path = PathBuf::from(root);
+        let mut path = output_dir;
         if sanitized.is_empty() {
             return None;
         }
-        path.push(sanitized);
-        path.set_extension("wav");
+        // A root-owning trunk episode records under its own record id so
+        // overlapping re-entry legs never share a file.
+        if let Some(registration) = dialplan
+            .extensions
+            .get::<Arc<TrunkPrimaryRegistration>>()
+        {
+            path.push(format!("{sanitized}_{}.wav", registration.record_id));
+        } else {
+            path.push(sanitized);
+            path.set_extension("wav");
+        }
 
         let option = RecorderOption {
             recorder_file: path.to_string_lossy().into_owned(),
@@ -1909,7 +1960,7 @@ impl CallModule {
             return Ok(());
         }
         let builder = CallSessionBuilder::new(cookie, dialplan, max_forwards - 1)
-            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+            .with_call_record_sender(self.inner.server.callrecord_sender())
             .with_cancel_token(self.build_session_token(tx));
         builder.build_and_serve(self.inner.server.clone(), tx).await
     }
@@ -1933,13 +1984,37 @@ impl CallModule {
             )?;
 
         let dialplan = if let Some(resolver) = self.inner.server.call_router.as_ref() {
-            resolver
-                .resolve(&tx.original, route_invite, caller, &cookie)
+            match resolver
+                .resolve(&tx.original, route_invite, caller, &cookie, &self.inner.server)
                 .await
+            {
+                Ok(plan) => plan,
+                Err(err) if err.status.is_none() => {
+                    debug!(
+                        error = %err.error,
+                        "call_router returned non-terminal error (not_handled / fallback_to_static); falling back to default_resolve"
+                    );
+                    let fallback_route_invite = compose_route_invites(
+                        &self.inner.server,
+                        self.inner.routing_state.clone(),
+                    )
+                    .map_err(|e| {
+                        RouteError {
+                            error: e,
+                            status: None,
+                            extensions: None,
+                        }
+                        .with_code(&crate::proxy::error_catalog::CREATE_ROUTE_INVITE_FAILED)
+                    })?;
+                    self.default_resolve(&tx.original, fallback_route_invite, caller, &cookie)
+                        .await?
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             self.default_resolve(&tx.original, route_invite, caller, &cookie)
-                .await
-        }?;
+                .await?
+        };
 
         let mut dialplan = dialplan;
 
@@ -1996,15 +2071,33 @@ impl CallModule {
                                 if let Some(dest) = loc.destination.clone() {
                                     debug!(
                                         aor = %target.aor,
+                                        contact = %loc.aor,
                                         destination = %dest,
                                         webrtc = loc.supports_webrtc,
-                                        "resolved target destination via locator"
+                                        "resolved target contact and destination via locator"
                                     );
+                                    // Preserve the logical AoR in `registered_aor` and rewrite
+                                    // `target.aor` to the registered Contact URI so the outbound
+                                    // INVITE Request-URI matches the UA's registered Contact
+                                    // (RFC 3261 §10.2 / §16.5), identical to `default_resolve`.
+                                    target.registered_aor = loc
+                                        .registered_aor
+                                        .clone()
+                                        .or_else(|| Some(target.aor.clone()));
+                                    target.aor = loc.aor.clone();
                                     target.destination = Some(dest);
                                     target.supports_webrtc = loc.supports_webrtc;
                                     if target.transport.is_none() {
                                         target.transport = loc.transport;
                                     }
+                                    // F5: carry the registration's cluster identity
+                                    // onto the target. Without `registered_aor`/
+                                    // `home_proxy` the home-hop never triggers and
+                                    // the B-leg INVITE dials the realm domain
+                                    // directly — a blackhole whenever the
+                                    // registration lives on another cluster node
+                                    // (2026-12-03 dev finding, F5).
+                                    target.home_proxy = loc.home_proxy.clone();
                                 }
                             }
                         }
@@ -2091,7 +2184,7 @@ impl CallModule {
             dialplan = dialplan.with_extension(exts);
         }
         let proxy_call = CallSessionBuilder::new(cookie.clone(), dialplan, 70)
-            .with_call_record_sender(self.inner.server.callrecord_sender.clone());
+            .with_call_record_sender(self.inner.server.callrecord_sender());
         let _ = proxy_call.report_failure(self.inner.server.clone(), code, reason);
     }
 
@@ -2142,6 +2235,15 @@ impl CallModule {
                 from_tag = %replaces_from_tag,
                 "Incoming INVITE contains Replaces header"
             );
+            // The replacement MATERIALIZED here — consume the relayed-REFER
+            // await entry so the transferee's final 2xx NOTIFY is trusted
+            // (an entry still present at NOTIFY time = a vacuous success;
+            // see SipServerInner::relayed_refer_replacements).
+            self.inner
+                .server
+                .relayed_refer_replacements
+                .lock()
+                .remove(&replaces_call_id);
 
             // The replacement session's Call-ID — captured BEFORE any
             // processing consumes the transaction headers (needed by the
@@ -2518,16 +2620,18 @@ impl CallModule {
                         })
                         .unwrap_or_else(|| old_session_id.clone());
                     dialplan.session_id = Some(root_session_id.clone());
-                    // CDR suppression: the replaced (consult) session must
-                    // not produce its own CDR row — the replacement session
-                    // carries the transferred call's record under the root
-                    // session id.
-                    if replaced_confirmed
-                        && let Err(error) = old_handle
-                            .send_command_async(crate::call::domain::CallCommand::SuppressCallRecord)
-                            .await
-                    {
-                        warn!(%old_session_id, %error, "Failed to mark the replaced session CDR-suppressed");
+                    // Recording ownership handoff (0.5.1 5d2ffe90): the
+                    // replacement session carries the handoff channel; when
+                    // it connects it requests the replaced session's frozen
+                    // segments + record identity (5s confirmation window). An
+                    // unconfirmed handoff keeps the old record authoritative
+                    // and the replacement keeps its own runtime identity.
+                    if replaced_confirmed {
+                        dialplan.extensions.insert(crate::call::ReplacedSessionRecord {
+                            handle: old_handle.clone(),
+                            recordings: Default::default(),
+                            root_session_id: root_session_id.clone(),
+                        });
                     }
 
                     let server = self.inner.server.clone();
@@ -2538,7 +2642,7 @@ impl CallModule {
                     }
                     let builder =
                         CallSessionBuilder::new(cookie.clone(), dialplan, max_forwards - 1)
-                            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+                            .with_call_record_sender(self.inner.server.callrecord_sender())
                             .with_cancel_token(self.build_session_token(tx));
                     // Capture the replacement session's Call-ID BEFORE the
                     // transaction is consumed by build_and_serve (the header
@@ -2626,7 +2730,7 @@ impl CallModule {
                     }
                     let builder =
                         CallSessionBuilder::new(cookie.clone(), dialplan, max_forwards - 1)
-                            .with_call_record_sender(self.inner.server.callrecord_sender.clone())
+                            .with_call_record_sender(self.inner.server.callrecord_sender())
                             .with_cancel_token(self.build_session_token(tx));
                     let result = builder.build_and_serve(server.clone(), tx).await;
 
@@ -2698,6 +2802,10 @@ impl CallModule {
                                             .meta_store
                                             .get_sync(&old_session_id)
                                             .and_then(|m| m.transfer_source),
+                                        direction: g
+                                            .meta_store
+                                            .get_sync(&old_session_id)
+                                            .and_then(|m| m.direction),
                                     });
                                 }
                             }
@@ -2854,6 +2962,268 @@ impl CallModule {
     /// A peer that owns an old dialog may reach the phone through its new
     /// registration home. This is terminal delivery, not a request from the
     /// phone to be forwarded back to the dialog owner.
+    /// Relay a re-INVITE from a locally registered replacement WS flow to
+    /// the original dialog's SIP listener. Older owners already implement this
+    /// listener; no AMI capability or shared-schema upgrade is required.
+    async fn try_relay_ws_reinvite_to_owner(
+        &self,
+        tx: &mut Transaction,
+        dialog_id: &DialogId,
+    ) -> Result<bool> {
+        use rsipstack::sip::{Header, Method, SipMessage, StatusCode, ToTypedHeader};
+        use rsipstack::transaction::TransactionTimer;
+        use rsipstack::transaction::key::TransactionKey;
+        use rsipstack::transaction::transaction::TransactionEvent;
+        use rsipstack::transport::SipAddr;
+
+        let server = &self.inner.server;
+        if tx.original.method != Method::Invite
+            || dialog_id.local_tag.is_empty()
+            || dialog_id.remote_tag.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(source) = tx.connection.as_ref().and_then(|c| c.get_remote_addr()) else {
+            return Ok(false);
+        };
+        // Only an endpoint's registered WS flow can initiate a relay. A peer
+        // hop never relays again, including stale-directory and delayed events.
+        if !matches!(
+            source.r#type,
+            Some(rsipstack::sip::Transport::Ws | rsipstack::sip::Transport::Wss)
+        ) {
+            return Ok(false);
+        }
+        // A selected outbound line can replace From with its caller ID.
+        // Contact retains the registered binding identity across reconnects.
+        let contact = tx.original.contact_header()?.typed()?.uri;
+        let locations = match server.locator.lookup(&contact).await {
+            Ok(locations) => locations,
+            Err(_) => {
+                tx.reply(StatusCode::ServiceUnavailable).await?;
+                return Ok(true);
+            }
+        };
+        let registered = locations.into_iter().any(|loc| {
+            loc.aor == contact
+                && loc.registered_aor.is_some()
+                && loc.destination.as_ref() == Some(&source)
+                && loc.home_proxy.as_ref().is_some_and(|home| {
+                    server
+                        .cluster_self_addr
+                        .as_ref()
+                        .is_some_and(|local| local.addr == home.addr)
+                })
+        });
+        if !registered {
+            // An unowned WS flow must learn nothing about this node's
+            // dialogs: consume the request without any response. A 481 would
+            // confirm the Call-ID exists here (cross-node probe hardening,
+            // 0.5.1 5d2ffe90). UDP/TCP peers never reach this arm — they keep
+            // the fast 481 teardown in the no-dialog tail below (zombie
+            // refresh fix, production 2026-10-30).
+            debug!(call_id = %dialog_id.call_id, contact = %contact,
+                "in-dialog INVITE from a WS flow that does not own the registration; dropped");
+            return Ok(true);
+        }
+        let owner = match server
+            .session_registry
+            .lookup_owner_checked(&dialog_id.call_id)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(_) => {
+                tx.reply(StatusCode::ServiceUnavailable).await?;
+                return Ok(true);
+            }
+        };
+        // Both current and older owners publish this existing dialog alias
+        // before dialing. A missing alias is an explicit failure; never guess
+        // an owner from a phone-supplied Request-URI or fan out to peers.
+        let Some(owner) = owner else {
+            tx.reply(StatusCode::CallTransactionDoesNotExist).await?;
+            return Ok(true);
+        };
+        let destination = server.cluster_peers.iter().find_map(|peer| {
+            let addr = rsipstack::sip::HostWithPort::try_from(
+                format!("{}:{}", peer.addr, peer.sip_port).as_str(),
+            )
+            .ok()?;
+            let destination = SipAddr {
+                r#type: Some(rsipstack::sip::Transport::Udp),
+                addr,
+            };
+            if server
+                .cluster_self_addr
+                .as_ref()
+                .is_some_and(|local| local.addr == destination.addr)
+            {
+                return None;
+            }
+            let matches_owner =
+                owner == destination.to_string() || owner == destination.addr.to_string();
+            matches_owner.then_some(destination)
+        });
+        let Some(destination) = destination else {
+            tx.reply(StatusCode::ServiceUnavailable).await?;
+            return Ok(true);
+        };
+        if Self::extract_max_forwards(tx) <= 1 {
+            tx.reply(StatusCode::TooManyHops).await?;
+            return Ok(true);
+        }
+        let Some(home) = server.cluster_self_addr.as_ref() else {
+            return Ok(false);
+        };
+        let (connection, _) = server
+            .endpoint
+            .inner
+            .transport_layer
+            .lookup(&destination, None)
+            .await?;
+        let mut request = tx.original.clone();
+        request
+            .headers
+            .retain(|h| !matches!(h, Header::MaxForwards(_)));
+        request.headers.push(Header::MaxForwards(
+            (Self::extract_max_forwards(tx) - 1).into(),
+        ));
+        let via = server.endpoint.inner.get_via(Some(home.clone()), None)?;
+        request.headers = std::iter::once(Header::from(via))
+            .chain(request.headers.iter().cloned())
+            .collect::<Vec<_>>()
+            .into();
+        let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
+        let mut relay = Transaction::new_client(
+            key,
+            request,
+            server.endpoint.inner.clone(),
+            Some(connection.clone()),
+        );
+        relay.destination = Some(destination.clone());
+        relay.send().await?;
+        info!(call_id = %dialog_id.call_id, leg_id = %dialog_id, owner = %destination,
+            "Relaying re-INVITE from replacement WebSocket flow");
+        // Keep both transactions until the endpoint's matching ACK. This
+        // forwards retransmitted 2xx responses without manufacturing an ACK,
+        // and preserves the original dialog's CSeq and negotiation ownership.
+        let outcome = async {
+            let deadline = tokio::time::sleep(server.endpoint.inner.option.t1x64);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = deadline.as_mut() => return Err(anyhow!("dialog owner re-INVITE or ACK timed out")),
+                    event = relay.tu_receiver.recv() => {
+                        // rsipstack 0.6 receive() automatically ACKs final
+                        // INVITE responses. Consume the registered TU events
+                        // directly: only the originating phone owns this ACK.
+                        let mut response = match event {
+                            Some(TransactionEvent::Received(SipMessage::Response(response), _)) => response,
+                            Some(TransactionEvent::Timer(TransactionTimer::TimerA(key, duration))) => {
+                                if relay.timer_a.is_none() { continue; }
+                                connection.send(SipMessage::Request(relay.original.clone()), Some(&destination)).await?;
+                                let next = (duration * 2).min(server.endpoint.inner.option.t1x64);
+                                relay.timer_a = Some(server.endpoint.inner.timers.timeout(next,
+                                    TransactionTimer::TimerA(key, next)));
+                                continue;
+                            }
+                            Some(TransactionEvent::Timer(TransactionTimer::TimerB(_))) => {
+                                if relay.timer_b.is_none() { continue; }
+                                return Err(anyhow!("dialog owner re-INVITE timed out"));
+                            }
+                            None | Some(TransactionEvent::Terminate(_)) => return Ok::<_, anyhow::Error>(()),
+                            _ => continue,
+                        };
+                        if let Some(timer) = relay.timer_a.take() { server.endpoint.inner.timers.cancel(timer); }
+                        if let Some(timer) = relay.timer_b.take() { server.endpoint.inner.timers.cancel(timer); }
+                        let had_final = relay.last_response.as_ref().is_some_and(|last| last.status_code.code() >= 200);
+                        if had_final && response.status_code.code() < 200 { continue; }
+                        if !had_final && response.status_code.code() >= 200 {
+                            deadline.as_mut().reset(tokio::time::Instant::now() + server.endpoint.inner.option.t1x64);
+                        }
+                        relay.last_response = Some(response.clone());
+                        let rejected = response.status_code.code() >= 300;
+                        if rejected {
+                            // Non-2xx ACK is hop-by-hop, unlike the phone's
+                            // end-to-end 2xx ACK. The stored ACK also absorbs
+                            // retransmitted rejection responses after Drop.
+                            relay.state = rsipstack::transaction::TransactionState::Completed;
+                            relay.send_ack(Some(connection.clone())).await?;
+                        }
+                        let vias: Vec<_> = tx.original.headers.iter()
+                            .filter(|h| matches!(h, Header::Via(_))).cloned().collect();
+                        response.headers = vias.into_iter().chain(response.headers.iter()
+                            .filter(|h| !matches!(h, Header::Via(_))).cloned()).collect::<Vec<_>>().into();
+                        if tx.last_response.as_ref().is_some_and(|last| last.status_code.code() >= 200) {
+                            // 0.6 does not permit Completed -> Completed.
+                            // A retransmitted final response rides the same WS
+                            // flow without transitioning the server again.
+                            tx.connection.as_ref().ok_or_else(|| anyhow!("missing registered WS flow"))?
+                                .send(SipMessage::Response(response), tx.destination.as_ref()).await?;
+                        } else {
+                            tx.respond(response).await?;
+                        }
+                        if rejected { return Ok(()); }
+                    }
+                    message = tx.receive() => {
+                        let Some(SipMessage::Request(mut ack)) = message else { return Ok(()); };
+                        if ack.method != Method::Ack { continue; }
+                        let via = server.endpoint.inner.get_via(Some(home.clone()), None)?;
+                        let forwards = ack.max_forwards_header().ok()
+                            .and_then(|h| h.value().parse::<u32>().ok()).unwrap_or(70);
+                        ack.headers.retain(|h| !matches!(h, Header::MaxForwards(_)));
+                        ack.headers.push(Header::MaxForwards(forwards.saturating_sub(1).into()));
+                        ack.headers = std::iter::once(Header::from(via))
+                            .chain(ack.headers.iter().cloned()).collect::<Vec<_>>().into();
+                        connection.send(SipMessage::Request(ack.clone()), Some(&destination)).await?;
+                        relay.last_ack = Some(ack);
+                        let cancel = server.cancel_token.clone();
+                        let retention = server.endpoint.inner.option.t1x64;
+                        // The phone already ACKed: keep only this transaction
+                        // alive to replay that exact ACK if its UDP hop was
+                        // lost. Do not hold the call actor or resolve the old
+                        // Contact again during this bounded protocol window.
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {},
+                                _ = tokio::time::timeout(retention, async {
+                                    while let Some(event) = relay.tu_receiver.recv().await {
+                                        if let TransactionEvent::Received(SipMessage::Response(response), _) = event
+                                            && (200..300).contains(&response.status_code.code())
+                                            && let Some(ack) = relay.last_ack.as_ref()
+                                        {
+                                            let _ = connection.send(SipMessage::Request(ack.clone()), Some(&destination)).await;
+                                        }
+                                    }
+                                }) => {},
+                            }
+                            // 0.6's finished-transaction ACK routing re-resolves
+                            // Contact. Our fixed-owner window above owns this
+                            // replay; do not leave an incorrectly routed cache.
+                            relay.last_ack.take();
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+        }.await;
+        match outcome {
+            Ok(()) => {}
+            Err(error) => {
+                warn!(call_id = %dialog_id.call_id, leg_id = %dialog_id, %error,
+                    "Replacement WebSocket re-INVITE relay failed");
+                if tx
+                    .last_response
+                    .as_ref()
+                    .is_none_or(|r| r.status_code.code() < 200)
+                {
+                    tx.reply(StatusCode::from(504_u16)).await?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
     async fn try_deliver_peer_bye_to_local_ws(
         &self,
         tx: &mut Transaction,
@@ -2994,9 +3364,33 @@ impl CallModule {
     async fn process_message(&self, tx: &mut Transaction) -> Result<()> {
         let dialog_id =
             DialogId::try_from((&tx.original, TransactionRole::Server)).map_err(|e| anyhow!(e))?;
+        // The initial INVITE's peer identity is insufficient for an UPDATE.
+        // Only the actual transport peer may supply the attended-commit
+        // facts (UUI params on the consult-state header): a request that is
+        // not an UPDATE, or does not arrive from a cluster peer's transport,
+        // has them stripped before any dialog sees it.
+        if crate::call::uui::uui_param_present(&tx.original.headers.0, &crate::call::session_id::COMMIT_PARAMS)
+            && (tx.original.method != rsipstack::sip::Method::Update
+                || !tx
+                    .connection
+                    .as_ref()
+                    .and_then(|connection| connection.get_remote_addr())
+                    .and_then(|source| source.addr.host.clone().try_into().ok())
+                    .is_some_and(|ip: std::net::IpAddr| {
+                        self.inner.server.cluster_peer_ips.contains(&ip)
+                    }))
+        {
+            crate::call::uui::remove_uui_params(
+                &mut tx.original.headers.0,
+                &crate::call::session_id::COMMIT_PARAMS,
+            );
+        }
         let mut dialog = match self.inner.dialog_layer.get_dialog(&dialog_id) {
             Some(dialog) => dialog,
             None => {
+                if self.try_relay_ws_reinvite_to_owner(tx, &dialog_id).await? {
+                    return Ok(());
+                }
                 if self.try_deliver_peer_bye_to_local_ws(tx, &dialog_id).await? {
                     return Ok(());
                 }
@@ -3348,5 +3742,60 @@ impl ProxyModule for CallModule {
 
     async fn on_transaction_end(&self, _tx: &mut Transaction) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::tests::common::{create_test_server, create_test_request, create_transaction};
+    use rsipstack::sip::Method;
+
+    /// The attended-commit facts (UUI params on the `consult-state` header)
+    /// survive only on an UPDATE arriving from a cluster peer's actual
+    /// transport; anything else has them stripped before a dialog sees it.
+    #[tokio::test]
+    async fn attended_commit_params_require_actual_cluster_transport() {
+        use crate::call::session_id::{COMMIT_PARAMS, COMMIT_ROOT, attended_commit_uui_value};
+        use crate::call::uui::{UUI_HEADER_NAME, uui_param};
+
+        for (method, peer, retained) in [
+            (Method::Update, "127.0.0.1", true),
+            (Method::Update, "192.0.2.44", false),
+            (Method::Invite, "127.0.0.1", false),
+        ] {
+            let label = format!("{method} from {peer}");
+            let (mut server, config) = create_test_server().await;
+            Arc::get_mut(&mut server).unwrap().cluster_peer_ips = vec![peer.parse().unwrap()];
+            let module = CallModule::new(config, server);
+            let mut request =
+                create_test_request(method, "dispatcher", None, "example.test", None);
+            let commit = attended_commit_uui_value(
+                "root-call",
+                "consult-call",
+                "inbound",
+                "agent-a",
+                None,
+            );
+            request
+                .headers
+                .push(rsipstack::sip::Header::UserToUser(commit.into()));
+            let (mut tx, _) = create_transaction(request).await;
+            module.process_message(&mut tx).await.unwrap();
+            let uui = tx
+                .original
+                .headers
+                .iter()
+                .find(|h| h.name().eq_ignore_ascii_case(UUI_HEADER_NAME))
+                .expect("the consult-state UUI header survives the gate");
+            let value = uui.value().to_string();
+            assert_eq!(uui_param(&value, COMMIT_ROOT).is_some(), retained, "{label}");
+            assert_eq!(
+                uui_param(&value, COMMIT_ROOT).is_some(),
+                COMMIT_PARAMS.iter().any(|k| uui_param(&value, k).is_some()),
+                "either every commit param survives or none does"
+            );
+            assert!(value.starts_with("consult-state=talk"), "{value}");
+        }
     }
 }

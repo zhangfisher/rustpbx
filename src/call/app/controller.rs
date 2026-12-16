@@ -340,12 +340,14 @@ impl CallController {
         &self,
         target: impl Into<String>,
         headers: HashMap<String, String>,
+        timeouts: Option<crate::call::domain::TransferTimeouts>,
     ) -> anyhow::Result<()> {
         self.session
             .send_command(CallCommand::TransferAwaitResult {
                 leg_id: LegId::from("caller"),
                 target: target.into(),
                 headers,
+                timeouts,
             })?;
         Ok(())
     }
@@ -392,6 +394,39 @@ impl CallController {
                 interrupt_on_dtmf: interruptible,
                 track_id: Some(track_id.clone()),
                 send_progress: false,
+                side_only: false,
+            }),
+        })?;
+
+        Ok(PlaybackToken { track_id })
+    }
+
+    /// Play audio as 183 EARLY MEDIA (Pranswer): the caller stays
+    /// unanswered — the prompt plays while the call rings and a far-end
+    /// rejection still reaches the caller as a final response, so the CDR
+    /// records the real outcome. Use for failure/busy cues that must not
+    /// complete the call.
+    pub async fn play_audio_early_media(
+        &self,
+        file: impl Into<String>,
+        loop_playback: bool,
+    ) -> anyhow::Result<PlaybackToken> {
+        let path = file.into();
+        let track_id = uuid::Uuid::new_v4().to_string();
+        let source = if path.starts_with("http://") || path.starts_with("https://") {
+            MediaSource::Url { url: path.clone() }
+        } else {
+            MediaSource::File { path: path.clone() }
+        };
+        self.session.send_command(CallCommand::Play {
+            leg_id: None,
+            source,
+            options: Some(PlayOptions {
+                loop_playback,
+                await_completion: false,
+                interrupt_on_dtmf: false,
+                track_id: Some(track_id.clone()),
+                send_progress: true,
                 side_only: false,
             }),
         })?;

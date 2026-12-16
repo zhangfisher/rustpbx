@@ -5,6 +5,8 @@
 //! a time. File and Sipflow recording therefore share the same RTP queue and
 //! task lifecycle without exposing recorder mutation on the RTP hot path.
 
+#[cfg(test)]
+use crate::spawn_inherited;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +55,9 @@ fn recorder_runtime_or_current() -> tokio::runtime::Handle {
     RECORDER_RUNTIME
         .get()
         .cloned()
-        .unwrap_or_else(|| tokio::runtime::Handle::current())
+        .unwrap_or_else(|| {
+            crate::runtime::media_runtime_handle().unwrap_or_else(tokio::runtime::Handle::current)
+        })
 }
 
 pub(crate) struct CapturedRtp {
@@ -281,10 +285,7 @@ impl MediaRecorder for FileRecorder {
             .ok_or_else(|| anyhow!("file recorder is not initialized"))?;
         recorder.finalize().await?;
         let path = recorder.path.clone();
-        let file_size = tokio::fs::metadata(&path)
-            .await
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let file_size = recorder.file_size();
         Ok(Some(RecordingResult {
             path,
             duration_secs: recorder.duration_secs(),
@@ -362,7 +363,7 @@ enum RecorderCommand {
     SetRecorder {
         recorder: Box<dyn MediaRecorder>,
         max_duration: Option<Duration>,
-        reply: oneshot::Sender<Result<()>>,
+        reply: Option<oneshot::Sender<Result<()>>>,
     },
     QueryStatus {
         reply: oneshot::Sender<RecorderStatus>,
@@ -447,12 +448,26 @@ impl RecorderHandle {
             .send(RecorderCommand::SetRecorder {
                 recorder,
                 max_duration,
-                reply,
+                reply: Some(reply),
             })
             .map_err(|_| anyhow!("recording task stopped"))?;
         response
             .await
             .map_err(|_| anyhow!("recording task stopped"))?
+    }
+
+    pub(crate) fn set_recorder_detached(
+        &self,
+        recorder: Box<dyn MediaRecorder>,
+        max_duration: Option<Duration>,
+    ) -> Result<()> {
+        self.tx
+            .send(RecorderCommand::SetRecorder {
+                recorder,
+                max_duration,
+                reply: None,
+            })
+            .map_err(|_| anyhow!("recording task stopped"))
     }
 
     pub(crate) fn pause(&self) -> Result<()> {
@@ -646,7 +661,11 @@ impl RecorderTask {
                             reply,
                         } => {
                             let result = self.set_recorder(recorder, max_duration).await;
-                            let _ = reply.send(result);
+                            if let Some(reply) = reply {
+                                let _ = reply.send(result);
+                            } else if let Err(error) = result {
+                                warn!(error = %error, "auto-start recording initialization failed");
+                            }
                         }
                         RecorderCommand::QueryStatus { reply } => {
                             let _ = reply.send(self.status());
@@ -1116,6 +1135,610 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_output_reanchors_callee_after_early_media_rtp_timestamp_jump() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("early-media-jump.wav");
+        let mut negotiated = profile();
+        let audio = negotiated.audio.as_mut().unwrap();
+        audio.codec = CodecType::PCMA;
+        audio.payload_type = CodecType::PCMA.payload_type();
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        let mut encoder = create_encoder(CodecType::PCMA);
+        let ringback = encoder.encode(&vec![2000; 160]);
+        let quiet = encoder.encode(&vec![0; 160]);
+        let speech = encoder.encode(&vec![10_000; 160]);
+
+        let base_us = 1_000_000u64;
+        let ringback_ts0 = 10_000u32;
+
+        // 0.0s .. 2.0s: early-media ringback on Callee (SSRC 0x1111_1111)
+        for seq in 0..100u16 {
+            let wall_ms = seq as u64 * 20;
+            let packet = RtpPacket::new(
+                RtpHeader::new(8, seq, ringback_ts0 + seq as u32 * 160, 0x1111_1111),
+                ringback.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Callee, &packet, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+        }
+
+        // 2.0s .. 3.0s: brief silence between ringback end and 200 OK answer.
+        // 3.0s .. 6.0s: call answered. Caller (AI) starts RTP at 3.0s; Callee
+        // switches to a new RTP source (new SSRC + new RTP timestamp +33.6s ahead
+        // of the ringback timeline, still < 600s).
+        let answer_ms = 3_000u64;
+        let jumped_ts0 = ringback_ts0 + (answer_ms as u32 + 33_600) * 8;
+        for i in 0..150u16 {
+            let wall_ms = answer_ms + i as u64 * 20;
+            // Both legs speak a marker at wall_ms = 4.0s .. 4.2s
+            let speaking = (4_000..4_200).contains(&wall_ms);
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(8, i, 50_000 + i as u32 * 160, 0xAAAA_AAAA),
+                if speaking { speech.clone() } else { quiet.clone() },
+            );
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(8, 200 + i, jumped_ts0 + i as u32 * 160, 0x2222_2222),
+                if speaking { speech.clone() } else { quiet.clone() },
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+            recorder
+                .write_rtp(CaptureChannel::Callee, &callee_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+            if wall_ms % 500 == 0 {
+                recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+            }
+        }
+
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        let wav = std::fs::read(&path).unwrap();
+        let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+        let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+
+        let caller_onset = frames
+            .iter()
+            .position(|(a, _)| a.abs() > 6000)
+            .expect("caller speech marker missing") as f64
+            / 8000.0;
+        let callee_onset = frames
+            .iter()
+            .enumerate()
+            .skip(2500 * 8) // after 2.0s ringback
+            .find(|(_, (_, b))| b.abs() > 6000)
+            .expect("callee speech marker missing")
+            .0 as f64
+            / 8000.0;
+
+        assert!(
+            (caller_onset - 4.0).abs() < 0.1,
+            "caller marker expected at ~4.0s, got {caller_onset:.3}s (total dur={:.3}s)",
+            result.duration_secs
+        );
+        assert!(
+            (callee_onset - 4.0).abs() < 0.1,
+            "callee marker expected at ~4.0s (aligned with caller {caller_onset:.3}s), got {callee_onset:.3}s (shift={:+.3}s, total dur={:.3}s)",
+            callee_onset - caller_onset,
+            result.duration_secs
+        );
+    }
+
+    #[tokio::test]
+    async fn file_output_reanchors_on_same_ssrc_forward_jump_and_backward_reset_after_silence() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            // Same SSRC, RTP timestamp jumps +33.6s forward at answer (still < 600s).
+            ("same-ssrc-forward-jump", 0x1111_1111u32, 10_000u32 + (3_000 + 33_600) * 8),
+            // New SSRC, RTP timestamp jumps backward after a 1s silence gap.
+            ("new-ssrc-backward-reset", 0x2222_2222u32, 500u32),
+            // Same SSRC, real 5s DTX/silence gap: RTP jumps +5s and wall clock also advances.
+            ("same-ssrc-backward-reset", 0x1111_1111u32, 500u32),
+        ];
+
+        for (label, answer_ssrc, answer_ts0) in cases {
+            let path = dir.path().join(format!("{label}.wav"));
+            let mut negotiated = profile();
+            let audio = negotiated.audio.as_mut().unwrap();
+            audio.codec = CodecType::PCMA;
+            audio.payload_type = CodecType::PCMA.payload_type();
+            let mut recorder = FileRecorder::new(
+                RecorderOption::new(path.to_string_lossy().into_owned()),
+                negotiated,
+                2,
+                false,
+            );
+            recorder.initialize().await.unwrap();
+
+            let mut encoder = create_encoder(CodecType::PCMA);
+            let ringback = encoder.encode(&vec![2000; 160]);
+            let quiet = encoder.encode(&vec![0; 160]);
+            let speech = encoder.encode(&vec![10_000; 160]);
+
+            let base_us = 1_000_000u64;
+            let ringback_ts0 = 10_000u32;
+
+            // 0.0s .. 2.0s: early-media ringback on Callee (SSRC 0x1111_1111)
+            for seq in 0..100u16 {
+                let wall_ms = seq as u64 * 20;
+                let packet = RtpPacket::new(
+                    RtpHeader::new(8, seq, ringback_ts0 + seq as u32 * 160, 0x1111_1111),
+                    ringback.clone(),
+                );
+                recorder
+                    .write_rtp(CaptureChannel::Callee, &packet, base_us + wall_ms * 1000, None)
+                    .await
+                    .unwrap();
+            }
+
+            // 2.0s .. 3.0s: 1s silence on both legs before 200 OK answer.
+            // 3.0s .. 6.0s: answered call; both legs speak a marker at 4.0s .. 4.2s.
+            let answer_ms = 3_000u64;
+            for i in 0..150u16 {
+                let wall_ms = answer_ms + i as u64 * 20;
+                let speaking = (4_000..4_200).contains(&wall_ms);
+                let caller_pkt = RtpPacket::new(
+                    RtpHeader::new(8, i, 50_000 + i as u32 * 160, 0xAAAA_AAAA),
+                    if speaking { speech.clone() } else { quiet.clone() },
+                );
+                let callee_pkt = RtpPacket::new(
+                    RtpHeader::new(8, 100 + i, answer_ts0.wrapping_add(i as u32 * 160), answer_ssrc),
+                    if speaking { speech.clone() } else { quiet.clone() },
+                );
+                recorder
+                    .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                    .await
+                    .unwrap();
+                recorder
+                    .write_rtp(CaptureChannel::Callee, &callee_pkt, base_us + wall_ms * 1000, None)
+                    .await
+                    .unwrap();
+                if wall_ms % 500 == 0 {
+                    recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+                }
+            }
+
+            let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+            let wav = std::fs::read(&path).unwrap();
+            let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+            let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+
+            let caller_onset = frames
+                .iter()
+                .position(|(a, _)| a.abs() > 6000)
+                .expect("caller speech marker missing") as f64
+                / 8000.0;
+            let callee_onset = frames
+                .iter()
+                .enumerate()
+                .skip(2500 * 8)
+                .find(|(_, (_, b))| b.abs() > 6000)
+                .expect("callee speech marker missing")
+                .0 as f64
+                / 8000.0;
+
+            assert!(
+                (caller_onset - 4.0).abs() < 0.05 && (callee_onset - 4.0).abs() < 0.05,
+                "{label}: expected both markers at 4.0s, got caller={caller_onset:.3}s callee={callee_onset:.3}s (dur={:.3}s)",
+                result.duration_secs
+            );
+            assert!(
+                (result.duration_secs - 6.0).abs() < 0.1,
+                "{label}: expected ~6.0s recording, got {:.3}s",
+                result.duration_secs
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn file_output_handles_early_reordered_packet_without_u32_wraparound() {
+        use audio_codec::{CodecType, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Same-rate PCMA: packet seq=2 arrives first at t=0 (out_pos=0),
+        // followed by reordered seq=1 with a smaller RTP timestamp (-160).
+        let pcma_path = dir.path().join("early-reorder-pcma.wav");
+        let mut pcma_profile = profile();
+        let audio = pcma_profile.audio.as_mut().unwrap();
+        audio.codec = CodecType::PCMA;
+        audio.payload_type = CodecType::PCMA.payload_type();
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(pcma_path.to_string_lossy().into_owned()),
+            pcma_profile,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+        let mut pcma_enc = create_encoder(CodecType::PCMA);
+        let payload = pcma_enc.encode(&vec![3000; 160]);
+        let base_us = 1_000_000u64;
+        for (idx, seq) in [2u16, 1].into_iter().chain(3..=50).enumerate() {
+            let ts = 10_000u32.wrapping_add(((seq as i32 - 2) * 160) as u32);
+            let pkt = RtpPacket::new(RtpHeader::new(8, seq, ts, 0x1111_1111), payload.clone());
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us + idx as u64 * 20_000, None)
+                .await
+                .unwrap();
+        }
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        assert!(
+            (result.duration_secs - 0.98).abs() < 0.05,
+            "PCMA early reorder must not wrap u32 timeline, got {:.3}s",
+            result.duration_secs
+        );
+
+        // 2. Resampled Opus (48 kHz RTP) -> PCMU (8 kHz WAV) with early reorder.
+        let opus_path = dir.path().join("early-reorder-opus.wav");
+        let mut opus_profile = profile();
+        let opus_audio = opus_profile.audio.as_mut().unwrap();
+        opus_audio.codec = CodecType::Opus;
+        opus_audio.payload_type = 96;
+        opus_audio.clock_rate = 48000;
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(opus_path.to_string_lossy().into_owned()),
+            opus_profile,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+        let mut opus_enc = create_encoder(CodecType::Opus);
+        let frame_samples = opus_enc.sample_rate() as usize / 50;
+        let opus_pcm: Vec<i16> = (0..frame_samples * opus_enc.channels() as usize)
+            .map(|i| (6000.0 * (i as f64 * 0.06).sin()) as i16)
+            .collect();
+        let opus_payload = opus_enc.encode(&opus_pcm);
+        for (idx, seq) in [2u16, 1].into_iter().chain(3..=50).enumerate() {
+            let ts = 48_000u32.wrapping_add(((seq as i32 - 2) * 960) as u32);
+            let pkt = RtpPacket::new(RtpHeader::new(96, seq, ts, 0x2222_2222), opus_payload.clone());
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us + idx as u64 * 20_000, None)
+                .await
+                .unwrap();
+        }
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        assert!(
+            (result.duration_secs - 0.98).abs() < 0.05,
+            "Opus early reorder must not wrap u32 timeline, got {:.3}s",
+            result.duration_secs
+        );
+    }
+
+    #[tokio::test]
+    async fn file_output_places_reordered_packet_in_gap_and_drops_duplicates() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reorder-and-dup.wav");
+        let mut negotiated = profile();
+        let audio = negotiated.audio.as_mut().unwrap();
+        audio.codec = CodecType::PCMA;
+        audio.payload_type = CodecType::PCMA.payload_type();
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        let mut encoder = create_encoder(CodecType::PCMA);
+        let quiet = encoder.encode(&vec![0; 160]);
+        let speech = encoder.encode(&vec![10_000; 160]);
+        let base_us = 1_000_000u64;
+
+        // Send seq 0..=10, then 12 (quiet), then reordered 11 (speech),
+        // duplicate 12 (speech, must be ignored), then 13..=50 (speech at seq=30).
+        let order: Vec<(u16, bool)> = (0..=10)
+            .map(|s| (s, false))
+            .chain([(12, false), (11, true), (12, true)])
+            .chain((13..=50).map(|s| (s, s == 30)))
+            .collect();
+
+        for (step, (seq, is_speech)) in order.into_iter().enumerate() {
+            let pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, 20_000 + seq as u32 * 160, 0x3333_3333),
+                if is_speech { speech.clone() } else { quiet.clone() },
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us + step as u64 * 20_000, None)
+                .await
+                .unwrap();
+        }
+
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        assert!(
+            (result.duration_secs - 1.02).abs() < 0.04,
+            "duplicate packet must not stretch duration, got {:.3}s",
+            result.duration_secs
+        );
+        let wav = std::fs::read(&path).unwrap();
+        let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+        let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+
+        let max_in_slot = |slot: usize| {
+            frames[slot * 160..(slot + 1) * 160]
+                .iter()
+                .map(|(a, _)| a.abs())
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(max_in_slot(11) > 6000, "reordered seq=11 must fill gap at slot 11");
+        assert!(max_in_slot(12) < 500, "duplicate seq=12 must not overwrite slot 12");
+        assert!(max_in_slot(13) < 500, "duplicate seq=12 must not shift into slot 13");
+        assert!(max_in_slot(30) > 6000, "seq=30 must remain aligned at 0.60s");
+    }
+
+    #[tokio::test]
+    async fn file_output_reanchors_on_same_ssrc_small_backward_reset_preserving_later_silence() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small-backward-reset.wav");
+        let mut negotiated = profile();
+        let audio = negotiated.audio.as_mut().unwrap();
+        audio.codec = CodecType::PCMA;
+        audio.payload_type = CodecType::PCMA.payload_type();
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        let mut encoder = create_encoder(CodecType::PCMA);
+        let ringback = encoder.encode(&vec![2000; 160]);
+        let quiet = encoder.encode(&vec![0; 160]);
+        let speech = encoder.encode(&vec![10_000; 160]);
+        let base_us = 1_000_000u64;
+        let ts0 = 20_000u32;
+
+        // 0.0s .. 2.0s: continuous on both legs (same SSRC 0x1111_1111 on Callee).
+        for seq in 0..100u16 {
+            let wall_ms = seq as u64 * 20;
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, 50_000 + seq as u32 * 160, 0xAAAA_AAAA),
+                quiet.clone(),
+            );
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, ts0 + seq as u32 * 160, 0x1111_1111),
+                ringback.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+            recorder
+                .write_rtp(CaptureChannel::Callee, &callee_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+        }
+
+        // 2.0s .. 3.0s: Callee (same SSRC, advancing seq) resets RTP timestamp
+        // backward by 1.0s (< 2s step limit).
+        let reset_ts0 = ts0 + 100 * 160 - 8_000;
+        for i in 0..50u16 {
+            let seq = 100 + i;
+            let wall_ms = 2_000 + i as u64 * 20;
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, 50_000 + seq as u32 * 160, 0xAAAA_AAAA),
+                quiet.clone(),
+            );
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, reset_ts0 + i as u32 * 160, 0x1111_1111),
+                ringback.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+            recorder
+                .write_rtp(CaptureChannel::Callee, &callee_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+        }
+
+        // 3.0s .. 3.8s: Callee pauses (0.8s silence gap, < 2s), Caller sends quiet.
+        for i in 50..90u16 {
+            let seq = 100 + i;
+            let wall_ms = 2_000 + i as u64 * 20;
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, 50_000 + seq as u32 * 160, 0xAAAA_AAAA),
+                quiet.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+        }
+
+        // 3.8s .. 4.0s: both legs speak a marker.
+        for i in 90..100u16 {
+            let seq = 100 + i;
+            let wall_ms = 2_000 + i as u64 * 20;
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, 50_000 + seq as u32 * 160, 0xAAAA_AAAA),
+                speech.clone(),
+            );
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(8, seq, reset_ts0 + i as u32 * 160, 0x1111_1111),
+                speech.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+            recorder
+                .write_rtp(CaptureChannel::Callee, &callee_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+        }
+
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        let wav = std::fs::read(&path).unwrap();
+        let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+        let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+
+        let caller_onset = frames
+            .iter()
+            .position(|(a, _)| a.abs() > 6000)
+            .expect("caller marker missing") as f64
+            / 8000.0;
+        let callee_onset = frames
+            .iter()
+            .enumerate()
+            .skip(3_000 * 8)
+            .find(|(_, (_, b))| b.abs() > 6000)
+            .expect("callee marker missing")
+            .0 as f64
+            / 8000.0;
+
+        assert!(
+            (caller_onset - 3.8).abs() < 0.05 && (callee_onset - 3.8).abs() < 0.05,
+            "expected aligned markers at 3.8s, got caller={caller_onset:.3}s callee={callee_onset:.3}s"
+        );
+        assert!(
+            (result.duration_secs - 4.0).abs() < 0.05,
+            "expected ~4.0s recording, got {:.3}s",
+            result.duration_secs
+        );
+    }
+
+    #[tokio::test]
+    async fn file_output_reanchors_on_sub_2s_rtp_jump_and_frozen_rtp_pause() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Sub-2s forward RTP jump (+1.2s at 20ms wall step, same SSRC, seq+1):
+        // must re-anchor onto wall-clock instead of inserting 1.2s of phantom silence.
+        let sub2s_path = dir.path().join("sub-2s-forward-jump.wav");
+        let mut negotiated = profile();
+        let audio = negotiated.audio.as_mut().unwrap();
+        audio.codec = CodecType::PCMA;
+        audio.payload_type = CodecType::PCMA.payload_type();
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(sub2s_path.to_string_lossy().into_owned()),
+            negotiated.clone(),
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        let mut encoder = create_encoder(CodecType::PCMA);
+        let quiet = encoder.encode(&vec![0; 160]);
+        let speech = encoder.encode(&vec![10_000; 160]);
+        let base_us = 1_000_000u64;
+
+        for step in 0..200u16 {
+            let wall_ms = step as u64 * 20;
+            let speaking = (3_000..3_200).contains(&wall_ms);
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(8, step, 10_000 + step as u32 * 160, 0xAAAA_AAAA),
+                if speaking { speech.clone() } else { quiet.clone() },
+            );
+            // At wall_ms = 2.0s (step=100), Callee's RTP timestamp jumps +1.2s
+            // (+9,600 ticks, < 2s) on the same SSRC while wall-clock only advanced 20ms.
+            let callee_ts = 20_000 + step as u32 * 160 + if step >= 100 { 9_600 } else { 0 };
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(8, step, callee_ts, 0xBBBB_BBBB),
+                if speaking { speech.clone() } else { quiet.clone() },
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+            recorder
+                .write_rtp(CaptureChannel::Callee, &callee_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+            if wall_ms % 500 == 0 {
+                recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+            }
+        }
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        let wav = std::fs::read(&sub2s_path).unwrap();
+        let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+        let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+        let caller_onset = frames.iter().position(|(a, _)| a.abs() > 6000).unwrap() as f64 / 8000.0;
+        let callee_onset = frames.iter().position(|(_, b)| b.abs() > 6000).unwrap() as f64 / 8000.0;
+        assert!(
+            (caller_onset - 3.0).abs() < 0.05 && (callee_onset - 3.0).abs() < 0.05,
+            "sub-2s RTP jump must re-anchor to wallclock 3.0s, got caller={caller_onset:.3}s callee={callee_onset:.3}s"
+        );
+        assert!(
+            (result.duration_secs - 4.0).abs() < 0.05,
+            "sub-2s RTP jump must not stretch duration, got {:.3}s",
+            result.duration_secs
+        );
+
+        // 2. Frozen-RTP-clock wallclock pause (e.g. muted SIP phone / TTS bot):
+        // Callee sends 0.0s..1.0s, pauses 1.0s..4.5s while Caller keeps sending
+        // (crossing the 2s slow-leg flush safety valve), then resumes at 4.5s
+        // with consecutive seq=50 and ts=last_ts+160. Must re-anchor at 4.5s.
+        let frozen_path = dir.path().join("frozen-rtp-pause.wav");
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(frozen_path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+        let mut callee_seq = 0u16;
+        for step in 0..300u16 {
+            let wall_ms = step as u64 * 20;
+            let speaking = (5_000..5_200).contains(&wall_ms);
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(8, step, 10_000 + step as u32 * 160, 0xAAAA_AAAA),
+                if speaking { speech.clone() } else { quiet.clone() },
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &caller_pkt, base_us + wall_ms * 1000, None)
+                .await
+                .unwrap();
+
+            if !(1_000..4_500).contains(&wall_ms) {
+                let callee_pkt = RtpPacket::new(
+                    RtpHeader::new(8, callee_seq, 30_000 + callee_seq as u32 * 160, 0xBBBB_BBBB),
+                    if speaking { speech.clone() } else { quiet.clone() },
+                );
+                callee_seq += 1;
+                recorder
+                    .write_rtp(CaptureChannel::Callee, &callee_pkt, base_us + wall_ms * 1000, None)
+                    .await
+                    .unwrap();
+            }
+            if wall_ms % 500 == 0 {
+                recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+            }
+        }
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        let wav = std::fs::read(&frozen_path).unwrap();
+        let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+        let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+        let caller_onset = frames.iter().position(|(a, _)| a.abs() > 6000).unwrap() as f64 / 8000.0;
+        let callee_onset = frames.iter().position(|(_, b)| b.abs() > 6000).unwrap() as f64 / 8000.0;
+        assert!(
+            (caller_onset - 5.0).abs() < 0.05 && (callee_onset - 5.0).abs() < 0.05,
+            "frozen-RTP pause must re-anchor onto wallclock so markers align at 5.0s, got caller={caller_onset:.3}s callee={callee_onset:.3}s"
+        );
+        assert!(
+            (result.duration_secs - 6.0).abs() < 0.05,
+            "expected ~6.0s recording, got {:.3}s",
+            result.duration_secs
+        );
+    }
+
+    #[tokio::test]
     async fn file_output_does_not_turn_capture_jitter_into_audio_gaps() {
         use audio_codec::{CodecType, create_encoder};
         let dir = tempfile::tempdir().unwrap();
@@ -1154,7 +1777,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(8);
             let (command_tx, command_rx) = mpsc::unbounded_channel();
             let (finished_tx, _finished_rx) = mpsc::unbounded_channel();
-            let task = tokio::spawn(RecorderTask::new(rx, command_rx, finished_tx).run());
+            let task = spawn_inherited(RecorderTask::new(rx, command_rx, finished_tx).run());
             let handle = RecorderHandle { tx: command_tx };
             handle.set_recorder(Box::new(FileRecorder::new(
                 RecorderOption {
@@ -1835,6 +2458,866 @@ mod tests {
         assert_eq!(CaptureChannel::from_code(2), Some(CaptureChannel::Callee));
         assert_eq!(CaptureChannel::from_code(0), None);
     }
+
+    #[tokio::test]
+    async fn file_output_keeps_stereo_sync_when_rfc4733_dtmf_interleaves_with_audio() {
+        use crate::negotiate::NegotiatedCodec;
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+
+        // Exercise single-packet up-front DTMF (160 ms), progressive 20 ms updates
+        // (both DTMF-before-audio and audio-before-DTMF arrival order), and >250 ms
+        // long digits (600 ms = 30 frames) while 20 ms audio RTP continues simultaneously.
+        let modes = [
+            ("single-160ms", false, false, 8u16),
+            ("progressive-dtmf-first", true, false, 8),
+            ("progressive-audio-first", true, true, 8),
+            ("single-600ms", false, false, 30),
+            ("progressive-600ms", true, false, 30),
+        ];
+
+        for (label, progressive, audio_first, dur_frames) in modes {
+            let path = dir.path().join(format!("dtmf-sync-{label}.wav"));
+            let mut negotiated = profile();
+            negotiated.audio.as_mut().unwrap().codec = CodecType::PCMA;
+            negotiated.audio.as_mut().unwrap().payload_type = 8;
+            negotiated.dtmf = Some(NegotiatedCodec {
+                codec: CodecType::TelephoneEvent,
+                payload_type: 101,
+                clock_rate: 8000,
+                channels: 1,
+                fmtp: None,
+            });
+            let mut recorder = FileRecorder::new(
+                RecorderOption::new(path.to_string_lossy().into_owned()),
+                negotiated,
+                2,
+                false,
+            );
+            recorder.initialize().await.unwrap();
+
+            let mut enc = create_encoder(CodecType::PCMA);
+            let quiet = enc.encode(&vec![0; 160]);
+            let speech = enc.encode(&vec![10_000; 160]);
+            let base_us = 1_000_000u64;
+
+            // 4 digits ("1234") spaced 800 ms apart at 0.4s, 1.2s, 2.0s, 2.8s;
+            // both legs speak a reference marker at 4.00s..4.20s (total 4.60s).
+            let digits = [(20u16, 1u8), (60, 2), (100, 3), (140, 4)];
+            let mut caller_seq = 0u16;
+            for step in 0..230u16 {
+                let wall_ms = step as u64 * 20;
+                let speaking = (4_000..4_200).contains(&wall_ms);
+
+                let caller_audio = RtpPacket::new(
+                    RtpHeader::new(8, caller_seq, 10_000 + step as u32 * 160, 0xAAAA),
+                    if speaking {
+                        speech.clone()
+                    } else {
+                        quiet.clone()
+                    },
+                );
+                caller_seq += 1;
+                let callee_audio = RtpPacket::new(
+                    RtpHeader::new(8, step, 20_000 + step as u32 * 160, 0xBBBB),
+                    if speaking {
+                        speech.clone()
+                    } else {
+                        quiet.clone()
+                    },
+                );
+
+                if audio_first {
+                    recorder
+                        .write_rtp(
+                            CaptureChannel::Caller,
+                            &caller_audio,
+                            base_us + wall_ms * 1000,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+
+                for &(d_start, d_code) in &digits {
+                    if !progressive && step == d_start {
+                        let dur = dur_frames * 160;
+                        let ev = RtpPacket::new(
+                            RtpHeader::new(101, caller_seq, 10_000 + d_start as u32 * 160, 0xAAAA),
+                            vec![d_code, 0x80, (dur >> 8) as u8, dur as u8],
+                        );
+                        caller_seq += 1;
+                        recorder
+                            .write_rtp(CaptureChannel::Caller, &ev, base_us + wall_ms * 1000, None)
+                            .await
+                            .unwrap();
+                    } else if progressive && (d_start..d_start + dur_frames).contains(&step) {
+                        let k = step - d_start + 1;
+                        let dur = k * 160;
+                        let end_flag = if k == dur_frames { 0x80 } else { 0x00 };
+                        let ev = RtpPacket::new(
+                            RtpHeader::new(101, caller_seq, 10_000 + d_start as u32 * 160, 0xAAAA),
+                            vec![d_code, end_flag, (dur >> 8) as u8, dur as u8],
+                        );
+                        caller_seq += 1;
+                        recorder
+                            .write_rtp(CaptureChannel::Caller, &ev, base_us + wall_ms * 1000, None)
+                            .await
+                            .unwrap();
+                    }
+                }
+
+                if !audio_first {
+                    recorder
+                        .write_rtp(
+                            CaptureChannel::Caller,
+                            &caller_audio,
+                            base_us + wall_ms * 1000,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                recorder
+                    .write_rtp(
+                        CaptureChannel::Callee,
+                        &callee_audio,
+                        base_us + wall_ms * 1000,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+
+                if wall_ms % 500 == 0 {
+                    recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+                }
+            }
+
+            let res = Box::new(recorder).finalize().await.unwrap().unwrap();
+            let wav = std::fs::read(&path).unwrap();
+            let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+            let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+
+            // Verify all 4 DTMF tones are audible on Caller in their respective windows.
+            for &(d_start, _) in &digits {
+                let win_start = d_start as usize * 160;
+                let win_end = (d_start + dur_frames) as usize * 160;
+                assert!(
+                    frames[win_start..win_end]
+                        .iter()
+                        .any(|(a, _)| a.abs() > 2000),
+                    "{label}: DTMF starting at step {d_start} must remain audible"
+                );
+            }
+
+            // Post-DTMF speech marker at 4.00s must align on both legs with zero cumulative shift.
+            let skip = (3.60 * 8000.0) as usize;
+            let caller_onset = frames
+                .iter()
+                .enumerate()
+                .skip(skip)
+                .find(|(_, (a, _))| a.abs() > 7500)
+                .expect("caller marker missing")
+                .0 as f64
+                / 8000.0;
+            let callee_onset = frames
+                .iter()
+                .enumerate()
+                .skip(skip)
+                .find(|(_, (_, b))| b.abs() > 7500)
+                .expect("callee marker missing")
+                .0 as f64
+                / 8000.0;
+
+            assert!(
+                (caller_onset - 4.00).abs() <= 0.025 && (callee_onset - 4.00).abs() <= 0.025,
+                "{label}: DTMF + simultaneous audio shifted stereo timeline: caller={caller_onset:.4}s callee={callee_onset:.4}s (dur={:.4}s)",
+                res.duration_secs
+            );
+            assert!(
+                (res.duration_secs - 4.60).abs() <= 0.04,
+                "{label}: expected 4.60s total duration, got {:.4}s",
+                res.duration_secs
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn file_output_flush_lag_window_retains_slot_for_late_reordered_packets() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flush-lag-reorder.wav");
+        let mut negotiated = profile();
+        negotiated.audio.as_mut().unwrap().codec = CodecType::PCMA;
+        negotiated.audio.as_mut().unwrap().payload_type = 8;
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        let mut enc = create_encoder(CodecType::PCMA);
+        let quiet = enc.encode(&vec![0; 160]);
+        let speech = enc.encode(&vec![10_000; 160]);
+        let base_us = 1_000_000u64;
+
+        // Caller packet seq=22 (t=440ms) is delayed and arrives at t=580ms — AFTER
+        // the periodic flush() at t=500ms has already committed older samples.
+        for step in 0..60u16 {
+            let wall_ms = step as u64 * 20;
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(8, step, 20_000 + step as u32 * 160, 0xBBBB),
+                if step == 45 {
+                    speech.clone()
+                } else {
+                    quiet.clone()
+                },
+            );
+            recorder
+                .write_rtp(
+                    CaptureChannel::Callee,
+                    &callee_pkt,
+                    base_us + wall_ms * 1000,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            if step != 22 {
+                let caller_pkt = RtpPacket::new(
+                    RtpHeader::new(8, step, 10_000 + step as u32 * 160, 0xAAAA),
+                    if step == 45 {
+                        speech.clone()
+                    } else {
+                        quiet.clone()
+                    },
+                );
+                recorder
+                    .write_rtp(
+                        CaptureChannel::Caller,
+                        &caller_pkt,
+                        base_us + wall_ms * 1000,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            if wall_ms == 500 {
+                recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+                // Older prefix before the 250 ms lag cushion must already be flushed.
+                assert!(
+                    recorder.recorder.as_ref().unwrap().duration_secs() > 0.0,
+                    "periodic flush at 500ms must commit older audio before the 250ms lag window"
+                );
+            }
+
+            if step == 29 {
+                // t=580ms (140ms late, inside the 250ms lag window): deliver missing seq=22.
+                let late_pkt = RtpPacket::new(
+                    RtpHeader::new(8, 22, 10_000 + 22 * 160, 0xAAAA),
+                    speech.clone(),
+                );
+                recorder
+                    .write_rtp(
+                        CaptureChannel::Caller,
+                        &late_pkt,
+                        base_us + wall_ms * 1000,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let res = Box::new(recorder).finalize().await.unwrap().unwrap();
+        assert!((res.duration_secs - 1.20).abs() < 0.03);
+        let wav = std::fs::read(&path).unwrap();
+        let samples = create_decoder(CodecType::PCMA).decode(&wav[44..]);
+        let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+
+        let slot22_peak = frames[22 * 160..23 * 160]
+            .iter()
+            .map(|(a, _)| a.abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            slot22_peak > 6000,
+            "late packet seq=22 arriving after periodic flush() must still fill slot 22, got peak={slot22_peak}"
+        );
+        let caller_45 = frames[45 * 160..46 * 160]
+            .iter()
+            .map(|(a, _)| a.abs())
+            .max()
+            .unwrap_or(0);
+        let callee_45 = frames[45 * 160..46 * 160]
+            .iter()
+            .map(|(_, b)| b.abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            caller_45 > 6000 && callee_45 > 6000,
+            "slot 45 must remain aligned on both legs"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_output_jitter_stall_and_catchup_burst_does_not_ratchet_stereo_timeline() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let mut enc = create_encoder(CodecType::PCMA);
+        let quiet = enc.encode(&vec![0; 160]);
+        let speech = enc.encode(&vec![10_000; 160]);
+        let stall_tone = enc.encode(&vec![4_500; 160]);
+        let base_us = 1_000_000u64;
+
+        let mut negotiated = profile();
+        negotiated.audio.as_mut().unwrap().codec = CodecType::PCMA;
+        negotiated.audio.as_mut().unwrap().payload_type = 8;
+
+        // 1. Repeated sub-2s stalls (300ms instant burst + 600ms 4x finite-rate drain):
+        // must recover delayed speech into the un-flushed gap with 0ms ratcheting shift.
+        let sub2s_path = dir.path().join("stall-repeated-sub2s.wav");
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(sub2s_path.to_string_lossy().into_owned()),
+            negotiated.clone(),
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        let mut events: Vec<(u64, u32, CaptureChannel, RtpPacket)> = Vec::new();
+        for step in 0..200u16 {
+            let gen_ms = step as u64 * 20; // 0.00s .. 4.00s
+            let marker = (3_400..3_600).contains(&gen_ms);
+            let in_stall1 = (1_000..1_300).contains(&gen_ms);
+            let caller_arrival_ms = if in_stall1 {
+                1_300 // 300ms stall released in an instant burst at 1.30s
+            } else if (2_000..2_800).contains(&gen_ms) {
+                // 600ms stall (2.00s..2.60s) draining at 4x speed (1 pkt / 5ms) across 2.60s..2.80s
+                (2_600 + (step as u64 - 100) * 5).max(gen_ms)
+            } else {
+                gen_ms
+            };
+            let caller_payload = if marker {
+                speech.clone()
+            } else if in_stall1 {
+                stall_tone.clone()
+            } else {
+                quiet.clone()
+            };
+            events.push((
+                caller_arrival_ms,
+                step as u32 * 2,
+                CaptureChannel::Caller,
+                RtpPacket::new(
+                    RtpHeader::new(8, step, 10_000 + step as u32 * 160, 0xAAAA),
+                    caller_payload,
+                ),
+            ));
+            events.push((
+                gen_ms,
+                step as u32 * 2 + 1,
+                CaptureChannel::Callee,
+                RtpPacket::new(
+                    RtpHeader::new(8, step, 20_000 + step as u32 * 160, 0xBBBB),
+                    if marker {
+                        speech.clone()
+                    } else {
+                        quiet.clone()
+                    },
+                ),
+            ));
+        }
+        events.sort_by_key(|(ms, ord, _, _)| (*ms, *ord));
+
+        let mut next_flush_ms = 500u64;
+        for (arrival_ms, _, ch, pkt) in events {
+            while arrival_ms >= next_flush_ms {
+                recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+                next_flush_ms += 500;
+            }
+            recorder
+                .write_rtp(ch, &pkt, base_us + arrival_ms * 1000, None)
+                .await
+                .unwrap();
+        }
+        let res1 = Box::new(recorder).finalize().await.unwrap().unwrap();
+        let wav1 = std::fs::read(&sub2s_path).unwrap();
+        let samples1 = create_decoder(CodecType::PCMA).decode(&wav1[44..]);
+        let frames1: Vec<(i16, i16)> = samples1.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+
+        // Delayed stall1 speech (1.00s..1.30s) must be backfilled contiguously without dropouts.
+        for slot in 50..65usize {
+            let peak = frames1[slot * 160..(slot + 1) * 160]
+                .iter()
+                .map(|(a, _)| a.abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                peak > 3000,
+                "stalled slot {slot} should be backfilled, got peak={peak}"
+            );
+        }
+        let c_on1 = frames1.iter().position(|(a, _)| a.abs() > 7500).unwrap() as f64 / 8000.0;
+        let b_on1 = frames1.iter().position(|(_, b)| b.abs() > 7500).unwrap() as f64 / 8000.0;
+        assert!(
+            (c_on1 - 3.40).abs() <= 0.025 && (b_on1 - 3.40).abs() <= 0.025,
+            "repeated stalls must not ratchet timeline: caller={c_on1:.4}s callee={b_on1:.4}s (dur={:.4}s)",
+            res1.duration_secs
+        );
+        assert!((res1.duration_secs - 4.00).abs() <= 0.04);
+
+        // 2. Long >2s stall (2.5s stall at 1.00s..3.50s, crossing the 2s flush safety valve)
+        // followed by a 125-packet burst: must drop already-flushed prefix rather than
+        // pushing Caller +2.5s ahead of Callee.
+        let long_path = dir.path().join("stall-over-2s.wav");
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(long_path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+        for step in 0..240u16 {
+            let gen_ms = step as u64 * 20; // 0.00s .. 4.80s
+            let marker = (4_200..4_400).contains(&gen_ms);
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(8, step, 20_000 + step as u32 * 160, 0xBBBB),
+                if marker {
+                    speech.clone()
+                } else {
+                    quiet.clone()
+                },
+            );
+            if (50..175).contains(&step) {
+                recorder
+                    .write_rtp(
+                        CaptureChannel::Callee,
+                        &callee_pkt,
+                        base_us + gen_ms * 1000,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                if step == 174 {
+                    for b_step in 50..=174u16 {
+                        let b_pkt = RtpPacket::new(
+                            RtpHeader::new(8, b_step, 10_000 + b_step as u32 * 160, 0xAAAA),
+                            quiet.clone(),
+                        );
+                        recorder
+                            .write_rtp(CaptureChannel::Caller, &b_pkt, base_us + 3_500 * 1000, None)
+                            .await
+                            .unwrap();
+                    }
+                }
+            } else {
+                let caller_pkt = RtpPacket::new(
+                    RtpHeader::new(8, step, 10_000 + step as u32 * 160, 0xAAAA),
+                    if marker {
+                        speech.clone()
+                    } else {
+                        quiet.clone()
+                    },
+                );
+                recorder
+                    .write_rtp(
+                        CaptureChannel::Caller,
+                        &caller_pkt,
+                        base_us + gen_ms * 1000,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                recorder
+                    .write_rtp(
+                        CaptureChannel::Callee,
+                        &callee_pkt,
+                        base_us + gen_ms * 1000,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            if gen_ms % 500 == 0 {
+                recorder.recorder.as_mut().unwrap().flush().await.unwrap();
+            }
+        }
+        let res2 = Box::new(recorder).finalize().await.unwrap().unwrap();
+        let wav2 = std::fs::read(&long_path).unwrap();
+        let samples2 = create_decoder(CodecType::PCMA).decode(&wav2[44..]);
+        let frames2: Vec<(i16, i16)> = samples2.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+        let c_on2 = frames2.iter().position(|(a, _)| a.abs() > 7500).unwrap() as f64 / 8000.0;
+        let b_on2 = frames2.iter().position(|(_, b)| b.abs() > 7500).unwrap() as f64 / 8000.0;
+        assert!(
+            (c_on2 - 4.20).abs() <= 0.025 && (b_on2 - 4.20).abs() <= 0.025,
+            ">2s stall burst must not shift timeline: caller={c_on2:.4}s callee={b_on2:.4}s (dur={:.4}s)",
+            res2.duration_secs
+        );
+        assert!((res2.duration_secs - 4.80).abs() <= 0.04);
+    }
+
+    #[tokio::test]
+    async fn file_output_handles_u32_timestamp_and_u16_seq_wraparound_with_opus_and_g722() {
+        use crate::negotiate::NegotiatedCodec;
+        use audio_codec::{CodecType, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u32-wrap-opus-g722.wav");
+
+        let mut opus_profile = profile();
+        opus_profile.audio = Some(NegotiatedCodec {
+            codec: CodecType::Opus,
+            payload_type: 111,
+            clock_rate: 48000,
+            channels: 2,
+            fmtp: None,
+        });
+        let mut g722_profile = profile();
+        g722_profile.audio = Some(NegotiatedCodec {
+            codec: CodecType::G722,
+            payload_type: 9,
+            clock_rate: 8000,
+            channels: 1,
+            fmtp: None,
+        });
+
+        let mut recorder = FileRecorder::new(
+            RecorderOption {
+                recorder_file: path.to_string_lossy().into_owned(),
+                samplerate: Some(16000),
+                ..Default::default()
+            },
+            opus_profile.clone(),
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        let mut opus_enc = create_encoder(CodecType::Opus);
+        let mut g722_enc = create_encoder(CodecType::G722);
+        let base_us = 1_000_000u64;
+        let opus_ts0 = u32::MAX - 25 * 960 + 100;
+        let g722_ts0 = u32::MAX - 35 * 160 + 50;
+        let seq0 = u16::MAX - 20;
+
+        for step in 0..100u16 {
+            let wall_ms = step as u64 * 20;
+            let speaking = (1_500..1_700).contains(&wall_ms);
+            let opus_pcm: Vec<i16> = (0..960)
+                .map(|i| {
+                    if speaking {
+                        (10_000.0 * (i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin())
+                            as i16
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let g722_pcm: Vec<i16> = (0..320)
+                .map(|i| {
+                    if speaking {
+                        (10_000.0 * (i as f64 * 440.0 * std::f64::consts::TAU / 16_000.0).sin())
+                            as i16
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+
+            let caller_pkt = RtpPacket::new(
+                RtpHeader::new(
+                    111,
+                    seq0.wrapping_add(step),
+                    opus_ts0.wrapping_add(step as u32 * 960),
+                    0xAAAA_1111,
+                ),
+                opus_enc.encode(&opus_pcm),
+            );
+            let callee_pkt = RtpPacket::new(
+                RtpHeader::new(
+                    9,
+                    seq0.wrapping_add(step),
+                    g722_ts0.wrapping_add(step as u32 * 160),
+                    0xBBBB_2222,
+                ),
+                g722_enc.encode(&g722_pcm),
+            );
+            recorder
+                .write_rtp_with_profile(
+                    CaptureChannel::Caller,
+                    &caller_pkt,
+                    base_us + wall_ms * 1000,
+                    None,
+                    Some(&opus_profile),
+                )
+                .await
+                .unwrap();
+            recorder
+                .write_rtp_with_profile(
+                    CaptureChannel::Callee,
+                    &callee_pkt,
+                    base_us + wall_ms * 1000,
+                    None,
+                    Some(&g722_profile),
+                )
+                .await
+                .unwrap();
+        }
+
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        assert!((result.duration_secs - 2.0).abs() < 0.03);
+        let wav = std::fs::read(&path).unwrap();
+        let samples: Vec<i16> = wav[44..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let frames: Vec<(i16, i16)> = samples.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+        let caller_onset =
+            frames.iter().position(|(a, _)| a.abs() > 3000).unwrap() as f64 / 16_000.0;
+        let callee_onset =
+            frames.iter().position(|(_, b)| b.abs() > 3000).unwrap() as f64 / 16_000.0;
+        assert!(
+            (caller_onset - 1.50).abs() < 0.03 && (callee_onset - 1.50).abs() < 0.03,
+            "wraparound misaligned stereo: caller={caller_onset:.4}s callee={callee_onset:.4}s"
+        );
+    }
+
+    /// Incident 477410 (2026-11-29, outbound call 8802d3cf9bcf6872): a
+    /// production build captured RTP from the first early-media packet while
+    /// the agent compliance segment installed its WAV only at answer, then
+    /// replayed the retained ringing-period packets into the fresh recorder —
+    /// the file timeline was anchored at dial time (82.9 s WAV for a ~60 s
+    /// conversation, right channel opening with ~23 s of silence).
+    ///
+    /// Contract: capture is armed by the first recorder install request.
+    /// Everything captured before that must never reach the recorder, so the
+    /// recording spans install → stop only. (0.5.1 pins this via a gate in
+    /// its retain-and-replay pipeline; main's capture task discards
+    /// pre-install packets structurally — the recorder slot is `None` and
+    /// `write_rtp` no-ops — so these tests pin that shape against
+    /// regressing into retain-and-replay.)
+    #[tokio::test]
+    async fn capture_before_the_first_install_request_never_reaches_the_recorder() {
+        use rustrtc::peer_connection::RtpObserver;
+
+        struct Observing {
+            observed: Arc<parking_lot::Mutex<Vec<(u64, u16)>>>,
+        }
+        #[async_trait]
+        impl MediaRecorder for Observing {
+            async fn write_rtp(
+                &mut self,
+                _channel: CaptureChannel,
+                packet: &RtpPacket,
+                received_at_micros: u64,
+                _peer_addr: Option<std::net::SocketAddr>,
+            ) -> Result<()> {
+                self.observed
+                    .lock()
+                    .push((received_at_micros, packet.header.sequence_number));
+                Ok(())
+            }
+
+            async fn finalize(self: Box<Self>) -> Result<Option<RecordingResult>> {
+                Ok(None)
+            }
+        }
+
+        let (handle, sender, _) = RecorderHandle::new();
+        let tap = crate::ingress_tap::IngressTap::new(8, vec![0], Some(sender.clone()));
+        let addr: std::net::SocketAddr = "127.0.0.1:4000".parse().unwrap();
+
+        // Dial → ring window (the incident's 23 s of early media): the gate
+        // is closed, none of these packets may be captured.
+        for seq in 0..200u16 {
+            tap.on_ingress(&packet(0, seq, u32::from(seq) * 160), addr);
+        }
+        // Let the capture task drain (bounded wait — on a current-thread
+        // test runtime the task is polled only at await points). After the
+        // drain the channel must be EMPTY again: pre-install packets are
+        // consumed and discarded, never retained for replay.
+        for _ in 0..200 {
+            if sender.tx.capacity() == DEFAULT_CAPTURE_QUEUE_CAPACITY {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sender.tx.capacity(), DEFAULT_CAPTURE_QUEUE_CAPACITY);
+        assert_eq!(sender.dropped_packets(), 0);
+
+        // Answer: the install request arms capture.
+        let installed_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        handle
+            .set_recorder(
+                Box::new(Observing {
+                    observed: Arc::clone(&observed),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Conversation window.
+        for seq in 200..260u16 {
+            tap.on_ingress(&packet(0, seq, u32::from(seq) * 160), addr);
+        }
+        handle.stop_recorder().await.unwrap();
+
+        let observed = observed.lock();
+        assert_eq!(
+            observed.len(),
+            60,
+            "exactly the post-install packets may reach the recorder"
+        );
+        // No pre-install packet may leak in, whatever its capture position.
+        let stale: Vec<u16> = observed
+            .iter()
+            .filter(|(when, _)| when + 50_000 < installed_at)
+            .map(|(_, seq)| *seq)
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "packets captured before the install request leaked into the recording: {stale:?}"
+        );
+    }
+    /// The incident's observable outcome: the WAV spanned dial → hangup
+    /// (82.9 s) for a ~60 s conversation. Paced variant asserting the
+    /// finalized span tracks the post-install media window, not the whole
+    /// capture window.
+    #[tokio::test]
+    async fn answer_time_install_records_only_the_post_install_window() {
+        let mut session = RecordingSession::default();
+        let capture = session.setup_recorder_task().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("answer_install.wav");
+
+        // 1.2 s of paced ringing-period media before any recorder exists.
+        for seq in 0..60u16 {
+            capture.write_sample(
+                PacketDirection::Ingress,
+                &RtpPacket::new(
+                    RtpHeader::new(0, seq, u32::from(seq) * 160, 1234),
+                    vec![0u8; 160],
+                ),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Answer: the agent segment installs its WAV here.
+        session
+            .start_recording(
+                profile(),
+                RecorderOption::new(path.to_string_lossy().into_owned()),
+                2,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 2 s of conversation.
+        for seq in 60..160u16 {
+            capture.write_sample(
+                PacketDirection::Ingress,
+                &RtpPacket::new(
+                    RtpHeader::new(0, seq, u32::from(seq) * 160, 1234),
+                    vec![0u8; 160],
+                ),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let result = session.stop_recording().await.unwrap().unwrap();
+        assert!(
+            result.duration_secs > 1.7 && result.duration_secs < 2.6,
+            "WAV span must track the post-install media (≈2 s), got {} s — \
+             pre-install capture leaked into the file",
+            result.duration_secs
+        );
+    }
+
+
+
+    #[tokio::test]
+    async fn file_output_burst_reanchor_preserves_all_segments_when_capture_ts_trails_floor() {
+        use audio_codec::{CodecType, create_decoder, create_encoder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("burst-reanchor-preserve.wav");
+        let mut enc = create_encoder(CodecType::PCMU);
+        let seg1 = enc.encode(&vec![-4_000; 160]);
+        let seg2 = enc.encode(&vec![-9_000; 160]);
+        let seg3 = enc.encode(&vec![-12_000; 160]);
+        let base_us = 1_000_000u64;
+
+        let negotiated = profile();
+        let mut recorder = FileRecorder::new(
+            RecorderOption::new(path.to_string_lossy().into_owned()),
+            negotiated,
+            2,
+            false,
+        );
+        recorder.initialize().await.unwrap();
+
+        // Phase 0: 10 packets (200 ms) arriving in a tight burst at base_us.
+        for i in 0..10u16 {
+            let pkt = RtpPacket::new(RtpHeader::new(0, i, u32::from(i) * 160, 0xAAAA), seg1.clone());
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us, None)
+                .await
+                .unwrap();
+        }
+        // Phase 1: mid-stream RTP timestamp jump while capture_ts (8 samples @ 1 ms)
+        // is still behind floor_pos (1600 samples). Must re-anchor at floor_pos without
+        // arming ReanchorRun compaction that drops/overwrites frames.
+        for i in 0..10u16 {
+            let seq = 50 + i;
+            let pkt = RtpPacket::new(
+                RtpHeader::new(0, seq, u32::from(seq) * 160, 0xAAAA),
+                seg2.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us + 1_000, None)
+                .await
+                .unwrap();
+        }
+        // Phase 2: 10 more packets continuing past the jump at base_us + 2 ms.
+        for i in 0..10u16 {
+            let seq = 60 + i;
+            let pkt = RtpPacket::new(
+                RtpHeader::new(0, seq, u32::from(seq) * 160, 0xAAAA),
+                seg3.clone(),
+            );
+            recorder
+                .write_rtp(CaptureChannel::Caller, &pkt, base_us + 2_000, None)
+                .await
+                .unwrap();
+        }
+
+        let result = Box::new(recorder).finalize().await.unwrap().unwrap();
+        assert!(
+            result.duration_secs >= 0.59,
+            "all three 200 ms segments must be preserved, got {:.4}s",
+            result.duration_secs
+        );
+        let wav = std::fs::read(&path).unwrap();
+        let samples = create_decoder(CodecType::PCMU).decode(&wav[44..]);
+        let left: Vec<i16> = samples.iter().step_by(2).copied().collect();
+        let count_near = |level: i16| {
+            left.iter()
+                .filter(|sample| (i32::from(**sample) - i32::from(level)).abs() < 500)
+                .count()
+        };
+        assert_eq!(count_near(-4_000), 1600, "phase 0 audio lost or overwritten");
+        assert_eq!(count_near(-9_000), 1600, "phase 1 audio lost or overwritten");
+        assert_eq!(count_near(-12_000), 1600, "phase 2 audio lost or overwritten");
+    }
 }
 
 /// Session-owned recording control, independent of a selected media pair.
@@ -1864,6 +3347,18 @@ impl RecordingSession {
     /// call is held). `None` until [`Self::setup_recorder_task`] ran.
     pub fn capture_sender(&self) -> Option<RecorderSender> {
         self.capture_sender.clone()
+    }
+
+    /// Install a recorder into the capture task without awaiting disk initialization.
+    pub fn set_recorder_detached(
+        &mut self,
+        recorder: Box<dyn MediaRecorder>,
+        max_duration: Option<Duration>,
+    ) -> Result<()> {
+        self.recorder_handle
+            .as_ref()
+            .ok_or_else(|| anyhow!("recording task is unavailable"))?
+            .set_recorder_detached(recorder, max_duration)
     }
 
     /// Start file recording from caller leg A. The task initializes the file
@@ -1943,4 +3438,5 @@ impl RecordingSession {
     pub async fn recv_recorder_finished(&mut self) -> Option<RecordingCompletion> {
         self.recorder_finished_rx.as_mut()?.recv().await
     }
+
 }

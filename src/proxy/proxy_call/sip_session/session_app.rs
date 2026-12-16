@@ -112,6 +112,18 @@ impl SipSession {
         }
     }
 
+    /// A routed IVR jump answered: complete the suspended executor with the
+    /// jump target, so the requesting invocation's completion carries the
+    /// `transferred` outcome (the webhook learns where the call went).
+    pub(super) async fn complete_suspended_ivr_exec_transferred(&mut self, target: String) {
+        if crate::proxy::proxy_call::ivr_exec_hook::finish_suspended_ivr_exec(
+            &self.extensions,
+            Ok(target),
+        ) {
+            self.handle_app_exited(None).await;
+        }
+    }
+
     pub(super) async fn fail_suspended_ivr_handoff(&mut self, reason: &str, detail: String) {
         if self.meta.ivr_flow_suspended {
             self.meta.ivr_flow_suspended = false;
@@ -381,6 +393,11 @@ impl SipSession {
                 },
                 initiator_leg: initiator_leg.clone(),
                 webhook_url,
+                webhook_allow_private_hosts: self
+                    .server
+                    .proxy_config
+                    .load()
+                    .ivr_exec_webhook_allow_private_hosts,
                 app_name: app_name.clone(),
                 metadata,
             });
@@ -481,6 +498,33 @@ impl SipSession {
                 }
             }
         }
+        // Record entry BEFORE candidate lookup so the CDR timeline and the
+        // wait duration share one queue boundary.
+        let joined_at = Instant::now();
+        let primary_skill_group = skill_group_ids.first().cloned();
+        let queue_name = plan.queue_name.clone();
+        let queue_label = plan.label.clone().unwrap_or_default();
+        let skill_group = primary_skill_group.clone().unwrap_or_default();
+        let mut queue_detail = serde_json::json!({ "queue_name": queue_name });
+        if !queue_label.is_empty() && queue_label != queue_name {
+            queue_detail["queue_label"] = serde_json::Value::String(queue_label);
+        }
+        if !skill_group.is_empty() {
+            queue_detail["skill_group"] = serde_json::Value::String(skill_group);
+        }
+        self.record_trace(
+            crate::call_errors::TraceEvent::new(
+                crate::call_errors::TraceKind::Queue,
+                if queue_name.is_empty() {
+                    "Entered queue".to_string()
+                } else {
+                    format!("Entered queue '{}'", queue_name)
+                },
+            )
+            .severity(crate::call_errors::ErrSeverity::Info)
+            .detail(queue_detail),
+        );
+
         let joined_emitted = self.server.rwi_gateway.is_some();
         if joined_emitted {
             let gw = self.server.rwi_gateway.as_ref().unwrap().read();
@@ -498,10 +542,10 @@ impl SipSession {
             });
         }
 
-        // Resolve custom targets (skill-groups → specific agents). Capture the
-        // primary skill-group id BEFORE resolution rewrites the dial strategy —
-        // the queue app factory needs it to resolve the escalation plan.
-        let primary_skill_group = skill_group_ids.first().cloned();
+        // Resolve custom targets (skill-groups → specific agents). The
+        // primary skill-group id was captured above, BEFORE resolution
+        // rewrites the dial strategy — the queue app factory needs it to
+        // resolve the escalation plan.
         let resolved_agents = self
             .resolve_custom_targets_with_priority(agents, plan.priority)
             .await;
@@ -693,7 +737,12 @@ impl SipSession {
                 skill_group_id: primary_skill_group,
                 overflow_overrides,
                 joined_emitted,
+                joined_at: Some(joined_at),
                 queue_enricher: queue_enricher_setup,
+                // A transfer-in entry inherits the transferrer's identity as
+                // caller ANI - their device must stay dispatchable when the
+                // call is transferred back into their own queue.
+                transfer_in: self.queue_entry_is_transfer_in(),
             });
         }
 
@@ -741,33 +790,9 @@ impl SipSession {
             return Err(anyhow!("Failed to start queue app: {:?}", e));
         }
 
-        // The queue app now drives the session. Attribute the terminal phase to
-        // the queue and record the queue entry so the call trace shows the full
-        // timeline (IVR → … → Entered queue → caller abandoned → end) instead
-        // of jumping straight from "answered" to "queue.abandoned".
+        // The running app owns the terminal-phase attribution (the queue
+        // entry itself was traced above, before candidate resolution).
         self.meta.app_name = Some("queue".to_string());
-        let queue_name = plan.queue_name.clone();
-        let queue_label = self.meta.queue_label.clone().unwrap_or_default();
-        let skill_group = self.meta.skill_group_id.clone().unwrap_or_default();
-        let mut queue_detail = serde_json::json!({ "queue_name": queue_name });
-        if !queue_label.is_empty() && queue_label != queue_name {
-            queue_detail["queue_label"] = serde_json::Value::String(queue_label);
-        }
-        if !skill_group.is_empty() {
-            queue_detail["skill_group"] = serde_json::Value::String(skill_group);
-        }
-        self.record_trace(
-            crate::call_errors::TraceEvent::new(
-                crate::call_errors::TraceKind::Queue,
-                if queue_name.is_empty() {
-                    "Entered queue".to_string()
-                } else {
-                    format!("Entered queue '{}'", queue_name)
-                },
-            )
-            .severity(crate::call_errors::ErrSeverity::Info)
-            .detail(queue_detail),
-        );
 
         // Inject dial_next_agent to kick off sequential agent dialing
         // (parallel mode auto-dials in on_enter).
@@ -934,17 +959,42 @@ impl SipSession {
                 Err(error) => CommandResult::failure(error.to_string()),
             };
         }
+        let conference_id = (app_name == "conference").then(|| {
+            params
+                .as_ref()
+                .and_then(|p| p.get("id").and_then(|v| v.as_str()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("conf-{}", self.id.0))
+        });
+        // ConferenceApp always answers in `on_enter` (which runs in a spawned
+        // task). Queue `Answer` synchronously here via `auto_answer` so that
+        // `JoinConference` queued immediately below is guaranteed to run AFTER
+        // the caller leg is Connected even when the caller passed `auto_answer: false`
+        // (e.g. RWI `app.chain`).
+        let effective_auto_answer = auto_answer || conference_id.is_some();
         let result = if let Some(context) = route_context {
             self.app_runtime
-                .start_app_with_route_context(&app_name, params, auto_answer, context)
+                .start_app_with_route_context(&app_name, params, effective_auto_answer, context)
                 .await
         } else {
             self.app_runtime
-                .start_app(&app_name, params, auto_answer)
+                .start_app(&app_name, params, effective_auto_answer)
                 .await
         };
         match result {
             Ok(()) => {
+                if let Some(conf_id) = conference_id {
+                    // Mirror the DialplanFlow::Application path: ConferenceApp::on_enter
+                    // only queues Answer, so queue JoinConference right behind it —
+                    // command ordering guarantees the caller leg is Connected (media
+                    // tracks exist) when the join runs.
+                    Self::send_or_log_cmd(
+                        &self.cmd_tx,
+                        crate::call::domain::CallCommand::JoinConference { conf_id },
+                        "queue JoinConference",
+                        &self.context.session_id.to_string(),
+                    );
+                }
                 self.bind_suspended_ivr_exec_to_current_app().await;
                 self.sync_rtp_timeout_pause();
                 CommandResult::success()

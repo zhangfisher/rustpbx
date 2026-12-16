@@ -302,6 +302,36 @@ async fn rolling_handover_relays_live_call_and_serves_new_traffic() -> Result<()
     // process-global draining flag (two processes each own their own).
     rustpbx::shutdown::reset_for_tests();
 
+    // ── in-dialog INFO crosses the relay mid-window (F1) ──────────────────
+    // A handed-over call must keep working as a SIP dialog, not just carry
+    // media: in-dialog requests arrive at the SUCCESSOR and are relayed to
+    // the PREDECESSOR, which owns the call state. DTMF-via-INFO is the
+    // canonical carrier-traffic case (dev finding F1: 0/2 delivered there).
+    alice
+        .send_dtmf_info(&alice_dialog, "5")
+        .await
+        .expect("alice must be able to send INFO on the handed-over call");
+    let mut info_seen = false;
+    for _ in 0..50 {
+        for event in bob.process_dialog_events().await? {
+            // DTMF-relay INFO surfaces as DtmfInfo(id, digit); raw INFO as
+            // InfoReceived(id, content_type, body).
+            match event {
+                TestUaEvent::DtmfInfo(_, digit) if digit == "5" => info_seen = true,
+                TestUaEvent::InfoReceived(_, _, body) if body == b"Signal=5\n" => info_seen = true,
+                _ => {}
+            }
+        }
+        if info_seen {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        info_seen,
+        "in-dialog INFO must cross the rolling relay and reach the callee (F1)"
+    );
+
     // ── BYE for the OLD call lands on the SUCCESSOR and is relayed ────────
     alice
         .hangup(&alice_dialog)
@@ -470,6 +500,162 @@ async fn eviction_loop_gates_on_queue_waiters() -> Result<()> {
     Ok(())
 }
 
+// ── AMI forward: a hangup for a dialog living on the PREDECESSOR arrives
+// at the SUCCESSOR's AMI and is proxied to the predecessor's loopback
+// listener, tearing the old call down. ───────────────────────────────────
+// ── Regression (dev-1 2026-12-09 10:49:54): the eviction loop evicted the
+// xwork UA's live-dialog WebSocket connection at engage+0.4s. The busy set
+// matches the dialog's Contact (a random RFC 7118 DOMAIN for WS UAs)
+// against the connection's peer ip:port — a match that can never succeed
+// for domain contacts. The evicted connection's token cancelled mid-call,
+// every later in-dialog request (UPDATE) was abandoned in its spawned
+// task, and the call died via rtpTimeout ~57s later. ─────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eviction_uses_callid_owner_attribution_keep_and_evict() -> Result<()> {
+    let _serial = E2E_SERIALIZER.lock().await;
+
+    let http_port = free_port();
+    let sip_port = free_udp_port(&[]);
+    let predecessor_port = free_port();
+    let dir = tempfile::Builder::new()
+        .prefix("rolling-domain")
+        .tempdir()
+        .unwrap();
+    let cfg = gen_config(
+        http_port,
+        sip_port,
+        predecessor_port,
+        22000,
+        &dir.path().join("domain.db"),
+    );
+    let rolling = rustpbx::rolling::RollingRuntime::new(
+        cfg.rolling.clone().unwrap(),
+        &cfg.http_addr,
+    );
+    let mut builder = AppStateBuilder::new().with_config(cfg.clone());
+    builder.rolling = Some(rolling.clone());
+    let state = builder.build().await?;
+
+    // A live dialog whose Contact host is a DOMAIN — exactly what a
+    // RFC 7118 WebSocket UA puts in Contact (xwork/JsSIP:
+    // `seucvg5hr4h2.invalid;transport=WS`).
+    let endpoint_inner = state.sip_server().inner.endpoint.inner.clone();
+    let via = rsipstack::sip::headers::Via::new(
+        "SIP/2.0/WS seucvg5hr4h2.invalid:80;branch=z9hG4bK-domain-test",
+    );
+    let call_id = rsipstack::sip::headers::CallId::new("domaincontacttest");
+    let from = rsipstack::sip::typed::From {
+        display_name: None,
+        uri: "sip:wssbot2@127.0.0.1;transport=WS".parse().unwrap(),
+        params: vec![rsipstack::sip::Param::Tag(rsipstack::sip::param::Tag::new(
+            "ua-tag",
+        ))],
+    };
+    let to = rsipstack::sip::typed::To {
+        display_name: None,
+        uri: "sip:52001@pbx.test.weixuntech-inc.com".parse().unwrap(),
+        params: vec![],
+    };
+    let cseq = rsipstack::sip::headers::typed::CSeq {
+        seq: 1u32,
+        method: rsipstack::sip::Method::Invite,
+    };
+    let request = rsipstack::sip::Request {
+        method: rsipstack::sip::Method::Invite,
+        uri: "sip:52001@pbx.test.weixuntech-inc.com".parse().unwrap(),
+        version: rsipstack::sip::Version::V2,
+        headers: vec![
+            from.into(),
+            to.into(),
+            via.into(),
+            call_id.into(),
+            cseq.into(),
+            rsipstack::sip::headers::Contact::new(
+                "sip:agent@seucvg5hr4h2.invalid;transport=WS",
+            )
+            .into(),
+        ]
+        .into(),
+        body: vec![],
+    };
+    let key = rsipstack::transaction::key::TransactionKey::from_request(
+        &request,
+        rsipstack::transaction::key::TransactionRole::Server,
+    )?;
+    let tx = rsipstack::transaction::Transaction::new_server(
+        key,
+        request.clone(),
+        endpoint_inner,
+        None,
+    );
+    let (state_sender, _states) = tokio::sync::mpsc::unbounded_channel();
+    let domain_contact = rsipstack::sip::Uri {
+        scheme: Some(rsipstack::sip::Scheme::Sip),
+        auth: Some(rsipstack::sip::Auth {
+            user: "agent".to_string(),
+            password: None,
+        }),
+        host_with_port: rsipstack::sip::HostWithPort {
+            host: rsipstack::rsip::Host::Domain("seucvg5hr4h2.invalid".to_string().into()),
+            port: None,
+        },
+        params: vec![rsipstack::sip::Param::Transport(
+            rsipstack::sip::Transport::Ws,
+        )],
+        headers: vec![],
+    };
+    let dialog = state
+        .sip_server()
+        .inner
+        .dialog_layer
+        .get_or_create_server_invite(&tx, state_sender, None, Some(domain_contact))?;
+    assert!(matches!(
+        rsipstack::dialog::dialog::Dialog::Invite(dialog.clone())
+            .remote_contact()
+            .unwrap()
+            .host(),
+        rsipstack::rsip::Host::Domain(_)
+    ));
+
+    // Two WS connections (real_close registered by ws.rs):
+    //   a1 carries the live dialog (ws.rs sniffs its Call-ID into
+    //      callid_owners — the attribution table);
+    //   a2 is idle (registered, no dialog).
+    let (tx1, rx1) = std::sync::mpsc::channel::<()>();
+    let a1: std::net::SocketAddr = "10.7.0.3:5060".parse()?;
+    let t1 = tx1.clone();
+    rolling.register_real_close("Ws", a1, Arc::new(move || { let _ = t1.send(()); }));
+    rolling.register_call_owner("domaincontacttest", "Ws", a1);
+
+    let (tx2, rx2) = std::sync::mpsc::channel::<()>();
+    let a2: std::net::SocketAddr = "10.7.0.4:5060".parse()?;
+    let t2 = tx2.clone();
+    rolling.register_real_close("Ws", a2, Arc::new(move || { let _ = t2.send(()); }));
+
+    rolling.start_eviction_loop(&state);
+
+    // Several eviction rounds: the dialog-carrying connection must be KEPT
+    // (attribution says it owns the live dialog even though its Contact is
+    // a domain), and the idle connection must be EVICTED so its agent
+    // reconnects onto the successor. The old behavior skipped the whole
+    // round whenever a domain-Contact dialog existed, pinning idle agents
+    // to the draining generation (field 2026-12-10 lc2enl4en: a new call on
+    // such a connection was rejected 503 mid-handover).
+    sleep(Duration::from_millis(6500)).await;
+    assert!(
+        rx1.try_recv().is_err(),
+        "a connection carrying a live dialog must NOT be evicted"
+    );
+    assert!(
+        rx2.try_recv().is_ok(),
+        "an idle connection (no live dialog) must be evicted so the agent reconnects onto the successor"
+    );
+    Ok(())
+}
+
+// ── AMI forward: a hangup for a dialog living on the PREDECESSOR arrives
+// at the SUCCESSOR's AMI and is proxied to the predecessor's loopback
+// listener, tearing the old call down. ───────────────────────────────────
 // ── AMI forward: a hangup for a dialog living on the PREDECESSOR arrives
 // at the SUCCESSOR's AMI and is proxied to the predecessor's loopback
 // listener, tearing the old call down. ───────────────────────────────────
@@ -657,34 +843,23 @@ async fn https_manual_accept_loop_serves_rolling_endpoints() -> Result<()> {
     let _serial = E2E_SERIALIZER.lock().await;
 
     // Self-signed cert via openssl (present on dev/CI images; the test
-    // degrades to a no-op if the tooling is missing).
     let dir = tempfile::Builder::new()
         .prefix("rolling-tls")
         .tempdir()
         .unwrap();
     let cert = dir.path().join("cert.pem");
     let key = dir.path().join("key.pem");
-    let gen_out = std::process::Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-keyout",
-            key.to_str().unwrap(),
-            "-out",
-            cert.to_str().unwrap(),
-            "-days",
-            "1",
-            "-nodes",
-            "-subj",
-            "/CN=localhost",
-        ])
-        .output()?;
-    if !gen_out.status.success() {
-        eprintln!("openssl unavailable — skipping TLS smoke test");
-        return Ok(());
-    }
+    // In-process rcgen self-signing: rustls 0.23 rejects the system
+    // LibreSSL's `req -x509` output ("UnsupportedCertVersion"), so shelling
+    // out to openssl silently degraded this smoke test on macOS.
+    let cert_key = rcgen::KeyPair::generate()?;
+    let mut cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
+    cert_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "localhost");
+    let certificate = cert_params.self_signed(&cert_key)?;
+    std::fs::write(&cert, certificate.pem())?;
+    std::fs::write(&key, cert_key.serialize_pem())?;
 
     let http_port = free_port();
     let https_port = free_port();

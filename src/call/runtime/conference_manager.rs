@@ -17,6 +17,7 @@
 //! watchdog).
 
 use crate::call::domain::{CallCommand, LegId};
+use crate::callrecord::CallRecordHangupReason;
 use crate::media::conference_mixer::{AudioFrame, ConferenceAudioMixer};
 use anyhow::{Result, anyhow};
 use audio_codec::CodecType;
@@ -25,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{debug, info};
 
 pub const DEFAULT_CONFERENCE_TIMEOUT_SECS: u64 = 3600;
 
@@ -443,16 +444,39 @@ impl ConferenceManager {
 
     /// Destroy the room and explicitly end its remaining SIP participants.
     pub async fn destroy_conference(&self, conf_id: &ConferenceId) -> Result<()> {
+        self.destroy_conference_with_hangup(conf_id, None).await
+    }
+
+    /// `destroy_conference` carrying the departing owner's terminal reason
+    /// onto the surviving leg (attended transfer only).
+    pub(crate) async fn destroy_conference_with_hangup(
+        &self,
+        conf_id: &ConferenceId,
+        hangup_reason: Option<CallRecordHangupReason>,
+    ) -> Result<()> {
         // Removing first prevents new attachments and makes destruction idempotent.
         let Some((_, mut state)) = self.conferences.remove(conf_id) else { return Ok(()) };
         if let Some(token) = state.timeout_token.take() {
             token.cancel();
         }
+        // A room still owning a host leg ended as a live conference — the
+        // transfer committed (the owner held the room to the talk edge). A
+        // hostless room is an uncommitted transfer-room fallback: the owning
+        // session rolls its participant back to the pre-transfer state.
+        let transfer_committed = state.room.host_leg_id.is_some();
+        // Only an attended transfer carries the departing owner's reason
+        // onto the surviving leg. Ordinary SIP rooms have their own lifecycle.
+        let hangup_reason =
+            hangup_reason.filter(|_| transfer_committed && state.room.focus_uri.is_none());
         for (leg_id, participant) in state.room.participants {
             self.leg_to_conference.remove(&leg_id);
             self.leg_attachments.remove(&leg_id);
             if let Some(commands) = participant.session_commands {
-                let command = CallCommand::ConferenceEnded { conference_id: conf_id.0.clone() };
+                let command = CallCommand::ConferenceEnded {
+                    conference_id: conf_id.0.clone(),
+                    transfer_committed,
+                    hangup_reason: hangup_reason.clone(),
+                };
                 // A room can be destroyed from an owning session's command handler.
                 // Never wait here for that same bounded queue to drain.
                 if let Err(mpsc::error::TrySendError::Full(command)) = commands.try_send(command) {
@@ -526,10 +550,17 @@ impl ConferenceManager {
     /// Remove a participant from a conference.
     /// Returns the number of remaining participants.
     /// When 0 remain, the conference is auto-destroyed.
-    pub async fn remove_participant(
+    pub async fn remove_participant(&self, conf_id: &ConferenceId, leg_id: &LegId) -> Result<usize> {
+        self.remove_participant_with_hangup(conf_id, leg_id, None).await
+    }
+
+    /// `remove_participant` carrying the departing owner's terminal reason
+    /// when the departure tears the room down (attended transfer only).
+    pub(crate) async fn remove_participant_with_hangup(
         &self,
         conf_id: &ConferenceId,
         leg_id: &LegId,
+        hangup_reason: Option<CallRecordHangupReason>,
     ) -> Result<usize> {
         let remaining;
         let creator_left;
@@ -563,12 +594,16 @@ impl ConferenceManager {
 
         if creator_left {
             info!(conf_id = %conf_id.0, %leg_id, "Conference departure requires room teardown");
-            self.destroy_conference(conf_id).await?;
+            self.destroy_conference_with_hangup(conf_id, hangup_reason).await?;
             return Ok(0);
         }
 
         if let Some(commands) = owner_commands {
-            let command = CallCommand::ConferenceEnded { conference_id: conf_id.0.clone() };
+            let command = CallCommand::ConferenceEnded {
+                conference_id: conf_id.0.clone(),
+                transfer_committed: true,
+                hangup_reason: None,
+            };
             if let Err(mpsc::error::TrySendError::Full(command)) = commands.try_send(command) {
                 crate::utils::spawn(async move { let _ = commands.send(command).await; });
             }
@@ -629,6 +664,82 @@ impl ConferenceManager {
     /// Get conference ID for a leg
     pub async fn get_conference_id_for_leg(&self, leg_id: &LegId) -> Option<ConferenceId> {
         self.leg_to_conference.get(leg_id).map(|v| v.clone())
+    }
+
+    /// Feed a room-wide broadcast (e.g. `media_play` on a conferenced
+    /// session) straight into the mixing graph WITHOUT registering a room
+    /// participant.
+    ///
+    /// A conference member's egress is owned by the room
+    /// ([`EgressSource::Inject`](crate::media::egress::EgressSource::Inject)
+    /// fed from the mixer output), so a direct leg play would switch that
+    /// egress away from the room — the mixer's output for the leg would pile
+    /// up with nobody reading it ("drain path stalled") and the audio would
+    /// never reach the room's OTHER members (legs merged in from other
+    /// sessions). Entering the mix graph instead makes the play audible to
+    /// every member while their egress keeps consuming the room mix.
+    ///
+    /// The pseudo participant stays out of the room bookkeeping on purpose:
+    /// no `room.participants` row, no `leg_to_conference` mapping, no effect
+    /// on the empty-room watchdog or the auto-destroy count. Its own mixed
+    /// output (which no one consumes) is returned so the caller can drain it;
+    /// dropping it would trip the mixer's drain-stall warnings. Removal goes
+    /// through [`Self::remove_broadcast_input`].
+    pub(crate) async fn add_broadcast_input(
+        &self,
+        conf_id: &ConferenceId,
+        source_id: LegId,
+    ) -> Result<(mpsc::Sender<AudioFrame>, mpsc::Receiver<AudioFrame>)> {
+        let mixer = self
+            .conferences
+            .get(conf_id)
+            .ok_or_else(|| anyhow!("Conference {} not found", conf_id.0))?
+            .mixer
+            .clone();
+        mixer.add_participant(source_id, CodecType::PCMU).await
+    }
+
+    /// Remove a broadcast input added by [`Self::add_broadcast_input`].
+    /// Mixer-level only — the room bookkeeping was never touched. `Ok(false)`
+    /// when the room (or just the source) is already gone, which is the
+    /// normal case when the room outlived a play's teardown race.
+    pub(crate) async fn remove_broadcast_input(
+        &self,
+        conf_id: &ConferenceId,
+        source_id: &LegId,
+    ) -> Result<bool> {
+        let Some(mixer) = self.conferences.get(conf_id).map(|s| s.mixer.clone()) else {
+            return Ok(false);
+        };
+        match mixer.remove_participant(source_id).await {
+            Ok(_) => {
+                // Forensics (2026-12-06 pitch-shifted broadcast render): the
+                // counters expose the broadcast slot's consumption — late /
+                // overflow / missing ticks here point at pacing or clock
+                // anomalies while it was in the mix.
+                let stats = mixer.stats();
+                debug!(
+                    conf_id = %conf_id.0,
+                    leg_id = %source_id,
+                    missing_leg_ticks = stats.missing_leg_ticks,
+                    late_frames = stats.late_frames,
+                    overflow_frames = stats.overflow_frames,
+                    output_overflow_frames = stats.output_overflow_frames,
+                    producer_reanchors = stats.producer_reanchors,
+                    "Broadcast removed — conference mixer counters"
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                debug!(
+                    conf_id = %conf_id.0,
+                    leg_id = %source_id,
+                    %error,
+                    "Broadcast input already gone from the conference mixer"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Get participant channels for audio streaming (input only)
@@ -1503,6 +1614,8 @@ mod tests {
         assert!(manager.get_conference(&room).await.is_none());
         assert!(matches!(events.try_recv().unwrap(), CallCommand::ConferenceEnded {
             conference_id,
+            transfer_committed: false,
+            hangup_reason: None,
         } if conference_id == room.0));
     }
 
@@ -1527,6 +1640,8 @@ mod tests {
                 assert!(manager.get_conference(&room).await.is_some(), "owner ends its room");
                 assert!(matches!(a_events.try_recv().unwrap(), CallCommand::ConferenceEnded {
                     conference_id,
+                    transfer_committed: true,
+                    hangup_reason: None,
                 } if conference_id == room.0));
             }
             manager.remove_participant(&room, &a).await.unwrap();
@@ -1534,6 +1649,8 @@ mod tests {
             if caller_leaves {
                 assert!(matches!(c_events.try_recv().unwrap(), CallCommand::ConferenceEnded {
                     conference_id,
+                    transfer_committed: true,
+                    hangup_reason: None,
                 } if conference_id == room.0));
             }
         }

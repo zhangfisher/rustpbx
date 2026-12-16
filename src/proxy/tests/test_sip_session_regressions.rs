@@ -3844,6 +3844,7 @@ async fn ivr_exec_app_exit_restores_held_route() {
             held_leg: Some(LegId::from("callee")),
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -3923,6 +3924,7 @@ async fn ivr_exec_resumable_app_exit_preserves_hold_until_terminal_exit() {
             held_leg: Some(LegId::from("callee")),
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -4065,6 +4067,7 @@ async fn suspended_ivr_exec_hangup_emits_failed_completion_and_cleans_up() {
             held_leg: None,
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -5124,19 +5127,25 @@ async fn record_stopped_event_path_predicts_archived_layout() {
         .format("%Y%m%d")
         .to_string();
 
-    // Pipeline artifact (direct child of the recording root) must be
-    // advertised at its final dated archive location.
-    let recorded = dir.path().join("call-1.wav").to_string_lossy().into_owned();
-    let expected = dir
+    // Auto-generated recordings write directly into `{root}/{YYYYMMDD}/`,
+    // and RWI events report the recorded path verbatim (no post-call rename).
+    let expected_dir = dir.path().join(&day).to_string_lossy().into_owned();
+    assert_eq!(session.recording_output_dir(), expected_dir);
+
+    let recorded = dir
         .path()
         .join(&day)
         .join("call-1.wav")
         .to_string_lossy()
         .into_owned();
-    assert_eq!(session.predicted_recording_event_path(&recorded), expected);
+    assert_eq!(session.predicted_recording_event_path(&recorded), recorded);
 
-    // Operator-supplied custom path outside the root is never archived and
-    // must stay untouched.
+    // Explicit paths (inside or outside the root) are never moved and stay untouched.
+    let explicit_in_root = dir.path().join("explicit.wav").to_string_lossy().into_owned();
+    assert_eq!(
+        session.predicted_recording_event_path(&explicit_in_root),
+        explicit_in_root
+    );
     let custom = "/data/ob/custom.wav";
     assert_eq!(session.predicted_recording_event_path(custom), custom);
 }
@@ -5172,6 +5181,40 @@ async fn record_stopped_event_path_unchanged_without_policy() {
     // No [recording] policy → no archiver → the original path stays valid.
     let recorded = dir.path().join("call-3.wav").to_string_lossy().into_owned();
     assert_eq!(session.predicted_recording_event_path(&recorded), recorded);
+}
+
+#[tokio::test]
+async fn recording_output_dir_merges_partial_route_policy_with_server_policy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (server, _) = create_test_server().await;
+    server
+        .recording_policy
+        .store(Arc::new(Some(crate::config::RecordingPolicy {
+            enabled: Some(true),
+            recording_type: Some(crate::config::RecordingType::Local),
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            subdir: Some("hourly".into()),
+            ..Default::default()
+        })));
+    // Route override only enables recording (`path: None, subdir: None`):
+    // must still inherit the server's configured root and hourly subdir.
+    let mut dialplan = build_dialplan_with_mode(MediaProxyMode::Auto);
+    dialplan.recording_policy = Some(crate::config::RecordingPolicy {
+        enabled: Some(true),
+        ..Default::default()
+    });
+    let session = build_session_on_server(server, dialplan).await;
+
+    let start = chrono::DateTime::parse_from_rfc3339(&session.context.created_at)
+        .expect("session created_at is rfc3339")
+        .with_timezone(&chrono::Utc);
+    let expected = dir
+        .path()
+        .join(start.format("%Y%m%d").to_string())
+        .join(start.format("%H").to_string())
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(session.recording_output_dir(), expected);
 }
 
 #[tokio::test]
@@ -6365,6 +6408,7 @@ async fn route_point_app_and_fallback_start_failure_terminates() {
             held_leg: None,
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -6560,6 +6604,7 @@ async fn ivr_exec_toivr_handoff_rebinds_the_successor_generation() {
             held_leg: None,
             initiator_leg: LegId::from("callee"),
             webhook_url: None,
+            webhook_allow_private_hosts: false,
             app_name: "ivr".to_string(),
             metadata: serde_json::Value::Null,
         });
@@ -6694,6 +6739,7 @@ async fn toivr_transfer_from_queue_agent_detaches_old_leg_and_redacts_event() {
             ("X-Route-Metadata".to_string(), "workflow=feedback".to_string()),
             ("X-Trace-Context".to_string(), "trace-test".to_string()),
         ]),
+        crate::call::domain::TransferTimeouts::default(),
     ).await;
     assert!(result.is_ok(), "toivr transfer should succeed: {:?}", result);
     assert_eq!(
@@ -7454,4 +7500,339 @@ async fn ingress_stalled_fires_once_per_leg_when_media_stops_after_flowing() {
     })
     .await;
     assert!(drained.is_ok(), "no second ReportCallError may appear");
+}
+
+/// Installing the process-wide runtime is irreversible; use the same test
+/// executable as a subprocess so other SIP tests keep their ambient runtime.
+#[test]
+fn media_legs_forward_on_the_configured_runtime() {
+    const CHILD: &str = "RUSTPBX_RUNTIME_ISOLATION_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(std::thread::current().name().unwrap())
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let runtime = |name| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(8 * 1024 * 1024)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let media = runtime("media-wire-test");
+    let sip = runtime("sip-wire-test");
+    crate::utils::set_media_runtime(media.handle().clone());
+    sip.block_on(sip.spawn(async {
+        use crate::media::media_bridge::{LegSide, MediaBridge};
+        use rustrtc::peer_connection::RtpObserver;
+        use rustrtc::rtp::{RtpHeader, RtpPacket};
+        use tokio::time::{Duration, timeout};
+
+        struct Observe {
+            stage: &'static str,
+            ingress: bool,
+            blocked_sip: Option<std::sync::mpsc::SyncSender<u8>>,
+            tx: mpsc::UnboundedSender<(&'static str, String)>,
+        }
+        impl Observe {
+            fn note(&self, packet: &RtpPacket, ingress: bool) {
+                if ingress
+                    && (packet.payload.as_ref() == [0xa4; 160]
+                        || packet.payload.as_ref() == [0xa5; 160])
+                    && let Some(done) = &self.blocked_sip
+                {
+                    let _ = done.try_send(packet.payload[0]);
+                }
+                if self.ingress == ingress && packet.payload.as_ref() == [0xa3; 160] {
+                    self.tx
+                        .send((
+                            self.stage,
+                            std::thread::current().name().unwrap().to_owned(),
+                        ))
+                        .ok();
+                }
+            }
+        }
+        impl RtpObserver for Observe {
+            fn on_ingress(&self, p: &RtpPacket, _: std::net::SocketAddr) {
+                self.note(p, true)
+            }
+            fn on_egress(&self, p: &RtpPacket, _: std::net::SocketAddr) {
+                self.note(p, false)
+            }
+        }
+
+        let mut bridge = MediaBridge::new("runtime-isolation-wire");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (stall_tx, stall_rx) = std::sync::mpsc::sync_channel(1);
+        let mut peers = Vec::new();
+        let mut sessions = Vec::new();
+        for side in [LegSide::A, LegSide::B] {
+            let mut session = build_session(build_dialplan_with_mode(MediaProxyMode::Auto)).await;
+            let codec = crate::media::negotiate::MediaNegotiator::codec_info_for_type(
+                audio_codec::CodecType::PCMU,
+            );
+            let offer = session
+                .prepare_originate_caller_leg(vec![codec.clone()])
+                .await
+                .unwrap();
+            let leg = session.legs.media_leg(&LegId::from("caller")).unwrap();
+            let peer = crate::media::RtpTrackBuilder::new(format!("runtime-refer-{side:?}"))
+                .with_codec_info(vec![codec])
+                .build();
+            let answer = peer
+                .handshake(offer, rustrtc::SdpType::Answer)
+                .await
+                .unwrap();
+            leg.apply_remote_sdp(&answer, rustrtc::SdpType::Answer)
+                .await
+                .unwrap();
+            let pc = peer.get_peer_connection().await.unwrap();
+            pc.wait_for_connected().await.unwrap();
+            leg.pc().wait_for_connected().await.unwrap();
+            leg.pc().add_observer(Arc::new(Observe {
+                stage: if side == LegSide::A {
+                    "A socket ingress"
+                } else {
+                    "B rewrite egress"
+                },
+                ingress: side == LegSide::A,
+                blocked_sip: None,
+                tx: tx.clone(),
+            }));
+            if side == LegSide::B {
+                pc.add_observer(Arc::new(Observe {
+                    stage: "REFER socket ingress",
+                    ingress: true,
+                    blocked_sip: Some(stall_tx.clone()),
+                    tx: tx.clone(),
+                }));
+            }
+            bridge.replace_leg(side, leg).await;
+            peers.push((peer, pc));
+            sessions.push(session);
+        }
+        bridge.accept(LegSide::A).await;
+        bridge.accept(LegSide::B).await;
+        assert!(bridge.leg(LegSide::A).unwrap().egress_is_relay());
+        let sender = peers[0].1.get_transceivers()[0].sender().unwrap();
+        let mut seen = std::collections::BTreeMap::new();
+        timeout(Duration::from_secs(3), async {
+            let mut seq = 0u16;
+            while seen.len() != 3 {
+                peers[0]
+                    .1
+                    .send_raw_rtp(RtpPacket::new(
+                        RtpHeader::new(0, seq, u32::from(seq) * 160, sender.ssrc()),
+                        vec![0xa3; 160],
+                    ))
+                    .await
+                    .unwrap();
+                seq += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                while let Ok((which, worker)) = rx.try_recv() {
+                    seen.insert(which, worker);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing wire observations: {seen:?}"));
+        eprintln!("received RTP on {seen:?}");
+        assert!(
+            seen.values().all(|worker| worker == "media-wire-test"),
+            "{seen:?}"
+        );
+        // Hold the only SIP worker while a new packet goes over both UDP
+        // sockets. A socket driven by the SIP reactor also fails this test.
+        peers[0]
+            .1
+            .send_raw_rtp(RtpPacket::new(
+                RtpHeader::new(0, 6, 960, sender.ssrc()),
+                vec![0xa4; 160],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            stall_rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("forwarding must continue while the SIP worker is blocked"),
+            0xa4
+        );
+        // Exercise the paced sender as well as the inline relay. The encoded
+        // frame must be pulled, packetized and delivered with SIP still busy.
+        let (inject, input) = mpsc::channel(1);
+        bridge
+            .leg(LegSide::B)
+            .unwrap()
+            .set_egress_source(crate::media::egress::EgressSource::Inject {
+                rx: parking_lot::Mutex::new(input),
+            })
+            .await
+            .unwrap();
+        inject
+            .try_send(rustrtc::media::MediaSample::Audio(
+                rustrtc::media::AudioFrame {
+                    data: vec![0xa5; 160].into(),
+                    payload_type: Some(0),
+                    clock_rate: 8000,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            stall_rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("paced RTP must continue while the SIP worker is blocked"),
+            0xa5
+        );
+        bridge.close();
+        for (peer, _) in peers {
+            peer.stop().await;
+        }
+    }))
+    .unwrap();
+}
+
+/// Regression (field 2026-12-09, call u9au4ifmda8ponobmn1l): concurrent
+/// hangup paths must never re-queue a dialog whose BYE has already been
+/// sent. The RTP-inactivity watchdog fired first and the drain sent BYE
+/// (CSeq 6) to the callee; the remote's own BYE arrived mid-teardown and
+/// the second hangup path re-queued the same dialog, so the drain emitted
+/// a second BYE with a fresh CSeq (CSeq 7) — the remote processed the pair
+/// out of order and answered CSeq 6 with `481 Call/Transaction Does Not
+/// Exist` (visible on the AI leg's sipflow as a red 481 row).
+#[tokio::test]
+async fn concurrent_hangup_never_requeues_a_bye_sent_dialog() {
+    use crate::call::domain::HangupCommand;
+    use std::collections::HashSet;
+
+    let mut session = build_session(build_dialplan_with_mode(MediaProxyMode::Bypass)).await;
+    session.bridge.active = true;
+    let caller_dialog_id = session.caller_dialog_id();
+
+    // Path 1: the RTP-inactivity watchdog (first hangup path).
+    let result = session
+        .execute_command(CallCommand::Hangup(HangupCommand::all(None, None)), None)
+        .await;
+    assert!(result.success, "first hangup must succeed");
+    assert!(
+        session.pending_hangup.contains(&caller_dialog_id),
+        "first hangup must queue the caller dialog for BYE"
+    );
+
+    // Main-loop drain: the BYE goes on the wire — mark it as sent.
+    let drained: HashSet<_> = session.pending_hangup.drain().collect();
+    assert!(drained.contains(&caller_dialog_id));
+    for d in &drained {
+        session.bye_sent.insert(d.clone());
+    }
+
+    // Path 2: the remote's own BYE arrives mid-teardown — a second hangup
+    // path with the same cascade.
+    let result2 = session
+        .execute_command(CallCommand::Hangup(HangupCommand::all(None, None)), None)
+        .await;
+    assert!(result2.success, "concurrent hangup must not error");
+
+    // Invariant: a BYE-sent dialog may never be re-queued for a second BYE.
+    for d in &session.pending_hangup {
+        assert!(
+            !session.bye_sent.contains(d),
+            "dialog {d:?} re-queued after its BYE was already sent (would draw a 481)"
+        );
+    }
+}
+
+/// Regression (field 2026-12-09): after a fast-path relay arm failure the
+/// session used to stay "connected" but silent until the generic RTP
+/// watchdog (~70 s) — the caller heard nothing while the AI leg kept the
+/// call alive. Now handling `RelayArmFailure` arms a shortened 30 s
+/// inactivity watchdog, so a media-less call hangs up with the standard
+/// `rtpTimeout` semantics in half the time.
+#[tokio::test]
+async fn relay_arm_failure_arms_short_media_watchdog() {
+    use crate::media::leg::{LegConfig, LegInner};
+    use crate::media::media_bridge::MediaBridge;
+
+    let dialplan =
+        build_dialplan_with_mode(MediaProxyMode::Auto).with_application("ivr".to_string(), None, true);
+    let (mut session, _handle, mut cmd_rx) = build_session_with_cmd_rx(dialplan).await;
+
+    // Two negotiated-but-stopped legs: no RTP will ever flow, which is the
+    // exact field condition (browser with only private host candidates).
+    let mut mb = MediaBridge::new("relay-arm-grace-test");
+    for (side, name) in [(crate::media::media_bridge::LegSide::A, "caller"),
+                         (crate::media::media_bridge::LegSide::B, "callee")] {
+        let local = LegInner::new(name, &LegConfig::rtp_pcmu(), None).unwrap();
+        let remote = LegInner::new(format!("remote-{name}"), &LegConfig::rtp_pcmu(), None).unwrap();
+        let offer = local.create_offer().await.unwrap();
+        let answer = remote.answer(&offer).await.unwrap();
+        local.apply_remote_sdp(&answer, rustrtc::SdpType::Answer).await.unwrap();
+        remote.stop();
+        mb.replace_leg(side, local).await;
+    }
+    mb.accept(crate::media::media_bridge::LegSide::A).await;
+    mb.accept(crate::media::media_bridge::LegSide::B).await;
+    for (id, side) in [("caller", crate::media::media_bridge::LegSide::A),
+                       ("callee", crate::media::media_bridge::LegSide::B)] {
+        let id = LegId::from(id);
+        let media_leg_id = if side == crate::media::media_bridge::LegSide::A {
+            crate::media::leg_id::LegId::from("caller")
+        } else {
+            crate::media::leg_id::LegId::from("callee")
+        };
+        session
+            .legs
+            .set_media_leg(&id, mb.leg_for_id(&media_leg_id).unwrap());
+        session.update_leg_state(&id, LegState::Connected);
+    }
+    session.media.bridge = Some(mb);
+    session.update_leg_state(&LegId::from("caller"), LegState::Connected);
+    session.update_leg_state(&LegId::from("callee"), LegState::Connected);
+
+    let result = session
+        .execute_command(CallCommand::RelayArmFailure, None)
+        .await;
+    assert!(result.success, "RelayArmFailure must handle cleanly");
+    assert!(session.meta.relay_arm_failure_handled, "transcode latch set");
+    assert!(
+        session.meta.relay_arm_grace_armed,
+        "the 30 s media grace watchdog must be armed on arm failure"
+    );
+
+    // The watchdog fires within its 30 s grace (+tick slack) and tears the
+    // session down with rtpTimeout semantics.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    let mut hangup_seen = false;
+    while std::time::Instant::now() < deadline {
+        let cmd = match tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            cmd_rx.recv(),
+        ).await {
+            Ok(Some(cmd)) => cmd,
+            _ => break,
+        };
+        if let CallCommand::Hangup(_) = &cmd {
+            hangup_seen = true;
+            let result = session.execute_command(cmd, None).await;
+            assert!(result.success);
+            break;
+        }
+        let _ = session.execute_command(cmd, None).await;
+    }
+    assert!(hangup_seen, "30 s grace watchdog must send a Hangup for the silent legs");
+    assert!(
+        session.meta.hangup_reason
+            == Some(crate::callrecord::CallRecordHangupReason::RtpTimeout)
+            || session.meta.rtp_timeout_fired,
+        "hangup must carry rtpTimeout semantics, got {:?}",
+        session.meta.hangup_reason
+    );
 }

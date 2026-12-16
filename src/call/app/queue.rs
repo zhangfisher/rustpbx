@@ -443,6 +443,35 @@ pub struct QueueLocationEnricherSetup {
     pub caller_headers: Vec<rsipstack::sip::Header>,
 }
 
+/// Agents resolved for one dial round, with the skill group the round
+/// actually selected (poll rotation / overflow), for trace attribution.
+struct ResolvedAgents {
+    locations: Vec<Location>,
+    skill_group: Option<String>,
+}
+
+/// One in-flight agent offer. When the first agent answers, the rest are
+/// cancelled via LegRemove; the identity rides onto the offer / terminal /
+/// connected CDR traces.
+#[derive(Clone)]
+struct PendingAgentOffer {
+    uri: String,
+    leg_id: String,
+    agent_id: String,
+    skill_group: Option<String>,
+    attempt: u32,
+}
+
+impl PendingAgentOffer {
+    fn add_trace_attribution(&self, detail: &mut serde_json::Value) {
+        detail["leg_id"] = serde_json::json!(self.leg_id);
+        detail["attempt"] = serde_json::json!(self.attempt);
+        if let Some(group) = &self.skill_group {
+            detail["skill_group"] = serde_json::json!(group);
+        }
+    }
+}
+
 pub struct QueueApp {
     /// The queue plan configuration.
     plan: QueuePlan,
@@ -460,7 +489,7 @@ pub struct QueueApp {
     /// Number of dial attempts made.
     dial_attempts: u32,
     /// Dynamically fetched agents from DbRegistry.
-    dynamic_agents: Option<Vec<Location>>,
+    dynamic_agents: Option<ResolvedAgents>,
     /// Optional AgentRegistry for dynamic routing.
     agent_registry: Option<Arc<dyn AgentRegistry>>,
     /// Enricher + per-call context captured by `SipSession::start_queue_app`.
@@ -477,10 +506,17 @@ pub struct QueueApp {
     caller: String,
     /// When the call entered the queue.
     pub(crate) enqueued_at: Option<Instant>,
-    /// Queue statistics.
-    /// (agent_uri, call_id) for agents being dialed concurrently (parallel mode).
-    /// When the first agent answers, the rest are cancelled via LegRemove.
-    pending_agents: Vec<(String, String)>,
+    /// Queue entry BEFORE candidate resolution (the session's queue
+    /// boundary) — the base of the CDR-trace wait durations, so the
+    /// timeline and `wait_secs` share one boundary. Falls back to
+    /// `enqueued_at` when absent.
+    trace_enqueued_at: Option<Instant>,
+    /// Counts offers across poll rotations and escalation stages (the
+    /// CDR trace `attempt`).
+    trace_attempt: u32,
+    /// In-flight offers. When the first agent answers, the rest are
+    /// cancelled via LegRemove.
+    pending_agents: Vec<PendingAgentOffer>,
     /// Agent legs CANCELLED at ring timeout. Their late signaling (200 OK
     /// racing the CANCEL, the resulting 487 leg-failure, a delayed 180) must
     /// not re-enter the dialing state machine: the timeout handler already
@@ -553,6 +589,12 @@ pub struct QueueApp {
     /// talked to themselves, then the single-step transfer from that
     /// self-dispatched state dropped the whole call).
     caller_agent_id: Option<String>,
+    /// Whether the caller self-dispatch exclusion is active for this entry.
+    /// On for direct queue dials; off for transfer-in entries, where the
+    /// caller ANI is the transferrer's inherited identity and their device is
+    /// a legitimate - sometimes the only - dispatch target (production
+    /// 2026-11-26 transfer-back loop; see `without_self_dispatch_guard`).
+    self_dispatch_guard: bool,
     /// Whether the `max_wait_timeout` has been armed for this queue entry.
     /// Re-entering wait retention (e.g. after a failed dial round) must NOT
     /// re-arm it — `set_timeout` replaces timers, which would extend the
@@ -562,6 +604,13 @@ pub struct QueueApp {
     /// this the `max_wait_timeout` handler would re-grant it forever and the
     /// call could never fall back after a fully-triggered overflow chain.
     max_wait_grace_used: bool,
+    /// The max-wait fallback has taken the call (timeout → unavailable
+    /// prompt → hangup). A same-tick `agent_ring_timeout` fire (3s max-wait
+    /// vs 3s ring timeout raced in production: both timers armed at the
+    /// dial) must not resurrect the abandoned call into wait retention —
+    /// that parked it in the queue forever, looping
+    /// dial → ring-timeout → retention with both legs leaked.
+    max_wait_executed: bool,
     /// `queue_joined` was already broadcast by `SipSession::start_queue_app`
     /// (before agent resolution) so it stays the FIRST queue event. When set,
     /// `on_enter` must not emit a duplicate.
@@ -619,6 +668,8 @@ impl QueueApp {
             call_id: String::new(),
             caller: String::new(),
             enqueued_at: None,
+            trace_enqueued_at: None,
+            trace_attempt: 0,
             pending_agents: Vec::new(),
             timed_out_legs: HashSet::new(),
             ringing_agent_legs: HashSet::new(),
@@ -645,8 +696,10 @@ impl QueueApp {
             attempted_agents: Vec::new(),
             no_answer_agents: Vec::new(),
             caller_agent_id: None,
+            self_dispatch_guard: true,
             max_wait_armed: false,
             max_wait_grace_used: false,
+            max_wait_executed: false,
             joined_emitted_externally: false,
             join_attempt: 1,
             targeted_recovery: false,
@@ -672,6 +725,21 @@ impl QueueApp {
         self
     }
 
+    /// Base the CDR-trace wait clock on the session's queue-entry instant
+    /// (recorded before candidate resolution).
+    pub(crate) fn with_trace_enqueued_at(mut self, joined_at: Option<Instant>) -> Self {
+        self.trace_enqueued_at = joined_at;
+        self
+    }
+
+    /// The caller's queue wait as of `at`, on the trace clock (queue entry
+    /// before candidate resolution, falling back to the app's enqueue).
+    fn trace_wait_at(&self, at: Instant) -> Option<Duration> {
+        self.trace_enqueued_at
+            .or(self.enqueued_at)
+            .map(|joined| at.saturating_duration_since(joined))
+    }
+
     /// Attach the queue location enricher + per-call context. See
     /// [`QueueLocationEnricherSetup`].
     pub fn with_location_enricher(mut self, setup: QueueLocationEnricherSetup) -> Self {
@@ -682,6 +750,18 @@ impl QueueApp {
     /// Mark that `queue_joined` was already broadcast upstream
     /// (`SipSession::start_queue_app`, before agent resolution) — `on_enter`
     /// must not emit it again.
+    /// Suppress the caller self-dispatch exclusion for this entry: the queue
+    /// was reached through a transfer (single-step / blind REFER), so the
+    /// caller ANI is the transferrer's identity and their device is a
+    /// legitimate - sometimes the only - dispatch target (production
+    /// 2026-11-26: transferring a call back into the transferrer's own skill
+    /// group; the identity is inherited, not self-dialed). Direct queue dials
+    /// keep the guard (production 2026-11-15 no-self-dispatch).
+    pub fn without_self_dispatch_guard(mut self) -> Self {
+        self.self_dispatch_guard = false;
+        self
+    }
+
     pub fn with_joined_emitted_externally(mut self) -> Self {
         self.joined_emitted_externally = true;
         self
@@ -921,7 +1001,7 @@ impl QueueApp {
     /// *81support and ACD handed the call BACK to 1003, production
     /// 2026-11-15). A non-agent caller leaves this empty.
     async fn resolve_caller_agent_id(&mut self) {
-        if self.caller_agent_id.is_some() {
+        if self.caller_agent_id.is_some() || !self.self_dispatch_guard {
             return;
         }
         if let Some(registry) = &self.agent_registry
@@ -977,42 +1057,53 @@ impl QueueApp {
     /// Pin the CC agent attribution (PinAgentMeta) BEFORE the LegAdd so the
     /// leg-level `call_ringing` carries `agent_id` without racing the CC
     /// session hook. Fire-and-forget.
-    async fn pin_agent_for_dial(&self, ctrl: &CallController, agent_id: &str, uri: &str) {
+    async fn pin_agent_for_dial(
+        &mut self,
+        ctrl: &CallController,
+        agent_id: &str,
+        uri: &str,
+        skill_group: Option<&str>,
+    ) -> u32 {
+        self.trace_attempt += 1;
         if agent_id.is_empty() {
-            return;
+            return self.trace_attempt;
         }
         let name = self.resolve_agent_display_name(uri).await;
         ctrl.pin_agent_meta(Some(agent_id.to_string()), Some(name.clone()));
-        // Record the agent assignment in the CDR trace so the timeline shows
-        // WHICH agent the queue offered the call to (id + display name) and
-        // the queue / skill group it was dispatched from. Complements the
-        // RWI `queue_agent_offered` event; the terminal answer/reject traces
-        // then close the story.
+        // Terminal CDR trace entry: "Offering call to agent X (id)" — the
+        // first entry of the assignment story this offer opens; the
+        // terminal answer/reject traces (and the connected entry) then
+        // close it. Mirrors `connected_trace_event` / the 486 and
+        // ring-timeout terminal entries (plain agent_id, queue + skill
+        // group) so the detail timeline reads as one story.
         let queue = self.config.name.clone();
-        let skill_group = self.skill_queue_id().to_string();
         let label = if name.is_empty() {
             agent_id.to_string()
         } else {
             format!("{} ({})", name, agent_id)
         };
-        let mut detail = serde_json::json!({ "agent_id": agent_id });
+        let mut detail = serde_json::json!({
+            "agent_id": agent_id,
+            "attempt": self.trace_attempt,
+        });
         if !name.is_empty() {
             detail["agent_name"] = serde_json::Value::String(name);
         }
         if !queue.is_empty() {
             detail["queue_name"] = serde_json::Value::String(queue.clone());
         }
-        if !skill_group.is_empty() && skill_group != queue {
-            detail["skill_group"] = serde_json::Value::String(skill_group);
+        if let Some(group) = skill_group {
+            detail["skill_group"] = serde_json::json!(group);
         }
         ctrl.record_trace(
             crate::call_errors::TraceEvent::new(
                 crate::call_errors::TraceKind::Queue,
-                format!("Offering call to agent {}", label),
+                format!("Offering call to {}", label),
             )
             .severity(crate::call_errors::ErrSeverity::Info)
             .detail(detail),
         );
+        self.trace_attempt
     }
 
     /// Release phantom agent states bound to THIS call (never-connected
@@ -1050,7 +1141,22 @@ impl QueueApp {
     }
 
     fn arm_queue_retry(&self, ctrl: &mut CallController) {
-        let secs = self.config.retry_interval_secs.max(1);
+        let mut secs = self.config.retry_interval_secs.max(1);
+        // The retention poll is what re-dispatches a call that yielded to the
+        // strict-FIFO head (or that entered retention with all agents busy).
+        // A poll interval longer than the wait budget can never fire — the
+        // caller would sit out the whole max_wait without a single dispatch
+        // attempt and then fall back (observed: file-configured queues
+        // default to 60s while a skill group's max_wait_secs can be 3s). The
+        // budget wins, with 1s of headroom: an equal-interval poll races the
+        // max_wait_timeout at the same instant and loses (observed again at
+        // max_wait=4 — both fired at t+4s and the fallback ran first, so the
+        // poll never dispatched). max_wait_secs = 0 (infinite wait) leaves
+        // the cadence untouched.
+        if self.config.max_wait_secs > 0 {
+            let budget = self.config.max_wait_secs.saturating_sub(1).max(1);
+            secs = secs.min(budget);
+        }
         ctrl.set_timeout("queue_retry", Duration::from_secs(secs));
     }
 
@@ -1222,6 +1328,7 @@ impl QueueApp {
         // came back empty this tick.
         let mut poll_iter = poll_groups.iter();
         let poll_group = poll_iter.next().expect("poll list is non-empty");
+        let mut selected_group = poll_group;
         let target = format!("skill-group:{}", poll_group);
         let mut uris = registry
             .resolve_target_with_exclusions(
@@ -1273,6 +1380,7 @@ impl QueueApp {
                         skill_group = %overflow_group,
                         "Queue: escalated overflow group has an Idle agent — offering"
                     );
+                    selected_group = overflow_group;
                     uris = candidate;
                     break;
                 }
@@ -1295,6 +1403,7 @@ impl QueueApp {
                     )
                     .await;
                 if !uris.is_empty() {
+                    selected_group = group;
                     self.no_answer_agents.clear();
                     break;
                 }
@@ -1322,7 +1431,10 @@ impl QueueApp {
             })
             .collect();
         let locations = self.enrich_locations(locations).await;
-        self.dynamic_agents = Some(locations);
+        self.dynamic_agents = Some(ResolvedAgents {
+            locations,
+            skill_group: Some(selected_group.clone()),
+        });
         self.current_agent_idx = 0;
         self.dial_attempts = 0;
 
@@ -1339,7 +1451,7 @@ impl QueueApp {
         // The queue hands the still-connected caller to its fallback while
         // agents may still ring (e.g. max wait hit mid-ring): cancel them as
         // the ring timeout would, so none answers into the handed-off call.
-        let ringing: Vec<String> = self.pending_agents.drain(..).map(|(_, leg)| leg).collect();
+        let ringing: Vec<String> = self.pending_agents.drain(..).map(|offer| offer.leg_id).collect();
         if !ringing.is_empty() {
             ctrl.cancel_timeout("agent_ring_timeout");
             self.timed_out_legs.extend(ringing.iter().cloned());
@@ -1489,12 +1601,23 @@ impl QueueApp {
     /// Get agent locations from dial strategy or dynamic agents.
     fn get_agents(&self) -> Vec<&Location> {
         if let Some(ref agents) = self.dynamic_agents {
-            return agents.iter().collect();
+            return agents.locations.iter().collect();
         }
         match &self.plan.dial_strategy {
-            Some(DialStrategy::Sequential(attempts)) => attempts.iter().map(|attempt| &attempt.location).collect(),
+            Some(DialStrategy::Sequential(attempts)) => {
+                attempts.iter().map(|attempt| &attempt.location).collect()
+            }
             Some(DialStrategy::Parallel(locations)) => locations.iter().collect(),
             None => Vec::new(),
+        }
+    }
+
+    /// The skill group the CURRENT dial round offers from: the resolved
+    /// poll/overflow group when dynamic, else the queue's configured group.
+    fn current_dial_skill_group(&self) -> Option<String> {
+        match &self.dynamic_agents {
+            Some(agents) => agents.skill_group.clone(),
+            None => self.config.skill_group.clone(),
         }
     }
 
@@ -1700,7 +1823,10 @@ impl QueueApp {
                         queue_id,
                         skill_group
                     );
-                    self.dynamic_agents = Some(locations);
+                    self.dynamic_agents = Some(ResolvedAgents {
+                        locations,
+                        skill_group: Some(skill_group),
+                    });
                 }
                 return;
             }
@@ -1724,7 +1850,10 @@ impl QueueApp {
                     locations.len(),
                     queue_id
                 );
-                self.dynamic_agents = Some(locations);
+                self.dynamic_agents = Some(ResolvedAgents {
+                    locations,
+                    skill_group: self.config.skill_group.clone(),
+                });
             }
         }
     }
@@ -1735,22 +1864,6 @@ impl QueueApp {
             .voice_prompts
             .as_ref()
             .or(self.config.voice_prompts.as_ref())
-    }
-
-    /// Answer the call if not already answered and a busy prompt is configured
-    /// (playing it requires a media path).
-    async fn answer_if_busy_prompt(&mut self, ctrl: &mut CallController) -> anyhow::Result<()> {
-        if self.busy_prompt_enabled
-            && !self.answered
-            && self
-                .prompts()
-                .and_then(|p| p.busy_prompt.as_ref())
-                .is_some()
-        {
-            ctrl.answer().await?;
-            self.answered = true;
-        }
-        Ok(())
     }
 
     fn effective_ring_timeout(&self) -> Duration {
@@ -1858,7 +1971,7 @@ impl QueueApp {
             if let Some(failed_leg_id) = failed_leg_id {
                 let pending_before = self.pending_agents.len();
                 self.pending_agents
-                    .retain(|(_, call_id)| call_id != failed_leg_id);
+                    .retain(|offer| offer.leg_id != failed_leg_id);
                 if self.pending_agents.len() == pending_before {
                     warn!(
                         %failed_leg_id,
@@ -1898,7 +2011,7 @@ impl QueueApp {
         }
         // The failed agent's leg is over; only live rings stay pending.
         match failed_leg_id {
-            Some(failed) => self.pending_agents.retain(|(_, leg)| leg != failed),
+            Some(failed) => self.pending_agents.retain(|offer| offer.leg_id != failed),
             None => self.pending_agents.clear(),
         }
         // A sequential terminal ends the sole offer even when the next
@@ -2060,7 +2173,17 @@ impl QueueApp {
         // the fallback pending.
         let mut prompt_played = false;
         if let Some(path) = prompt_path {
-            match ctrl.play_audio(path.clone(), false).await {
+            // 0.5.1 semantics: an un-answered caller hears the failure cue as
+            // 183 EARLY MEDIA (Pranswer — the caller stays unanswered) so the
+            // busy/no-answer outcome still reaches them as a final response
+            // and the CDR records the real result. An answered caller (queue
+            // prompts after accept) keeps the in-band play.
+            let prompt = if self.answered {
+                ctrl.play_audio(path.clone(), false).await
+            } else {
+                ctrl.play_audio_early_media(path.clone(), false).await
+            };
+            match prompt {
                 Ok(token) => {
                     match reason {
                         AgentUnavailableReason::Busy => {
@@ -2275,7 +2398,10 @@ impl QueueApp {
                     ..Default::default()
                 })
                 .collect();
-            self.dynamic_agents = Some(self.enrich_locations(locations).await);
+            self.dynamic_agents = Some(ResolvedAgents {
+                locations: self.enrich_locations(locations).await,
+                skill_group: Some(group),
+            });
         }
         let agents = self.get_agents();
         if self.current_agent_idx >= agents.len() {
@@ -2340,13 +2466,22 @@ impl QueueApp {
         if !self.is_parallel() {
             self.pending_agents.clear();
         }
-        self.pin_agent_for_dial(ctrl, &attempt_agent_id, &uri).await;
+        let skill_group = self.current_dial_skill_group();
+        let attempt = self
+            .pin_agent_for_dial(ctrl, &attempt_agent_id, &uri, skill_group.as_deref())
+            .await;
         match ctrl
             .originate_call_with_headers(&uri, Some(self.call_id.clone()), leg_headers, Some(crate::call::domain::LegPurpose::Agent))
             .await
         {
             Ok(call_id) => {
-                self.pending_agents.push((uri, call_id));
+                self.pending_agents.push(PendingAgentOffer {
+                    uri,
+                    leg_id: call_id,
+                    agent_id: attempt_agent_id,
+                    skill_group,
+                    attempt,
+                });
             }
             Err(e) => {
                 warn!(call_id = %self.call_id, agent = %uri, error = %e, "Queue: failed to dial agent");
@@ -2396,7 +2531,7 @@ impl QueueApp {
     /// degrade to the historical 10s polling cadence. Returns `None` when
     /// every step has already triggered — the timer then stops re-arming.
     pub(crate) fn next_escalation_check_delay(&self) -> Option<Duration> {
-        let wait = self.stage_wait_secs();
+        let wait = self.stage_wait().as_secs();
         let next = self
             .config
             .escalation_timeline
@@ -2408,22 +2543,124 @@ impl QueueApp {
         Some(Duration::from_secs(remaining.clamp(1, 10)))
     }
 
-    /// Seconds the CURRENT escalation stage has been running.
+    /// The CURRENT escalation stage clock (see the per-mode note below).
     ///
     /// Sequential mode measures per-stage dwell (`stage_started_at`, reset at
     /// every overflow switch) so each `threshold_secs` means "stay N seconds
     /// in the current queue". Replace/Cumulative keep the legacy
     /// entry-relative timeline — their thresholds remain "seconds since
     /// enqueue", which is what existing configurations expect.
-    fn stage_wait_secs(&self) -> u64 {
-        match self.config.escalation_mode {
-            EscalationMode::Sequential => self
-                .stage_started_at
-                .or(self.enqueued_at)
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0),
-            _ => self.enqueued_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+    fn stage_wait(&self) -> Duration {
+        let started = match self.config.escalation_mode {
+            EscalationMode::Sequential => self.stage_started_at.or(self.enqueued_at),
+            _ => self.enqueued_at,
+        };
+        started.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// Build the CDR trace entry that closes the assignment story: the
+    /// offered agent ANSWERED. `duration_ms` carries the enqueue → connect
+    /// wall clock — the wait the caller actually experienced — so the detail
+    /// page timeline shows it without ts arithmetic. Mirrors the 486 /
+    /// ring-timeout terminal entries (plain agent_id, queue + skill group).
+    fn connected_trace_event(
+        &self,
+        agent_id: &str,
+        offer: Option<&PendingAgentOffer>,
+        connected_at: Instant,
+    ) -> crate::call_errors::TraceEvent {
+        let agent_id = offer.map_or(agent_id, |offer| offer.agent_id.as_str());
+        let mut detail = serde_json::json!({ "agent_id": agent_id });
+        if !self.config.name.is_empty() {
+            detail["queue_name"] = serde_json::json!(self.config.name);
         }
+        if let Some(offer) = offer {
+            offer.add_trace_attribution(&mut detail);
+        }
+        let wait = self.trace_wait_at(connected_at);
+        if let Some(wait) = wait {
+            detail["wait_secs"] = serde_json::json!(wait.as_secs());
+        }
+        let mut ev = crate::call_errors::TraceEvent::new(
+            crate::call_errors::TraceKind::Queue,
+            format!("Agent {} connected", agent_id),
+        )
+        .severity(crate::call_errors::ErrSeverity::Info)
+        .detail(detail);
+        ev.duration_ms = wait.map(|wait| wait.as_millis() as i64);
+        ev
+    }
+
+    /// Attribution detail of a TERMINAL offer outcome (486 / ring timeout):
+    /// the agent, the queue and - when the offer is still tracked - its
+    /// leg / attempt / skill group.
+    fn terminal_offer_trace_detail(
+        &self,
+        agent_id: &str,
+        offer: Option<&PendingAgentOffer>,
+    ) -> serde_json::Value {
+        let mut detail = serde_json::json!({
+            "agent_id": agent_id,
+            "queue_id": self.config.name,
+        });
+        if let Some(offer) = offer {
+            offer.add_trace_attribution(&mut detail);
+        }
+        detail
+    }
+
+    /// Build the terminal CDR trace entry for an exhausted queue wait: the
+    /// caller waited out max_wait and the fallback path is about to own the
+    /// call. Mirrors the `queue_wait_timeout` RWI event.
+    fn max_wait_trace_event(&self, at: Instant) -> crate::call_errors::TraceEvent {
+        let queue = self.config.name.clone();
+        let skill_group = self.skill_queue_id().to_string();
+        let wait = self.trace_wait_at(at);
+        let mut detail = serde_json::json!({ "wait_secs": wait.map(|w| w.as_secs()).unwrap_or(0) });
+        if !queue.is_empty() {
+            detail["queue_name"] = serde_json::Value::String(queue.clone());
+        }
+        if !skill_group.is_empty() && skill_group != queue {
+            detail["skill_group"] = serde_json::Value::String(skill_group);
+        }
+        let mut ev = crate::call_errors::TraceEvent::new(
+            crate::call_errors::TraceKind::Queue,
+            "Queue wait timed out",
+        )
+        .severity(crate::call_errors::ErrSeverity::Warn)
+        .detail(detail);
+        ev.duration_ms = wait.map(|wait| wait.as_millis() as i64);
+        ev
+    }
+
+    /// Build the CDR trace entry for an escalation step firing: the stage
+    /// wait crossed `threshold_secs` and the call joined another skill group
+    /// (Replace / Cumulative / Sequential alike). Complements the
+    /// `queue_overflow_joined` RWI event so the CDR timeline shows overflow
+    /// stages too, not just the RWI stream. `duration_ms` rides the STAGE
+    /// clock (per-stage dwell in Sequential mode), same as `wait_secs`.
+    fn overflow_trace_event(
+        &self,
+        skill_group: &str,
+        mode: &EscalationMode,
+        threshold_secs: u64,
+        wait: Duration,
+    ) -> crate::call_errors::TraceEvent {
+        let detail = serde_json::json!({
+            "skill_group": skill_group,
+            "mode": format!("{:?}", mode),
+            "threshold_secs": threshold_secs,
+            "wait_secs": wait.as_secs(),
+            "queue_name": self.config.name,
+        });
+        let mut ev = crate::call_errors::TraceEvent::new(
+            crate::call_errors::TraceKind::Queue,
+            format!("Overflowed to skill group '{}'", skill_group),
+        )
+        .severity(crate::call_errors::ErrSeverity::Info)
+        .detail(detail);
+        ev.duration_ms = Some(wait.as_millis() as i64);
+        ev
     }
 
     /// Check escalation timeline and add/switch skill groups.
@@ -2466,7 +2703,8 @@ impl QueueApp {
             debug!(state = ?self.state, "Queue: escalation check skipped — not waiting");
             return Ok(());
         }
-        let wait_secs = self.stage_wait_secs();
+        let stage_wait = self.stage_wait();
+        let wait_secs = stage_wait.as_secs();
 
         for step in self.config.escalation_timeline.clone() {
             if wait_secs >= step.threshold_secs
@@ -2520,20 +2758,33 @@ impl QueueApp {
                     priority: (self.config.priority != 0).then_some(self.config.priority),
                 });
 
+                // CDR trace: the stage wait crossed an escalation threshold
+                // and the call joined another skill group — the CDR timeline
+                // shows overflow stages too, not just the RWI stream.
+                ctrl.record_trace(self.overflow_trace_event(
+                    &step.add_skill_group,
+                    &self.config.escalation_mode,
+                    step.threshold_secs,
+                    stage_wait,
+                ));
+
                 if let Some(ref registry) = self.agent_registry {
-                    let agent_uris = match self.config.skill_group.as_deref() {
+                    let (agent_uris, offer_group) = match self.config.skill_group.as_deref() {
                         Some(sg) => {
                             // Skill-group queue: resolve the primary group and
                             // the escalation target as ONE candidate set so the
                             // addon can order the union fairly (round-robin)
                             // when the step is marked fair. Replace / Sequential
                             // modes exclude the primary group entirely (the
-                            // call no longer waits on the previous stage).
+                            // call no longer waits on the previous stage). The
+                            // group reported alongside is the one the union
+                            // was reserved from (an unattributed union reports
+                            // none).
                             let primary = format!("skill-group:{}", sg);
                             let include_primary =
                                 matches!(self.config.escalation_mode, EscalationMode::Cumulative);
                             registry
-                                .resolve_escalation_targets(
+                                .resolve_escalation_targets_with_group(
                                     &primary,
                                     &[step.add_skill_group.clone()],
                                     &self.call_id,
@@ -2545,7 +2796,10 @@ impl QueueApp {
                         }
                         None => {
                             let skill_uri = format!("skill-group:{}", step.add_skill_group);
-                            registry.resolve_target(&skill_uri).await
+                            (
+                                registry.resolve_target(&skill_uri).await,
+                                Some(step.add_skill_group.clone()),
+                            )
                         }
                     };
                     // The union may include agents already being dialed for the
@@ -2558,7 +2812,7 @@ impl QueueApp {
                             !self
                                 .pending_agents
                                 .iter()
-                                .any(|(pending, _)| pending == uri)
+                                .any(|offer| offer.uri == *uri)
                         })
                         .collect();
 
@@ -2582,6 +2836,7 @@ impl QueueApp {
                             self.dial_agents(
                                 ctrl,
                                 dial_head,
+                                offer_group.as_deref(),
                                 "Queue: cumulative escalation - added agent",
                                 "Queue: cumulative escalation - failed to add agent",
                             )
@@ -2593,6 +2848,7 @@ impl QueueApp {
                             self.dial_agents(
                                 ctrl,
                                 dial_head,
+                                offer_group.as_deref(),
                                 "Queue: replace escalation - dialed agent",
                                 "Queue: replace escalation - failed to dial agent",
                             )
@@ -2610,6 +2866,7 @@ impl QueueApp {
                             self.dial_agents(
                                 ctrl,
                                 dial_head,
+                                offer_group.as_deref(),
                                 "Queue: sequential overflow - dialed agent",
                                 "Queue: sequential overflow - failed to dial agent",
                             )
@@ -2639,7 +2896,7 @@ impl QueueApp {
             let old_legs: Vec<String> = self
                 .pending_agents
                 .iter()
-                .map(|(_, cid)| cid.clone())
+                .map(|offer| offer.leg_id.clone())
                 .collect();
             ctrl.remove_legs(&old_legs, "stage_switch");
             self.pending_agents.clear();
@@ -2681,6 +2938,7 @@ impl QueueApp {
         &mut self,
         ctrl: &mut CallController,
         uris: &[String],
+        skill_group: Option<&str>,
         success_log: &str,
         failure_log: &str,
     ) {
@@ -2688,7 +2946,7 @@ impl QueueApp {
         for uri in uris {
             let agent_id = self.agent_id_for_uri(uri).await;
             self.record_attempted_agent(agent_id.clone());
-            self.pin_agent_for_dial(ctrl, &agent_id, uri).await;
+            let attempt = self.pin_agent_for_dial(ctrl, &agent_id, uri, skill_group).await;
             let leg_headers = self.leg_headers_for(uri).await;
             match ctrl
                 .originate_call_with_headers(uri, Some(self.call_id.clone()), leg_headers, Some(crate::call::domain::LegPurpose::Agent))
@@ -2696,7 +2954,13 @@ impl QueueApp {
             {
                 Ok(call_id) => {
                     info!(agent = %uri, call_id = %call_id, "{success_log}");
-                    self.pending_agents.push((uri.clone(), call_id));
+                    self.pending_agents.push(PendingAgentOffer {
+                        uri: uri.clone(),
+                        leg_id: call_id,
+                        agent_id,
+                        skill_group: skill_group.map(str::to_owned),
+                        attempt,
+                    });
                     originated = true;
                 }
                 Err(e) => {
@@ -2850,6 +3114,7 @@ impl CallApp for QueueApp {
     ) -> anyhow::Result<AppAction> {
         let queue_id = self.config.name.clone();
         info!(call_id = %self.call_id, queue = %queue_id, "Queue: entering queue application");
+        self.trace_enqueued_at.get_or_insert_with(Instant::now);
         self.caller = ctx.call_info.caller.clone();
         // The caller's extension may itself be a registered agent (a helpdesk
         // line staffed by the same people who call it). Resolve the identity
@@ -2923,8 +3188,20 @@ impl CallApp for QueueApp {
         // agent in Ringing until the DB stale sweep. Record every agent
         // reserved for this call NOW so `release_phantom_agents` (on_exit /
         // connect) always covers them.
-        if let Some(ref registry) = self.agent_registry {
+        if let Some(ref registry) = self.agent_registry.clone() {
             for agent_id in registry.agents_ringing_for_call(&self.call_id).await {
+                // Dial-time caller exclusion (0.5.1 5d2ffe90): the caller's
+                // own extension may be reserved pre-app (self-dispatch) —
+                // release that reservation instead of adopting it into the
+                // attempted set, so a later dial can never ring the caller.
+                if self.caller_agent_id.as_deref() == Some(agent_id.as_str()) {
+                    registry
+                        .release_unanswered_reservation(&agent_id, &self.call_id)
+                        .await;
+                    info!(call_id = %self.call_id, agent_id = %agent_id,
+                        "Queue: excluded caller from pre-app reservation");
+                    continue;
+                }
                 info!(
                     agent = %agent_id,
                     "Queue: adopting pre-app reservation into attempted set"
@@ -2944,8 +3221,6 @@ impl CallApp for QueueApp {
                 &crate::proxy::proxy_call::error_catalog::QUEUE_NO_AGENTS,
                 Some(serde_json::json!({ "queue": self.config.name })),
             );
-            // Answer first if we need to play a busy prompt (needs media path)
-            self.answer_if_busy_prompt(ctrl).await?;
             return self
                 .play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
                 .await;
@@ -2979,12 +3254,13 @@ impl CallApp for QueueApp {
             let strategy = self.config.routing_strategy;
 
             if let Some(agent) = registry
-                .select_agent_with_priority(
+                .select_agent_with_exclusions(
                     skills,
                     strategy,
                     None,
                     &self.call_id,
                     crate::call::clamp_priority_u32_to_i32(self.config.priority),
+                    &self.dispatch_exclusions(),
                 )
                 .await
             {
@@ -3001,7 +3277,9 @@ impl CallApp for QueueApp {
                     .await;
 
                 // Originate call to agent
-                self.pin_agent_for_dial(ctrl, &agent.agent_id, &agent.uri)
+                let skill_group = self.config.skill_group.clone();
+                let attempt = self
+                    .pin_agent_for_dial(ctrl, &agent.agent_id, &agent.uri, skill_group.as_deref())
                     .await;
                 let leg_headers = self.leg_headers_for(&agent.uri).await;
                 let call_id = ctrl
@@ -3009,8 +3287,13 @@ impl CallApp for QueueApp {
                     .await?;
 
                 self.record_attempted_agent(agent.agent_id.clone());
-                self.pending_agents
-                    .push((agent.uri.clone(), call_id.clone()));
+                self.pending_agents.push(PendingAgentOffer {
+                    uri: agent.uri.clone(),
+                    leg_id: call_id.clone(),
+                    agent_id: agent.agent_id.clone(),
+                    skill_group,
+                    attempt,
+                });
 
                 self.maybe_start_transfer_prompt(ctrl).await?;
 
@@ -3054,8 +3337,6 @@ impl CallApp for QueueApp {
                         "skills": self.config.required_skills,
                     })),
                 );
-                // Answer first if we need to play a busy prompt (needs media path)
-                self.answer_if_busy_prompt(ctrl).await?;
                 return self
                     .play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
                     .await;
@@ -3074,6 +3355,15 @@ impl CallApp for QueueApp {
             let mut filtered = Vec::with_capacity(agents.len());
             for agent in agents {
                 let uri = agent.aor.to_string();
+                // Dial-time caller exclusion (0.5.1 5d2ffe90): never ring the
+                // caller's own extension in a parallel sweep.
+                if let Some(caller) = self.caller_agent_id.as_ref()
+                    && self.agent_id_for_uri(&uri).await == *caller
+                {
+                    info!(call_id = %self.call_id, agent = %uri,
+                        "Queue: parallel dial excludes caller agent");
+                    continue;
+                }
                 let availability = match self.agent_registry {
                     Some(ref registry) => {
                         Self::agent_availability(registry.as_ref(), &uri, &self.call_id).await
@@ -3104,7 +3394,6 @@ impl CallApp for QueueApp {
                         "mode": "parallel",
                     })),
                 );
-                self.answer_if_busy_prompt(ctrl).await?;
                 return self
                     .play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
                     .await;
@@ -3117,12 +3406,15 @@ impl CallApp for QueueApp {
                 let parallel_uris: Vec<String> =
                     agents.iter().map(|a| a.aor.to_string()).collect();
                 drop(agents);
+                let skill_group = self.current_dial_skill_group();
                 let mut pending = Vec::with_capacity(parallel_uris.len());
                 for (idx, uri) in parallel_uris.into_iter().enumerate() {
                     let leg_headers = self.leg_headers_for(&uri).await;
                     let attempt_agent_id = self.agent_id_for_uri(&uri).await;
                     self.record_attempted_agent(attempt_agent_id.clone());
-                    self.pin_agent_for_dial(ctrl, &attempt_agent_id, &uri).await;
+                    let attempt = self
+                        .pin_agent_for_dial(ctrl, &attempt_agent_id, &uri, skill_group.as_deref())
+                        .await;
                     match ctrl
                         .originate_call_with_headers(&uri, Some(self.call_id.clone()), leg_headers, Some(crate::call::domain::LegPurpose::Agent))
                         .await
@@ -3133,7 +3425,13 @@ impl CallApp for QueueApp {
                                 call_id = %call_id,
                                 "Queue: parallel originate to agent"
                             );
-                            pending.push((uri, call_id));
+                            pending.push(PendingAgentOffer {
+                                uri,
+                                leg_id: call_id,
+                                agent_id: attempt_agent_id,
+                                skill_group: skill_group.clone(),
+                                attempt,
+                            });
                         }
                         Err(e) => {
                             warn!(
@@ -3317,8 +3615,8 @@ impl CallApp for QueueApp {
                         let agent_leg = leg_id.clone().or_else(|| {
                             self.pending_agents
                                 .iter()
-                                .find(|(uri, _)| uri == &agent_uri)
-                                .map(|(_, id)| id.clone())
+                                .find(|offer| offer.uri == agent_uri)
+                                .map(|offer| offer.leg_id.clone())
                         });
                         let Some(agent_leg) = agent_leg else {
                             warn!(agent = %agent_uri, "Queue: ignoring answer without an agent leg ID");
@@ -3338,6 +3636,16 @@ impl CallApp for QueueApp {
                             ctrl.remove_legs(&[agent_leg], "superseded");
                             return Ok(AppAction::Continue);
                         }
+                        let connected_at = Instant::now();
+                        let connected_agent_id =
+                            agent_id.clone().unwrap_or_else(|| agent_uri.clone());
+                        let winning_offer =
+                            self.pending_agents.iter().find(|offer| offer.leg_id == agent_leg);
+                        let trace = self.connected_trace_event(
+                            &connected_agent_id,
+                            winning_offer,
+                            connected_at,
+                        );
                         // Select the winner before prompts or cleanup can resume media.
                         if !self.answered {
                             ctrl.answer().await?;
@@ -3372,9 +3680,9 @@ impl CallApp for QueueApp {
                         if !self.pending_agents.is_empty() {
                             let mut other_legs: Vec<String> = Vec::new();
                             let all = std::mem::take(&mut self.pending_agents);
-                            for (_, cid) in all {
-                                if cid != agent_leg {
-                                    other_legs.push(cid);
+                            for offer in all {
+                                if offer.leg_id != agent_leg {
+                                    other_legs.push(offer.leg_id);
                                 }
                             }
                             if !other_legs.is_empty() {
@@ -3385,6 +3693,8 @@ impl CallApp for QueueApp {
                                 ctrl.remove_legs(&other_legs, "superseded");
                             }
                         }
+
+                        ctrl.record_trace(trace);
 
                         // NOTE: no registry.start_call() here — the connected
                         // agent's call accounting is owned by the call-session
@@ -3398,8 +3708,6 @@ impl CallApp for QueueApp {
                         // 486 got a phantom `Busy{call_id}` from the agent_busy
                         // handler). The connected agent is excluded — its real
                         // lifecycle is owned by the call-session hooks.
-                        let connected_agent_id =
-                            agent_id.clone().unwrap_or_else(|| agent_uri.clone());
                         self.release_phantom_agents(Some(connected_agent_id.as_str()))
                             .await;
 
@@ -3503,7 +3811,7 @@ impl CallApp for QueueApp {
                     // A terminal from an earlier offer must not release or
                     // advance the current offer, including within the same call.
                     if let Some(leg) = leg_id.as_deref()
-                        && !self.pending_agents.iter().any(|(_, pending)| pending == leg)
+                        && !self.pending_agents.iter().any(|offer| offer.leg_id == leg)
                     {
                         debug!(call_id = %self.call_id, leg_id = %leg,
                             "Queue: ignoring terminal for an inactive agent offer");
@@ -3573,6 +3881,13 @@ impl CallApp for QueueApp {
                             let state_mismatch = outcome.state_mismatch();
                             let outcome_detail =
                                 serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null);
+                            let offer = leg_id.as_deref().and_then(|leg| {
+                                self.pending_agents.iter().find(|offer| offer.leg_id == leg)
+                            });
+                            let mut detail = self.terminal_offer_trace_detail(&agent_id, offer);
+                            detail["sip_status"] = serde_json::json!(486);
+                            detail["outcome"] = outcome_detail;
+                            detail["state_mismatch"] = serde_json::json!(state_mismatch);
                             ctrl.record_trace(
                                 crate::call_errors::TraceEvent::new(
                                     crate::call_errors::TraceKind::Queue,
@@ -3582,14 +3897,7 @@ impl CallApp for QueueApp {
                                     ),
                                 )
                                 .severity(crate::call_errors::ErrSeverity::Warn)
-                                .detail(serde_json::json!({
-                                    "agent_id": &agent_id,
-                                    "sip_status": 486,
-                                    "attempt": self.dial_attempts,
-                                    "queue_id": self.config.name,
-                                    "outcome": outcome_detail,
-                                    "state_mismatch": state_mismatch,
-                                })),
+                                .detail(detail),
                             );
 
                             // Instant "assigned but not answered" alert —
@@ -3621,7 +3929,7 @@ impl CallApp for QueueApp {
                     // A terminal from an earlier offer must not release or
                     // advance the current offer, including within the same call.
                     if let Some(leg) = leg_id.as_deref()
-                        && !self.pending_agents.iter().any(|(_, pending)| pending == leg)
+                        && !self.pending_agents.iter().any(|offer| offer.leg_id == leg)
                     {
                         debug!(call_id = %self.call_id, leg_id = %leg,
                             "Queue: ignoring terminal for an inactive agent offer");
@@ -3633,6 +3941,9 @@ impl CallApp for QueueApp {
                         debug!(leg, "Queue: ignoring no-answer for a ring-timeout-cancelled leg");
                         return Ok(AppAction::Continue);
                     }
+                    let offer = leg_id.as_deref().and_then(|leg| {
+                        self.pending_agents.iter().find(|offer| offer.leg_id == leg).cloned()
+                    });
                     if !agent_id.is_empty()
                         && let Some(registry) = self.agent_registry.clone()
                     {
@@ -3655,11 +3966,7 @@ impl CallApp for QueueApp {
                                 format!("Agent {} did not answer (ring timeout)", &agent_id),
                             )
                             .severity(crate::call_errors::ErrSeverity::Warn)
-                            .detail(serde_json::json!({
-                                "agent_id": &agent_id,
-                                "attempt": self.dial_attempts,
-                                "queue_id": self.config.name,
-                            })),
+                            .detail(self.terminal_offer_trace_detail(&agent_id, offer.as_ref())),
                         );
 
                         // Instant "assigned but not answered" alert — same
@@ -3739,6 +4046,34 @@ impl CallApp for QueueApp {
                     return Ok(AppAction::Continue);
                 }
 
+                // Third line of defense: the max-wait fallback already took
+                // the call (this timer was cancelled, but the fire may have
+                // been queued same-tick). Cancel the ringing legs so nobody
+                // keeps ringing, and do NOT resurrect the abandoned call
+                // into wait retention — that parked it in the queue forever,
+                // looping dial → ring-timeout → retention with both legs
+                // leaked (observed: the fallback played, the caller hung up,
+                // and the monitor still counted the call as waiting).
+                if self.max_wait_executed {
+                    warn!(
+                        state = ?self.state,
+                        "Queue: ignoring agent ring timeout after max-wait fallback (call abandoned)"
+                    );
+                    let legs: Vec<String> = self
+                        .pending_agents
+                        .iter()
+                        .map(|offer| offer.leg_id.clone())
+                        .collect();
+                    if !legs.is_empty() {
+                        for leg_id in &legs {
+                            self.timed_out_legs.insert(leg_id.clone());
+                        }
+                        ctrl.remove_legs(&legs, "ring_timeout");
+                        self.pending_agents.clear();
+                    }
+                    return Ok(AppAction::Continue);
+                }
+
                 // Only reset agent(s) that THIS call is currently dialing.
                 // Look up the canonical agent_id via the registry so URI
                 // user-parts that differ from the registered agent_id are
@@ -3756,15 +4091,15 @@ impl CallApp for QueueApp {
                 // re-dials these legs: pending_agents is already cleared (a
                 // later re-offer dials a FRESH leg id).
                 let timed_out_legs: Vec<String> = timed_out_agents.iter()
-                    .map(|(_, leg_id)| leg_id.clone()).collect();
+                    .map(|offer| offer.leg_id.clone()).collect();
                 for leg_id in &timed_out_legs {
                     self.timed_out_legs.insert(leg_id.clone());
                 }
                 if !timed_out_legs.is_empty() {
                     if let Some(registry) = &self.agent_registry {
                         // Arm acknowledgement before CANCEL can deliver the expiry event.
-                        for (uri, _) in &timed_out_agents {
-                            registry.expire_client_ring_offer(uri, &self.call_id).await;
+                        for offer in &timed_out_agents {
+                            registry.expire_client_ring_offer(&offer.uri, &self.call_id).await;
                         }
                     }
                     info!(
@@ -3784,15 +4119,9 @@ impl CallApp for QueueApp {
 
                 let mut timed_out_agent_ids: Vec<String> = Vec::new();
                 if let Some(ref registry) = self.agent_registry {
-                    let all_agents = registry.list_agents().await;
-                    for (uri, leg_id) in &timed_out_agents {
-                        let agent_id = all_agents
-                            .iter()
-                            .find(|a| a.uri == *uri)
-                            .map(|a| a.agent_id.clone())
-                            .unwrap_or_else(|| {
-                                extract_sip_username(uri).unwrap_or_else(|| uri.to_string())
-                            });
+                    for offer in &timed_out_agents {
+                        let leg_id = &offer.leg_id;
+                        let agent_id = offer.agent_id.clone();
                         let _ = registry
                             .note_agent_no_answer_with_policy(&agent_id, &self.call_id, self.ring_policy.as_ref())
                             .await;
@@ -3806,11 +4135,7 @@ impl CallApp for QueueApp {
                                 format!("Agent {} did not answer (ring timeout)", &agent_id),
                             )
                             .severity(crate::call_errors::ErrSeverity::Warn)
-                            .detail(serde_json::json!({
-                                "agent_id": &agent_id,
-                                "attempt": self.dial_attempts,
-                                "queue_id": self.config.name,
-                            })),
+                            .detail(self.terminal_offer_trace_detail(&agent_id, Some(offer))),
                         );
                         registry
                             .emit_assign_failed_alert(&AssignFailedAlert {
@@ -3901,8 +4226,13 @@ impl CallApp for QueueApp {
                     return Ok(AppAction::Continue);
                 }
                 info!(call_id = %self.call_id, "Queue: max wait timeout, executing fallback");
-                ctrl.cancel_timeout("queue_retry");
                 // The wait is over — the fallback path owns the call now.
+                // Cancel the armed agent ring timer with the same rationale:
+                // a same-tick ring timeout would otherwise re-enter wait
+                // retention for an already-abandoned call.
+                ctrl.cancel_timeout("queue_retry");
+                ctrl.cancel_timeout("agent_ring_timeout");
+                self.max_wait_executed = true;
                 // Without this cancel a same-tick escalation_check could
                 // originate agent legs for an already-abandoned call (ghost
                 // rings / orphan legs on Transfer-style fallbacks).
@@ -3928,6 +4258,10 @@ impl CallApp for QueueApp {
                     call_id: self.call_id.clone(),
                     queue_id: self.config.name.clone(),
                 });
+
+                // Terminal CDR trace: the caller exhausted max_wait; the
+                // fallback path owns the call from here.
+                ctrl.record_trace(self.max_wait_trace_event(Instant::now()));
 
                 self.play_unavailable_prompt_and_then_fallback(ctrl, AgentUnavailableReason::Busy)
                     .await
@@ -4056,5 +4390,140 @@ mod caller_exclusion_tests {
         app.no_answer_agents = vec!["1001".into()];
         let excluded = app.dispatch_exclusions();
         assert_eq!(excluded, vec!["1001".to_string()]);
+
+        // Transfer-in: the guard is off - the caller identity is never
+        // resolved (`resolve_caller_agent_id` no-ops) and the rotation is the
+        // only exclusion source (the caller ANI is the transferrer's
+        // inherited identity, a legitimate dispatch target).
+        let mut transferred_in = QueueApp::new(QueuePlan::default(), QueueConfig {
+            name: "sg_self".into(),
+            ..Default::default()
+        })
+        .without_self_dispatch_guard();
+        transferred_in.no_answer_agents = vec!["1001".into()];
+        assert_eq!(transferred_in.dispatch_exclusions(), vec!["1001".to_string()]);
+    }
+}
+
+/// CDR trace contracts for the queue app's own timeline entries: connected /
+/// max-wait-timeout / overflow must carry the agent, the wait duration and
+/// the queue/skill-group attribution so the call-record detail page answers
+/// "who answered, how long did the caller wait, what happened" without ts
+/// arithmetic (see the "Offering call to agent X" entry these close).
+#[cfg(test)]
+mod queue_trace_tests {
+    use super::*;
+
+    fn app_with_queue(name: &str) -> QueueApp {
+        QueueApp::new(
+            QueuePlan::default(),
+            QueueConfig {
+                name: name.into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn connected_trace_carries_agent_attempt_and_wait_duration() {
+        let mut app = app_with_queue("support");
+        app.enqueued_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(42));
+
+        let offer = PendingAgentOffer {
+            uri: "sip:1001@pbx".into(),
+            leg_id: "1001-r1".into(),
+            agent_id: "1001".into(),
+            skill_group: None,
+            attempt: 2,
+        };
+        let ev = app.connected_trace_event("fallback", Some(&offer), std::time::Instant::now());
+        assert_eq!(ev.kind, crate::call_errors::TraceKind::Queue);
+        assert_eq!(ev.message, "Agent 1001 connected");
+        assert_eq!(ev.severity, Some(crate::call_errors::ErrSeverity::Info));
+        let ms = ev
+            .duration_ms
+            .expect("connected trace must carry the enqueue→connect duration");
+        assert!(
+            (41_000..=43_000).contains(&ms),
+            "duration_ms should be ≈42s, got {ms}"
+        );
+        let detail = ev.detail.expect("connected trace should carry detail");
+        assert_eq!(detail["agent_id"].as_str(), Some("1001"));
+        assert_eq!(detail["attempt"].as_u64(), Some(2));
+        assert_eq!(detail["leg_id"].as_str(), Some("1001-r1"));
+        assert_eq!(detail["queue_name"].as_str(), Some("support"));
+        assert_eq!(detail["wait_secs"].as_u64(), Some(42));
+        // No skill group on the offer → the key stays absent, mirroring the
+        // offering entry's detail contract.
+        assert!(detail.get("skill_group").is_none());
+    }
+
+    #[test]
+    fn connected_trace_without_enqueue_time_has_no_wait_fields() {
+        let app = app_with_queue("support");
+        let ev = app.connected_trace_event("1002", None, std::time::Instant::now());
+        assert!(
+            ev.duration_ms.is_none(),
+            "no enqueue clock → no fabricated duration"
+        );
+        let detail = ev.detail.expect("detail");
+        assert!(detail.get("wait_secs").is_none());
+    }
+
+    #[test]
+    fn skill_group_queue_connected_trace_names_the_group() {
+        let app = QueueApp::new(
+            QueuePlan::default(),
+            QueueConfig {
+                name: "support".into(),
+                skill_group: Some("sg-9".into()),
+                ..Default::default()
+            },
+        );
+        let offer = PendingAgentOffer {
+            uri: "sip:1001@pbx".into(),
+            leg_id: "1001-r1".into(),
+            agent_id: "1001".into(),
+            skill_group: Some("sg-9".into()),
+            attempt: 1,
+        };
+        let ev = app.connected_trace_event("1001", Some(&offer), std::time::Instant::now());
+        let detail = ev.detail.expect("detail");
+        assert_eq!(detail["skill_group"].as_str(), Some("sg-9"));
+    }
+
+    #[test]
+    fn max_wait_trace_is_warn_and_carries_wait() {
+        let mut app = app_with_queue("support");
+        app.enqueued_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(90));
+
+        let ev = app.max_wait_trace_event(std::time::Instant::now());
+        assert_eq!(ev.kind, crate::call_errors::TraceKind::Queue);
+        assert_eq!(ev.message, "Queue wait timed out");
+        assert_eq!(ev.severity, Some(crate::call_errors::ErrSeverity::Warn));
+        assert!(ev.duration_ms.is_some(), "max wait trace carries duration");
+        let detail = ev.detail.expect("detail");
+        assert_eq!(detail["wait_secs"].as_u64(), Some(90));
+        assert_eq!(detail["queue_name"].as_str(), Some("support"));
+    }
+
+    #[test]
+    fn overflow_trace_names_target_group_mode_and_threshold() {
+        let app = app_with_queue("support");
+        let ev = app.overflow_trace_event(
+            "billing",
+            &EscalationMode::Sequential,
+            30,
+            Duration::from_secs(31),
+        );
+        assert_eq!(ev.kind, crate::call_errors::TraceKind::Queue);
+        assert_eq!(ev.message, "Overflowed to skill group 'billing'");
+        assert_eq!(ev.severity, Some(crate::call_errors::ErrSeverity::Info));
+        let detail = ev.detail.expect("detail");
+        assert_eq!(detail["skill_group"].as_str(), Some("billing"));
+        assert_eq!(detail["mode"].as_str(), Some("Sequential"));
+        assert_eq!(detail["threshold_secs"].as_u64(), Some(30));
+        assert_eq!(detail["wait_secs"].as_u64(), Some(31));
+        assert_eq!(detail["queue_name"].as_str(), Some("support"));
     }
 }

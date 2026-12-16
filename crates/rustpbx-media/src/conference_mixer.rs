@@ -1,5 +1,6 @@
 //! Conference mixer with one task owning all participants and audio queues.
 
+use crate::spawn_inherited;
 use crate::LegId;
 use crate::mixer::AudioMixer;
 use anyhow::{Result, anyhow};
@@ -8,16 +9,25 @@ use parking_lot::Mutex as ParkMutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{StreamExt, StreamMap, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub use crate::AudioFrame;
 
 /// Frames held per participant before the oldest is dropped. Bounds the extra
 /// latency a transport burst can add (5 x 20 ms at the room rate).
 const INPUT_BUFFER_FRAMES: usize = 5;
+
+/// Mixed-audio output channel depth per participant. The forward loop
+/// (conference_media_bridge) drains this into the leg egress; if that path
+/// stalls (runtime stall, slow encode), a deep queue would replay stale
+/// audio as sustained seconds-long delay (observed 2026-11-23: merged-call
+/// delay grew to seconds after repeated egress pacing stalls). Cap to 3
+/// frames (60ms): a stall becomes a brief skip, never accumulated lag.
+const MIXED_OUT_FRAMES: usize = 3;
 
 /// One participant frame placed on the room timeline. `timestamp` is the
 /// frame's first sample, counted in samples at the room rate — not an RTP
@@ -138,7 +148,7 @@ impl ConferenceAudioMixer {
             return;
         }
         let Some(commands) = self.command_rx.lock().take() else { return; };
-        *task = Some(tokio::spawn(Self::mixing_loop(
+        *task = Some(spawn_inherited(Self::mixing_loop(
             self.conf_id.clone(), commands, self.cancel_token.clone(),
             self.frame_size, self.sample_rate, self.participant_count.clone(),
             self.counters.clone(),
@@ -163,7 +173,7 @@ impl ConferenceAudioMixer {
         _codec: CodecType,
     ) -> Result<(mpsc::Sender<AudioFrame>, mpsc::Receiver<AudioFrame>)> {
         let (input_tx, input_rx) = mpsc::channel(INPUT_BUFFER_FRAMES);
-        let (output_tx, output_rx) = mpsc::channel(100);
+        let (output_tx, output_rx) = mpsc::channel(MIXED_OUT_FRAMES);
         self.send_command(MixerCommand::Add { leg_id, input_rx, output_tx }).await?;
         Ok((input_tx, output_rx))
     }
@@ -212,12 +222,19 @@ impl ConferenceAudioMixer {
         let mut participants: Vec<ConferenceParticipantAudio> = Vec::new();
         let mut inputs = StreamMap::new();
         let mut route_gains: HashMap<(LegId, LegId), f32> = HashMap::new();
+        // Rate-limit state for mixed-output drop warnings (see try_send below);
+        // maps leg -> (window start, drops since last report): drops arrive at
+        // most one per mix tick, so only the accumulated count can size the
+        // audible loss.
+        let mut drop_stats: HashMap<LegId, (std::time::Instant, u64)> = HashMap::new();
         let period = tokio::time::Duration::from_millis(
             ((frame_size as u64 * 1000) / sample_rate as u64).max(1),
         );
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut started = false;
+        // Forensics probe counter (see the mix-probe block below).
+        let mut mix_probe_ticks: u64 = 0;
         // Room timeline, in samples at `sample_rate`. Anchored lazily at the
         // earliest queued audio so a late joiner's own timestamp base never
         // adds artificial leading silence.
@@ -351,6 +368,46 @@ impl ConferenceAudioMixer {
                         primed = true;
                     }
 
+                    // Forensics (2026-12-06: a member received a silent mix
+                    // while another member heard the broadcast in the same
+                    // room): sample the per-output contributions while any
+                    // input contributes, rate-limited to every ~2 s.
+                    if let Some(pb_index) = participants.iter().position(|p| {
+                        p.leg_id.as_str().contains("-playback-")
+                    }) {
+                        mix_probe_ticks += 1;
+                        if frames.get(pb_index).is_some_and(Option::is_some)
+                            && mix_probe_ticks.is_multiple_of(100)
+                        {
+                            let snapshot: Vec<String> = participants
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| {
+                                    let contribs: Vec<String> = participants
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(j, _)| *j != i)
+                                        .filter(|(j, _)| frames[*j].is_some())
+                                        .map(|(j, _)| {
+                                            if j == pb_index { "PB".to_string() } else { "leg".to_string() }
+                                        })
+                                        .collect();
+                                    let deque = p.input.len();
+                                    format!(
+                                        "{}[{}]: {:?} (deque {deque})",
+                                        p.leg_id.as_str().rsplit('-').next().unwrap_or("?"),
+                                        i,
+                                        contribs
+                                    )
+                                })
+                                .collect();
+                            debug!(
+                                tick = mix_probe_ticks,
+                                "mix probe: {}", snapshot.join(" | ")
+                            );
+                        }
+                    }
+
                     for (output_index, output) in participants.iter().enumerate() {
                         let mut input_frames = Vec::new();
                         let mut gains = Vec::new();
@@ -389,8 +446,46 @@ impl ConferenceAudioMixer {
                         }
                         let mut frame = AudioFrame::new(mixed, sample_rate);
                         frame.timestamp = clock;
+                        // try_send: when the participant's drain path is
+                        // stalled, drop the NEWEST frame — the queue keeps
+                        // a bounded 3-frame window so latency never
+                        // accumulates (content skips forward instead).
                         if output.output_tx.try_send(frame).is_err() {
                             counters.output_overflow_frames.fetch_add(1, Ordering::Relaxed);
+                            // Grade the drop: a shed big enough to hear
+                            // (>= ~250ms of content in the window) warns;
+                            // routine small drops under CPU throttling stay
+                            // at debug. Drops arrive at most one per mix
+                            // tick, so the accumulated count sizes the loss.
+                            let now = std::time::Instant::now();
+                            let entry = drop_stats.entry(output.leg_id.clone()).or_insert((
+                                now,
+                                0u64,
+                            ));
+                            if now - entry.0 >= Duration::from_secs(5) {
+                                *entry = (now, 0);
+                            }
+                            entry.1 += 1;
+                            let dropped_ms = entry.1 * (frame_size as u64) * 1000
+                                / sample_rate as u64;
+                            let warn_worthy = dropped_ms >= 250;
+                            if warn_worthy {
+                                warn!(
+                                    leg = %output.leg_id,
+                                    dropped_frames = entry.1,
+                                    dropped_ms,
+                                    "conference mixed-output backlog dropped \
+                                     (drain path stalled — skip, not lag)"
+                                );
+                            } else {
+                                debug!(
+                                    leg = %output.leg_id,
+                                    dropped_frames = entry.1,
+                                    dropped_ms,
+                                    "conference mixed-output frame dropped \
+                                     (routine under CPU throttling)"
+                                );
+                            }
                         }
                     }
 
@@ -400,8 +495,7 @@ impl ConferenceAudioMixer {
                     if let Some((leg_id, frame)) = frame {
                         if let Some(participant) = participants.iter_mut().find(|p| p.leg_id == leg_id) {
                             if !participant.muted {
-                                let room_clock = mix_clock.unwrap_or(0);
-                                participant.queue(frame, room_clock, sample_rate, &counters);
+                                participant.queue(frame, mix_clock, sample_rate, &counters);
                             }
                         }
                     }
@@ -440,13 +534,14 @@ impl ConferenceParticipantAudio {
     fn queue(
         &mut self,
         frame: AudioFrame,
-        room_clock: u64,
+        room_clock: Option<u64>,
         room_rate: u32,
         counters: &MixerCounters,
     ) {
         if frame.samples.is_empty() {
             return;
         }
+        let clock0 = room_clock.unwrap_or(0);
 
         // Duration on the room timeline, derived from the producer's own rate:
         // a 20 ms PCMU frame (160 @ 8 kHz) is 320 samples in a 16 kHz room.
@@ -459,7 +554,7 @@ impl ConferenceParticipantAudio {
         }
         .max(1);
 
-        let timestamp = if frame.timestamp != 0 {
+        let mut timestamp = if frame.timestamp != 0 {
             match self.timestamp_offset {
                 Some(offset) => {
                     let mapped = frame.timestamp.wrapping_add(offset);
@@ -468,11 +563,11 @@ impl ConferenceParticipantAudio {
                     // permanently behind the room clock and be dropped as
                     // late forever. Re-anchor once, at the current position.
                     let reanchor_threshold = (room_rate as i64 * 500) / 1000;
-                    let delta = mapped.wrapping_sub(room_clock) as i64;
+                    let delta = mapped.wrapping_sub(clock0) as i64;
                     if delta < -reanchor_threshold {
                         counters.producer_reanchors.fetch_add(1, Ordering::Relaxed);
-                        self.timestamp_offset = Some(room_clock.wrapping_sub(frame.timestamp));
-                        room_clock
+                        self.timestamp_offset = Some(clock0.wrapping_sub(frame.timestamp));
+                        clock0
                     } else {
                         mapped
                     }
@@ -483,7 +578,7 @@ impl ConferenceParticipantAudio {
                     // own timeline starts at zero). `next_synthetic_ts` keeps
                     // a burst of stamped frames ordered even before the first
                     // mixing tick has anchored the room clock.
-                    let anchor = room_clock.max(self.next_synthetic_ts);
+                    let anchor = clock0.max(self.next_synthetic_ts);
                     self.timestamp_offset = Some(anchor.wrapping_sub(frame.timestamp));
                     anchor
                 }
@@ -491,7 +586,7 @@ impl ConferenceParticipantAudio {
         } else {
             // Legacy/unstamped producer: continue its last synthetic position,
             // but never replay audio older than the room clock.
-            self.next_synthetic_ts.max(room_clock)
+            self.next_synthetic_ts.max(clock0)
         };
         self.next_synthetic_ts = timestamp.saturating_add(duration);
 
@@ -500,9 +595,26 @@ impl ConferenceParticipantAudio {
         // now for bounded latency; dropping the newest instead would defer
         // the hole and keep the queue full (latency would stay pinned at the
         // cap while audio keeps arriving).
+        //
+        // A FULL queue while the room clock is running means the producer's
+        // mapped timeline runs AHEAD of the room clock (join burst,
+        // scheduler drift, slow tick processing): drop-oldest alone would
+        // then discard every frame just before the clock reaches it — the
+        // member stays permanently out of the mix while its deque rolls
+        // forward at capacity. Jump the producer to live audio instead
+        // (same contract as the tick's behind-500ms re-anchor and the
+        // ingress stall's jump-to-live). Before the clock exists the room
+        // anchors at the earliest queued frame, so no jump is needed.
         if self.input.len() >= INPUT_BUFFER_FRAMES {
             self.input.pop_front();
             counters.overflow_frames.fetch_add(1, Ordering::Relaxed);
+            if let Some(live) = room_clock {
+                if frame.timestamp != 0 {
+                    self.timestamp_offset = Some(live.wrapping_sub(frame.timestamp));
+                }
+                self.next_synthetic_ts = live.saturating_add(duration);
+                timestamp = live;
+            }
         }
         self.input.push_back(QueuedFrame {
             timestamp,
@@ -836,10 +948,14 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().samples[0], 222);
 
         // Run the room clock well past the producer's (now stale) timeline,
-        // then deliver a frame that maps ~600 ms behind it.
+        // draining the bounded output window as the idle ticks emit silence —
+        // the output channel is capped (MIXED_OUT_FRAMES) and the drain path
+        // (the consumer here) must keep up, exactly as the live egress task
+        // does; a full window legally drops the newest frame.
         for _ in 0..31 {
             advance(Duration::from_millis(20)).await;
             tokio::task::yield_now().await;
+            while rx.try_recv().is_ok() {}
         }
         let mut stale = AudioFrame::new(vec![333i16; 320], 16_000);
         stale.timestamp = 1000;
@@ -850,8 +966,9 @@ mod tests {
         advance(Duration::from_millis(20)).await;
         tokio::task::yield_now().await;
 
-        // The idle ticks queued silence frames; drain until the re-anchored
-        // frame shows up (bounded so a regression fails instead of hanging).
+        // The re-anchored frame is mixed on this tick; drain across a few
+        // ticks (bounded so a regression fails instead of hanging) — each
+        // tick may still emit one silence frame ahead of it in the window.
         let mut reanchored = None;
         for _ in 0..64 {
             match rx.try_recv() {
@@ -859,8 +976,15 @@ mod tests {
                     reanchored = Some(frame);
                     break;
                 }
-                Ok(_) => continue,
-                Err(_) => break,
+                Ok(_) => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Err(_) => {
+                    // Window empty: nudge one more mix tick, then retry.
+                    advance(Duration::from_millis(20)).await;
+                    tokio::task::yield_now().await;
+                }
             }
         }
         let frame = reanchored.expect("re-anchored frame must play");

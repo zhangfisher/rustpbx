@@ -1,6 +1,6 @@
 [package]
 name = "rustpbx-models"
-version = "0.5.2-rc"
+version = "0.5.2"
 edition = "2024"
 description = "RustPBX component: models"
 license = "MIT"
@@ -10,7 +10,7 @@ repository = "https://github.com/restsend/rustpbx"
 anyhow = "1"
 async-trait = "0.1.88"
 chrono = { version = "0.4", features = ["serde"] }
-rsipstack = "0.8.8"
+rsipstack = "0.8.12"
 sea-orm = { version = "2", features = [
     "runtime-tokio-rustls",
     "sqlx-sqlite",

@@ -12,21 +12,18 @@ use crate::proxy::proxy_call::sip_session::util::format_duration_ms;
 // ===================================================================
 
 impl SipSession {
-    /// Effective `[recording.video]` options for this call: per-call
-    /// (dialplan) policy first, then the server-wide policy.
+    /// Effective recording policy for this call: global `[recording]` policy
+    /// merged with any higher-priority `dialplan.recording_policy` overrides
+    /// (`config -> trunk -> dialplan`).
     pub(crate) fn resolved_recording_policy(&self) -> Option<crate::config::RecordingPolicy> {
-        self.context
-            .dialplan
-            .recording_policy
-            .clone()
-            .or_else(|| {
-                self.server
-                    .recording_policy
-                    .load()
-                    .as_ref()
-                    .as_ref()
-                    .cloned()
-            })
+        let server_guard = self.server.recording_policy.load();
+        let server_policy = server_guard.as_ref().as_ref();
+        match (server_policy, self.context.dialplan.recording_policy.as_ref()) {
+            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
+            (None, Some(overrides)) => Some(overrides.clone()),
+            (Some(base), None) => Some(base.clone()),
+            (None, None) => None,
+        }
     }
 
     /// Video recording configuration for this call, when possible:
@@ -50,8 +47,9 @@ impl SipSession {
 
     /// Install a file recording for `path`: the WAV backend (existing
     /// behaviour), optionally composed with the per-leg MP4 video recorder
-    /// when video recording applies. Both live in the SAME recording task;
-    /// the video tap gate opens only after the backend initialized.
+    /// when video recording applies. When `wait_for_init` is `false`
+    /// (auto-start), installation is fire-and-forget so SIP call setup never
+    /// waits on disk I/O.
     pub(crate) async fn install_file_recording(
         &mut self,
         path: String,
@@ -60,24 +58,25 @@ impl SipSession {
         mono_caller_only: bool,
         max_duration: Option<Duration>,
         policy: Option<&crate::config::RecordingPolicy>,
+        wait_for_init: bool,
     ) -> Result<()> {
+        // Parent directory creation is handled lazily on NotFound inside CodecWavWriter::create.
         let video = self.video_recording_config(&profile, policy);
-        match video {
-            None => {
-                self.media
-                    .recording
-                    .start_recording(profile, self.recorder_option(path), channels, mono_caller_only, max_duration)
-                    .await
-            }
+        let recorder: Box<dyn crate::media::media_recorder::MediaRecorder> = match video {
+            None => Box::new(crate::media::media_recorder::FileRecorder::new(
+                self.recorder_option(path),
+                profile,
+                channels,
+                mono_caller_only,
+            )),
             Some(_) => {
                 let base_path = std::path::Path::new(&path)
                     .with_extension("")
                     .display()
                     .to_string();
-                let option = self.recorder_option(path);
                 let wav = Box::new(crate::media::media_recorder::FileRecorder::new(
-                    option,
-                    profile.clone(),
+                    self.recorder_option(path),
+                    profile,
                     channels,
                     mono_caller_only,
                 ));
@@ -87,18 +86,19 @@ impl SipSession {
                         warn_on_unsupported_codec: true,
                     },
                 ));
-                let composite =
-                    crate::media::video_recorder::CompositeMediaRecorder::new(vec![wav, mp4]);
-                self.media
-                    .recording
-                    .set_recorder(Box::new(composite), max_duration)
-                    .await?;
                 debug!(
                     session_id = %self.id,
                     "[recording.video] enabled: per-leg MP4 recorder composed with WAV"
                 );
-                Ok(())
+                Box::new(crate::media::video_recorder::CompositeMediaRecorder::new(
+                    vec![wav, mp4],
+                ))
             }
+        };
+        if wait_for_init {
+            self.media.recording.set_recorder(recorder, max_duration).await
+        } else {
+            self.media.recording.set_recorder_detached(recorder, max_duration)
         }
     }
 
@@ -292,6 +292,7 @@ impl SipSession {
                 false,
                 None,
                 policy.as_ref(),
+                false,
             )
             .await?;
             if policy.as_ref().and_then(|p| p.video.as_ref()).is_some_and(|v| v.h264_enabled()) {
@@ -306,6 +307,15 @@ impl SipSession {
                 source: crate::callrecord::RecordingSource::Full,
                 segment_id: "full".to_string(),
                 seq: 1,
+                metadata: self
+                    .extensions
+                    .read()
+                    .get::<std::collections::HashMap<String, String>>()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::Value::String(v)))
+                    .collect(),
                 label: "full".to_string(),
                 started_at: chrono::Utc::now(),
                 notify_app: false,
@@ -406,6 +416,19 @@ impl SipSession {
             .unwrap_or_else(|| "recordings".to_string())
     }
 
+    /// Output directory for new auto-generated recording segments:
+    /// `{root}/{YYYYMMDD}` (`daily`, default) or `{root}/{YYYYMMDD}/{HH}`
+    /// (`hourly`), derived from the call's start time and the unified merged
+    /// recording policy (`config -> trunk -> dialplan`).
+    pub(crate) fn recording_output_dir(&self) -> String {
+        let at = chrono::DateTime::parse_from_rfc3339(&self.context.created_at)
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        self.resolved_recording_policy()
+            .map(|p| p.recording_output_dir(at).to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.recording_root_dir())
+    }
+
     /// Resolve the file-name label for a recording segment: explicit
     /// `config.label` → resolved/known agent id → ivr name (session
     /// extensions) → `segment_type`. Extensions are populated by the routing
@@ -448,6 +471,10 @@ impl SipSession {
             let _ = std::fs::remove_file(crate::callrecord::upload_failed_marker_path(path));
             return None;
         }
+        let segment_metadata = active
+            .as_ref()
+            .map(|active| active.metadata.clone())
+            .unwrap_or_default();
         let (segment_type, segment_id, seq, label, started_at, unique_id, notify_app) =
             if let Some(active) = active {
                 (
@@ -483,6 +510,7 @@ impl SipSession {
                 duration_secs: result.duration_secs,
                 unique_id: unique_id.clone(),
                 media_kind: None,
+                metadata: segment_metadata,
             });
         Some((notify_app, unique_id))
     }
@@ -659,39 +687,12 @@ impl SipSession {
         unreachable!("recording stop attempt budget is positive")
     }
 
-    /// Address advertised for a finished local recording in RWI events. The
-    /// CDR pipeline archives pipeline-generated WAVs into
-    /// `{root}/{YYYYMMDD}[/{HH}]/` right after teardown (before the CDR row
-    /// is persisted), so events must carry the final archived location.
-    /// Mirrors `RecordingUploadHook::archive_local_artifacts`: same root and
-    /// daily/hourly layout, date from the call start time; custom paths
-    /// outside the root stay untouched. Falls back to the original path when
-    /// no policy is active, the media type never archives (`http`/`sipflow`),
-    /// or the start time is unknown — the renamer also leaves the file in
-    /// place in every fallback, so the address stays valid.
+    /// Address advertised for a finished local recording in RWI events.
+    /// Auto-generated recordings are written directly into
+    /// `{root}/{YYYYMMDD}[/{HH}]/` (for `Local`/`S3`) and explicit paths are
+    /// never renamed after the call, so the recorded path is already final.
     pub(crate) fn predicted_recording_event_path(&self, path: &str) -> String {
-        let policy_guard = self.server.recording_policy.load();
-        let Some(policy) = policy_guard.as_ref() else {
-            return path.to_string();
-        };
-        match policy.effective_recording_type() {
-            crate::config::RecordingType::Local | crate::config::RecordingType::S3 => {}
-            crate::config::RecordingType::Http | crate::config::RecordingType::Sipflow => {
-                return path.to_string();
-            }
-        }
-        let Ok(start) = chrono::DateTime::parse_from_rfc3339(&self.context.created_at)
-            .map(|t| t.with_timezone(&chrono::Utc))
-        else {
-            return path.to_string();
-        };
-        let subdir = crate::callrecord::RecordingSubdir::parse(policy.subdir.as_deref());
-        crate::callrecord::predicted_archive_path(
-            &policy.recorder_path(),
-            Path::new(path),
-            subdir,
-            start,
-        )
+        path.to_string()
     }
 
     /// Stop the active recorder and publish the completed segment (CDR +
@@ -818,6 +819,7 @@ impl SipSession {
                             duration_secs: extra.duration_secs,
                             unique_id: Some(unique_id),
                             media_kind: Some("video".to_string()),
+                            metadata: parent.metadata.clone(),
                         },
                     );
                 }
@@ -996,13 +998,60 @@ impl SipSession {
             .add_event(leg_id.to_string(), event_type, peer_leg_id, details);
     }
 
+    /// Carrier codec passthrough detector: `Some(detail)` when an answered
+    /// leg's media arrived with a payload type outside the negotiated
+    /// audio/DTMF set (e.g. VOS3000 answering PCMU, then passing G.729
+    /// through as dynamic PT 102 after connect). The relay forwards such
+    /// packets unchanged; the peer and the recorder cannot decode them,
+    /// so the seat hears nothing and the recording's far side is empty.
+    pub(crate) fn pt_mismatch_detail(&self) -> Option<String> {
+        const PT_MISMATCH_MIN_PACKETS: u64 = 25;
+        let mut out = Vec::new();
+        for (side, id) in [("A", LegId::from("caller")), ("B", self.resolve_transfer_leg())] {
+            let Some(peer) = self.media_leg(&id) else {
+                continue;
+            };
+            let report = peer.quality_report(side);
+            if report.unknown_pt_packets.unwrap_or(0) >= PT_MISMATCH_MIN_PACKETS {
+                out.push(format!(
+                    "{} (pt {}, {} packets)",
+                    report.side,
+                    report.unknown_pt.unwrap_or(0),
+                    report.unknown_pt_packets.unwrap_or(0)
+                ));
+            }
+        }
+        (!out.is_empty()).then(|| out.join("; "))
+    }
+
     pub fn record_snapshot(&self) -> CallSessionRecordSnapshot {
         // Merge agent + routing data into a JSON map so the reporter picks it up.
         // Agent info was written into session extensions by CcCallSessionHook
         // (as a HashMap<String, String>). Routing metadata comes from the
         // dialplan extensions (also HashMap<String, String>). Values are JSON
         // so structured entries (e.g. the `trace` array) persist cleanly.
-        let extensions = self.context.dialplan.extensions.clone();
+        let mut extensions = self.context.dialplan.extensions.clone();
+        // One writer per `call_id` row (see `callrecord::CdrRowOwner`): the
+        // session that minted the id writes it; a REFER-Replaces successor
+        // inherited the id yet carries the transferred call's one record, so
+        // it keeps writing. A split peer delivery mints a distinct control
+        // id - its CDR row is keyed by that id, so it writes it even though
+        // the dispatcher still owns the CC statistics. Every other adopted
+        // leg leaves the row to its minter and only updates it later with its
+        // own fragments.
+        let transferred_identity = self
+            .extensions
+            .read()
+            .get::<crate::call::TransferredRecordIdentity>()
+            .cloned();
+        let split_delivery = self
+            .extensions
+            .read()
+            .get::<crate::proxy::proxy_call::session_hooks::PeerDispatchSessionId>()
+            .is_some();
+        extensions.insert(crate::callrecord::CdrRowOwner(
+            self.owns_statistics || transferred_identity.is_some() || split_delivery,
+        ));
         // Per-leg media counters, captured once: they feed both the CDR
         // `media_quality` metadata and the answered-but-silent-leg detection
         // below. Empty when no bridge legs exist.
@@ -1153,6 +1202,27 @@ impl SipSession {
                     serde_json::Value::String(detail.to_string()),
                 );
             }
+            // Carrier codec passthrough: a connected leg's media arrived
+            // with a payload type outside the negotiated audio/DTMF set
+            // (VOS3000 answering PCMU, then passing G.729 through as
+            // dynamic PT 102 after connect). The relay forwards such
+            // packets unchanged; the peer and the recorder cannot decode
+            // them, so the far side of the recording stays empty while the
+            // wire looks healthy. Detection only — annotates the CDR;
+            // the trace entry is recorded by the hangup paths (which hold
+            // &mut self) via `pt_mismatch_detail`.
+            if self.meta.answer_time.is_some() {
+                if let Some(detail) = self.pt_mismatch_detail() {
+                    meta.insert(
+                        "ptMismatchLegs".to_string(),
+                        serde_json::Value::String(detail.clone()),
+                    );
+                    meta.insert(
+                        "pt_mismatch_detail".to_string(),
+                        serde_json::Value::String(detail),
+                    );
+                }
+            }
             if let Some(ref app) = self.meta.app_name {
                 meta.insert(
                     "app_name".to_string(),
@@ -1273,16 +1343,22 @@ impl SipSession {
                 meta.insert("transferred".to_string(), serde_json::Value::Bool(true));
             }
             // Who hung up + the normalized hangup reason, so the CC call-history
-            // UI can display and filter by them.
+            // UI can display and filter by them. `hangup_by` goes through the
+            // same FIRST-BYE leg-role normalization as the RWI `call_hangup`
+            // and `cc_calls` surfaces — the raw `initiator()` mapping alone
+            // mislabels an outbound customer hangup as "agent".
             match self.meta.hangup_reason.as_ref() {
                 Some(reason) => {
                     meta.insert(
                         "hangup_reason".to_string(),
                         serde_json::Value::String(reason.to_string()),
                     );
+                    let hangup_by = self
+                        .session_hangup_by()
+                        .unwrap_or_else(|| "unknown".to_string());
                     meta.insert(
                         "hangup_by".to_string(),
-                        serde_json::Value::String(reason.initiator().to_string()),
+                        serde_json::Value::String(hangup_by),
                     );
                 }
                 None => {
@@ -1295,6 +1371,12 @@ impl SipSession {
                         serde_json::Value::String("unknown".to_string()),
                     );
                 }
+            }
+            if let Some(parent) = self.meta.consult_parent_session_id.as_ref() {
+                meta.insert(
+                    "consult_parent_session_id".to_string(),
+                    serde_json::Value::String(parent.clone()),
+                );
             }
             // Session user data (set via REST `PUT .../userdata` or the RWI
             // `call.set_userdata` command) rides into the CDR under a
@@ -1321,7 +1403,11 @@ impl SipSession {
             answer_time: self.meta.answer_time,
             hangup_time: self.meta.hangup_time,
             last_error: self.meta.last_error.clone(),
-            root_session_id: self.meta.root_session_id.clone(),
+            root_session_id: self
+                .meta
+                .consult_parent_session_id
+                .clone()
+                .or_else(|| self.meta.root_session_id.clone()),
             invite_final_status: self.meta.invite_final_status,
             hangup_reason: self.meta.hangup_reason.clone(),
             hangup_messages: self.recorded_hangup_messages(),
@@ -1353,21 +1439,33 @@ impl SipSession {
             .collect()
     }
 
-    /// Bridged audio is already in the caller's negotiated format. Disable
-    /// every other tap, including the previously selected transfer peer.
+    /// Capture bridged audio at the caller tap — or at the retained room leg
+    /// after an attended handoff (the customer-side recording identity rides
+    /// the room participant). Disable all other taps, including the
+    /// previously selected transfer peer.
     pub(crate) fn restore_recording_routes(&self) {
+        use crate::media::media_recorder::CaptureChannel::{Callee, Caller};
+        let recorded_leg = self
+            .conference
+            .as_ref()
+            .filter(|_| self.transfer_partner.is_some())
+            .map(|room| room.leg_id.clone())
+            .unwrap_or_else(|| LegId::from("caller"));
         for (id, _) in self.legs.iter() {
-            if id.as_str() != "caller"
-                && let Some(leg) = self.media_leg(id)
-            {
-                leg.ingress_tap().set_capture_route(None, None);
+            if let Some(media) = self.media_leg(id) {
+                // The recorded leg captures the bridged audio on its OWN
+                // lanes (lane = leg identity: the caller leg's ingress is
+                // the caller channel, a callee-side retained leg's ingress
+                // is the callee channel); every other tap is disabled.
+                let route = if *id != recorded_leg {
+                    (None, None)
+                } else if id.as_str() == "caller" {
+                    (Some(Caller), Some(Callee))
+                } else {
+                    (Some(Callee), Some(Caller))
+                };
+                media.ingress_tap().set_capture_route(route.0, route.1);
             }
-        }
-        if let Some(caller) = self.media_leg(&LegId::from("caller")) {
-            caller.ingress_tap().set_capture_route(
-                Some(crate::media::media_recorder::CaptureChannel::Caller),
-                Some(crate::media::media_recorder::CaptureChannel::Callee),
-            );
         }
     }
 }

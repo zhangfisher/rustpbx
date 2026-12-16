@@ -83,6 +83,9 @@ pub struct HeartbeatStats {
 
 pub struct ActiveProxyCallRegistry {
     entries: DashMap<String, ActiveProxyCallEntry>,
+    /// Canonical ids reserved by an in-flight inbound trunk claim (before the
+    /// session registers): a second concurrent claim of the same id fails.
+    pending_ids: dashmap::DashSet<String>,
     handles: DashMap<String, SipSessionHandle>,
     // Lookup keys are either a full Dialog-ID or a plain Call-ID alias;
     // session ownership is indexed by bare SIP Call-ID (dialog tags not part of the key).
@@ -95,6 +98,18 @@ pub struct ActiveProxyCallRegistry {
     change_notify: Notify,
 }
 
+/// Reservation of a canonical id on the node, released on drop.
+pub(crate) struct PendingCallId {
+    registry: Arc<ActiveProxyCallRegistry>,
+    id: String,
+}
+
+impl Drop for PendingCallId {
+    fn drop(&mut self) {
+        self.registry.pending_ids.remove(&self.id);
+    }
+}
+
 impl Default for ActiveProxyCallRegistry {
     fn default() -> Self {
         Self::new()
@@ -105,6 +120,7 @@ impl ActiveProxyCallRegistry {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            pending_ids: dashmap::DashSet::new(),
             handles: DashMap::new(),
             handles_by_dialog: DashMap::new(),
             dialog_by_session: DashMap::new(),
@@ -112,6 +128,20 @@ impl ActiveProxyCallRegistry {
             heartbeats: DashMap::new(),
             change_notify: Notify::new(),
         }
+    }
+
+    /// Reserve `id` for an in-flight inbound claim: `None` when another
+    /// claim already holds it or a live session is registered under it. The
+    /// reservation lives as long as the returned guard.
+    pub(crate) fn claim_pending_id(self: &Arc<Self>, id: &str) -> Option<PendingCallId> {
+        if !self.pending_ids.insert(id.to_owned()) {
+            return None;
+        }
+        let claim = PendingCallId {
+            registry: self.clone(),
+            id: id.to_owned(),
+        };
+        (!self.entries.contains_key(id)).then_some(claim)
     }
 
     /// Record a main-loop heartbeat for `session_id`.
@@ -473,6 +503,28 @@ mod tests {
         handle
     }
 
+    /// An inbound trunk claim reserves its canonical id on the node: a
+    /// concurrent claim of the same id fails, a registered session blocks
+    /// the reservation, and dropping the guard releases it.
+    #[test]
+    fn pending_id_claim_is_exclusive_and_released_on_drop() {
+        let registry = Arc::new(ActiveProxyCallRegistry::new());
+        let first = registry.claim_pending_id("trunk-root").expect("first claim");
+        assert!(
+            registry.claim_pending_id("trunk-root").is_none(),
+            "a concurrent claim of the same id must fail"
+        );
+        drop(first);
+        let again = registry.claim_pending_id("trunk-root").expect("released on drop");
+        drop(again);
+
+        registry.upsert(make_entry("trunk-root"), make_handle("trunk-root"));
+        assert!(
+            registry.claim_pending_id("trunk-root").is_none(),
+            "a live session blocks the reservation"
+        );
+    }
+
     fn make_entry(session_id: &str) -> ActiveProxyCallEntry {
         ActiveProxyCallEntry {
             session_id: session_id.to_string(),
@@ -726,6 +778,57 @@ mod tests {
         assert_eq!(meta.queue_name.as_deref(), Some("Support"));
         registry.remove(session);
         assert!(registry.get_context_meta(session).is_none());
+    }
+
+    /// Dual-live same-id contract — the mechanism the G↔R multi-hop re-entry
+    /// rides (`session_id_live_reentry_adopt`, default ON): upsert overwrite
+    /// is latest-wins, teardown is instance-scoped. The OLD session finishing
+    /// first must NOT delete the NEWER session's registration out from under
+    /// it (the REFER-Replaces precedent documented on `remove_if_current`).
+    #[test]
+    fn dual_live_same_id_latest_wins_and_instance_scoped_teardown() {
+        let registry = ActiveProxyCallRegistry::new();
+        let root = "dual-live-root";
+
+        let old_handle = make_handle(root);
+        let new_handle = make_handle(root);
+        let old_instance = old_handle.instance_token();
+        let new_instance = new_handle.instance_token();
+        assert_ne!(
+            old_instance, new_instance,
+            "each session instance carries a distinct teardown token"
+        );
+
+        // The first (bridge) session registers the root id; the re-entering
+        // leg adopts the SAME id while it is still live.
+        registry.upsert(make_entry(root), old_handle);
+        registry.upsert(make_entry(root), new_handle.clone());
+
+        // Latest wins: by-id lookups resolve to the re-entering session.
+        assert_eq!(registry.count(), 1, "one key, newest entry wins");
+        let got = registry.get_handle(root).expect("newest entry must exist");
+        assert_eq!(
+            got.instance_token(),
+            new_instance,
+            "by-id lookups must resolve to the newest session during dual-live overlap"
+        );
+
+        // The OLD session finishing first must not delete the key out from
+        // under the newer session.
+        registry.remove_if_current(root, old_instance);
+        assert!(
+            registry.get(root).is_some(),
+            "old session teardown must spare the newer session's registration"
+        );
+        assert!(
+            registry.get_handle(root).is_some(),
+            "old session teardown must spare the newer session's handle"
+        );
+
+        // The NEWEST session's teardown removes the shared key.
+        registry.remove_if_current(root, new_instance);
+        assert!(registry.get(root).is_none());
+        assert!(registry.get_handle(root).is_none());
     }
 
     /// Rolling-handover eviction gate: a queued call must flip

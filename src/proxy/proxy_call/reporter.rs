@@ -159,7 +159,16 @@ impl CallReporter {
 
         // Helper to resolve call status (copied from proxy_call.rs logic)
         let status = if call_was_accepted {
-            "completed".to_string()
+            // The b2bua caller leg can be legitimately answered (immediate
+            // 200 or early-media tone) while the FAR-END INVITE failed —
+            // 0.5.1 semantics: a call that never reached its destination is
+            // not "completed". invite_final_status is locked at call setup
+            // (486/408/487...); a 2xx-or-absent value keeps the historical
+            // completed outcome.
+            match snapshot.invite_final_status {
+                Some(code) if code >= 400 => "failed".to_string(),
+                _ => "completed".to_string(),
+            }
         } else if snapshot.last_error.is_some() {
             "failed".to_string()
         } else {
@@ -386,26 +395,11 @@ impl CallReporter {
         }
 
         if let Some(ref sender) = self.call_record_sender {
-            // Bounded channel: drop new records (with a warn log) if the
-            // saver has fallen behind, instead of buffering indefinitely.
-            // `try_send` is sync, so the existing synchronous emit path is
-            // preserved. The enqueue instant rides in `extensions` for the
-            // manager's opt-in queueing-latency histogram.
-            record
-                .extensions
-                .insert(crate::callrecord::RecordEnqueuedAt(
-                    std::time::Instant::now(),
-                ));
-            match sender.try_send(record) {
-                Ok(()) => crate::metrics::cdr::enqueued(),
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    crate::metrics::cdr::dropped();
-                    tracing::warn!("call record channel full; dropping record to bound memory");
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    crate::metrics::cdr::dropped();
-                }
-            }
+            crate::callrecord::send_call_record(
+                sender,
+                self.server.callrecord_overflow.as_deref(),
+                record,
+            );
         }
     }
 }
@@ -447,7 +441,15 @@ fn collect_recording_artifacts(
             if size == 0 {
                 continue;
             }
-            let mut extra = HashMap::new();
+            // Segment-start snapshot first (agent attribution as it was when
+            // THIS segment started), then the fixed identity keys — the
+            // segment's own values win over the call-level metadata so a
+            // later stage's agent never rewrites an earlier segment.
+            let mut extra: HashMap<String, serde_json::Value> = seg
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             extra.insert(
                 "session_id".to_string(),
                 serde_json::Value::String(root_session.to_string()),
@@ -997,6 +999,7 @@ mod tests {
             ended_at: Some("t1".into()),
             duration_secs: 1.5,
             media_kind: None,
+            metadata: Default::default(),
         }];
 
         let (recorder, meta) = collect_recording_artifacts(&snapshot, "root-sess", false, None);
@@ -1049,6 +1052,7 @@ mod tests {
             ended_at: None,
             duration_secs: 2.0,
             media_kind: Some("video".into()),
+            metadata: Default::default(),
         }];
         let (recorder, meta) = collect_recording_artifacts(&snapshot, "root", false, None);
         assert_eq!(recorder.len(), 1);
@@ -1093,6 +1097,7 @@ mod tests {
             ended_at: None,
             duration_secs: 0.0,
             media_kind: None,
+            metadata: Default::default(),
         }];
         let (recorder, _) = collect_recording_artifacts(&snapshot, "root", false, None);
         assert!(recorder.is_empty());

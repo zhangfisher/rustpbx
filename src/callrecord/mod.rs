@@ -36,12 +36,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 pub mod database;
+pub mod overflow;
 pub mod recording_artifacts;
 pub mod recording_upload;
 pub mod sipflow;
 pub mod sipflow_remote_upload;
 pub mod sipflow_upload;
 pub mod storage;
+pub use overflow::{CallRecordOverflowHandler, LocalFileOverflowHandler, send_call_record};
 #[cfg(test)]
 mod tests;
 
@@ -194,6 +196,13 @@ pub struct CallRecord {
 }
 
 impl CallRecord {
+    /// Whether this record INSERTs its `call_id` row; see [`CdrRowOwner`].
+    pub fn owns_cdr_row(&self) -> bool {
+        self.extensions
+            .get::<CdrRowOwner>()
+            .map_or(true, |owner| owner.0)
+    }
+
     fn persistence_metadata(&self) -> HashMap<String, Value> {
         let mut metadata_map = self.details.metadata.clone().unwrap_or_default();
         // SQL timestamp columns can round to seconds; retain the call's original precision.
@@ -232,6 +241,51 @@ impl CallRecord {
 #[derive(Debug, Clone, Copy)]
 pub struct RecordEnqueuedAt(pub Instant);
 
+/// Built-in database row identity. The public call ID remains the one used by
+/// call control, capture and recording notifications.
+#[derive(Clone)]
+pub(crate) struct StoredCallRecordId(pub String);
+
+#[derive(Clone)]
+struct DatabaseSaveFailed;
+
+impl CallRecord {
+    pub(crate) fn stored_call_id(&self) -> &str {
+        self.extensions
+            .get::<StoredCallRecordId>()
+            .map_or(self.call_id.as_str(), |key| key.0.as_str())
+    }
+
+    pub(crate) fn database_writeback_id(&self) -> Option<&str> {
+        self.extensions
+            .get::<DatabaseSaveFailed>()
+            .is_none()
+            .then(|| self.stored_call_id())
+    }
+}
+
+/// Which session writes the `rustpbx_call_records` row of a logical call.
+///
+/// One row per `call_id`, written by exactly one session: the one that
+/// **minted** the id — the birth-stamped verdict that already governs
+/// `cc_calls` through `CallSessionContext::owns_statistics`. A session that
+/// adopted the id from a cluster peer carries its leg but must not INSERT the
+/// row; a REFER-Replaces successor inherited the id yet carries the one
+/// record of the transferred call, so it writes.
+///
+/// Why: at hangup the minting node and the adopting node upserted the same
+/// `call_id` within milliseconds of each other. On MySQL that deadlocked
+/// (1213) in roughly 5% of two-node calls and the server rolled back the
+/// minting node's statement — the snapshot of the whole logical call — so its
+/// CDR was lost. The adopter's own facts still land: its recording and
+/// signaling uploads run from the hooks around the save and UPDATE the
+/// minting node's row by `call_id`.
+///
+/// Absent = write (records built outside the session pipeline: console tools
+/// and direct [`database::persist_call_records`] callers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CdrRowOwner(pub bool);
+
 impl Clone for CallRecord {
     fn clone(&self) -> Self {
         Self {
@@ -250,9 +304,21 @@ impl Clone for CallRecord {
             sip_leg_roles: self.sip_leg_roles.clone(),
             leg_timeline: self.leg_timeline.clone(),
             details: self.details.clone(),
-            extensions: http::Extensions::new(), // extensions cannot be cloned
+            extensions: cloned_row_ownership(&self.extensions),
         }
     }
+}
+
+/// Extensions are runtime attachments and are not cloned, with one
+/// exception: which session writes the row is a fact about the record, and a
+/// copy that dropped it would count as an unmarked record and be written —
+/// bringing back the two-writer race [`CdrRowOwner`] exists to prevent.
+fn cloned_row_ownership(extensions: &http::Extensions) -> http::Extensions {
+    let mut cloned = http::Extensions::new();
+    if let Some(owner) = extensions.get::<CdrRowOwner>() {
+        cloned.insert(*owner);
+    }
+    cloned
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,10 +587,104 @@ pub const CALL_RECORD_CHANNEL_CAPACITY: usize = DEFAULT_CALL_RECORD_CHANNEL_CAPA
 pub type CallRecordSender = tokio::sync::mpsc::Sender<CallRecord>;
 pub type CallRecordReceiver = tokio::sync::mpsc::Receiver<CallRecord>;
 
+/// Attempts for one batch save: the first try plus two retries.
+const SAVE_MAX_ATTEMPTS: u32 = 3;
+/// Base delay between save attempts. Doubled per retry and jittered so
+/// writers that collided once spread out instead of lining up again.
+const SAVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+
+/// Save one batch, retrying the lock errors the database asks to retry.
+///
+/// A failed batch used to be dropped, which for `rustpbx_call_records` loses
+/// the CDR of every call in it. A deadlock (1213) or lock wait timeout
+/// (1205) means the statement never took effect — InnoDB rolled it back, or
+/// never ran it — so running the batch again cannot write a row twice.
+/// Anything else — and every non-database saver — still returns after the
+/// first attempt.
+async fn save_with_retry(
+    saver: &dyn CallRecordSaver,
+    records: &mut [CallRecord],
+) -> Result<Vec<String>> {
+    let mut attempt = 1;
+    loop {
+        match saver.save_batch(records).await {
+            Err(error) if attempt < SAVE_MAX_ATTEMPTS && is_retryable_save_error(&error) => {
+                warn!(
+                    attempt,
+                    max_attempts = SAVE_MAX_ATTEMPTS,
+                    batch_size = records.len(),
+                    error = %error,
+                    "CallRecordManager save hit a transient database lock error; retrying"
+                );
+                crate::metrics::cdr::save_retried();
+                tokio::time::sleep(retry_delay(attempt)).await;
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Exponential backoff from [`SAVE_RETRY_BASE_DELAY`], plus up to half of it
+/// again as jitter.
+fn retry_delay(attempt: u32) -> Duration {
+    let base = SAVE_RETRY_BASE_DELAY.saturating_mul(1 << (attempt - 1).min(5));
+    let jitter = rand::random::<u64>() % (base.as_millis() as u64 / 2 + 1);
+    base + Duration::from_millis(jitter)
+}
+
+/// Database errors that ask the caller to retry because a lock was lost to a
+/// concurrent writer: InnoDB deadlock (1213) and lock wait timeout (1205),
+/// PostgreSQL deadlock (40P01) and serialization failure (40001), SQLite
+/// busy/locked (result codes 5 and 6).
+///
+/// Walks the whole error chain because a saver may wrap the `sea_orm::DbErr`
+/// in context; an error with no database error in its chain is never retried.
+pub(crate) fn is_retryable_save_error(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr};
+    fn sqlx_error(db_error: &DbErr) -> Option<&sqlx::Error> {
+        match db_error {
+            DbErr::Conn(RuntimeErr::SqlxError(error))
+            | DbErr::Exec(RuntimeErr::SqlxError(error))
+            | DbErr::Query(RuntimeErr::SqlxError(error)) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<DbErr>())
+        .filter_map(sqlx_error)
+        .filter_map(|inner| inner.as_database_error())
+        .any(|database| {
+            if let Some(mysql) = database.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+                return matches!(mysql.number(), 1213 | 1205);
+            }
+            database.code().is_some_and(|code| is_retryable_lock_code(&code))
+        })
+}
+
+/// `code()` is the vendor's own error code: MySQL numbers (also checked
+/// through the typed error above), PostgreSQL SQLSTATEs and SQLite (extended)
+/// result codes.
+fn is_retryable_lock_code(code: &str) -> bool {
+    if matches!(code, "1213" | "1205" | "40P01" | "40001") {
+        return true;
+    }
+    // SQLite's extended result codes keep the primary code in the low byte.
+    code.parse::<i32>()
+        .is_ok_and(|code| matches!(code & 0xff, 5 | 6))
+}
+
 #[async_trait::async_trait]
 pub trait CallRecordSaver: Send + Sync {
     /// Persist a batch and return one storage path per input record, in order.
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>>;
+
+    /// Persist a batch that the saver may annotate in place (the built-in
+    /// database saver writes each record's stored row id back onto it).
+    async fn save_batch(&self, records: &mut [CallRecord]) -> Result<Vec<String>> {
+        self.save(records).await
+    }
 }
 
 pub fn default_cdr_file_name(record: &CallRecord) -> String {
@@ -537,6 +697,230 @@ pub fn default_transcript_file_name(record: &CallRecord) -> String {
 
 pub fn format_call_record(record: &CallRecord) -> Result<String> {
     Ok(serde_json::to_string(record)?)
+}
+
+/// Sensitive top-level keys of the serialized CDR JSON (camelCase: the
+/// flattened `CallDetails` contributes `fromNumber`/`toNumber`).
+const CDR_JSON_CIPHER_KEYS: &[&str] = &["caller", "callee", "fromNumber", "toNumber"];
+
+/// Collect the sensitive values of a parsed CDR JSON document: the simple
+/// keys, every string of the `rewrite` object, and the whole `metadata`
+/// object as one JSON blob. Metadata stays structured in the database row
+/// (SQL-level JSON merges depend on it) but is enveloped wholesale inside
+/// the file, which has no SQL consumers.
+async fn collect_record_json_values(
+    value: &serde_json::Value,
+    encode: bool,
+) -> Result<Vec<(String, String)>> {
+    let mut batch: Vec<(String, String)> = Vec::new();
+    for key in CDR_JSON_CIPHER_KEYS {
+        if let Some(serde_json::Value::String(text)) = value.get(*key) {
+            if !text.is_empty() {
+                batch.push(((*key).to_string(), text.clone()));
+            }
+        }
+    }
+    if let Some(serde_json::Value::Object(map)) = value.get("rewrite") {
+        for (key, item) in map {
+            if let serde_json::Value::String(text) = item {
+                if !text.is_empty() {
+                    batch.push((format!("rewrite.{key}"), text.clone()));
+                }
+            }
+        }
+    }
+    match value.get("metadata") {
+        // Encode direction: the whole object becomes one blob. Decode never
+        // touches plaintext objects (no reason to ship them anywhere).
+        Some(serde_json::Value::Object(_)) if encode => {
+            let blob = serde_json::to_string(value.get("metadata").expect("metadata"))?;
+            if !blob.is_empty() {
+                batch.push(("metadata".to_string(), blob));
+            }
+        }
+        // Decode direction: a previously enveloped blob comes back as string.
+        Some(serde_json::Value::String(text))
+            if rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr) =>
+        {
+            batch.push(("metadata".to_string(), text.clone()));
+        }
+        _ => {}
+    }
+    Ok(batch)
+}
+
+/// Apply a batched cipher result back onto the parsed CDR JSON document.
+async fn apply_record_json_values(
+    value: &mut serde_json::Value,
+    batch: &[&(String, String)],
+    settled: Vec<String>,
+    encode: bool,
+) {
+    for ((path, _), applied) in batch.iter().zip(settled) {
+        let slot = if let Some(rest) = path.strip_prefix("rewrite.") {
+            value
+                .get_mut("rewrite")
+                .and_then(|rewrite| rewrite.get_mut(rest))
+        } else {
+            value.get_mut(path.as_str())
+        };
+        // Bind the slot as &mut Value (guards on the kind): matching
+        // `Value::String(slot)` would borrow a String and silently infer the
+        // wrong target type for the metadata blob deserialization.
+        match (path.as_str(), slot) {
+            ("metadata", Some(slot)) if encode && slot.is_object() => {
+                // The blob round-trips as a single envelope string.
+                *slot = serde_json::Value::String(applied);
+            }
+            ("metadata", Some(slot)) if !encode && slot.is_string() => {
+                // Reverse direction: envelope string back into a JSON object.
+                match serde_json::from_str::<serde_json::Value>(&applied) {
+                    Ok(parsed) => *slot = parsed,
+                    Err(_) => tracing::warn!("cipher returned a non-object metadata blob"),
+                }
+            }
+            (_, Some(slot)) if slot.is_string() => *slot = serde_json::Value::String(applied),
+            _ => tracing::warn!(path, "cipher result skipped: document shape changed"),
+        }
+    }
+}
+
+async fn transform_record_json_values(
+    value: &mut serde_json::Value,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+    encode: bool,
+) -> Result<()> {
+    let batch = collect_record_json_values(value, encode).await?;
+    if batch.is_empty() {
+        return Ok(());
+    }
+    if encode {
+        // Only values that do not already carry this scope's envelope enter
+        // the cipher (idempotent re-saves).
+        let fresh: Vec<&(String, String)> = batch
+            .iter()
+            .filter(|(_, text)| {
+                !rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr)
+            })
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let plaintexts: Vec<&str> = fresh.iter().map(|(_, text)| text.as_str()).collect();
+        let settled = cipher
+            .encode_many(&plaintexts)
+            .await
+            .map_err(|e| anyhow::anyhow!("cdr encipher failed: {e}"))?;
+        apply_record_json_values(value, &fresh, settled, true).await;
+    } else {
+        let plaintexts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+        // Infallible contract: undecryptable values pass through unchanged.
+        let settled = cipher
+            .decode_many(&plaintexts)
+            .await
+            .map_err(|e| anyhow::anyhow!("cdr decipher failed: {e}"))?;
+        let refs: Vec<&(String, String)> = batch.iter().collect();
+        apply_record_json_values(value, &refs, settled, false).await;
+    }
+    Ok(())
+}
+
+/// Serialize a CDR record with its sensitive fields enveloped by `cipher`.
+/// Encryption failures degrade to the plaintext serialization — a CDR file
+/// is never lost to a crypto outage.
+pub async fn format_call_record_ciphered(
+    record: &CallRecord,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+) -> Result<String> {
+    match async {
+        let mut value = serde_json::to_value(record)?;
+        transform_record_json_values(&mut value, cipher, true).await?;
+        Ok::<_, anyhow::Error>(serde_json::to_string(&value)?)
+    }
+    .await
+    {
+        Ok(content) => Ok(content),
+        Err(error) => {
+            tracing::warn!(%error, "cdr file encipher failed; storing plaintext");
+            format_call_record(record)
+        }
+    }
+}
+
+/// Parse a stored CDR JSON file, reversing [`format_call_record_ciphered`].
+/// Legacy plaintext files and undecryptable envelopes pass through, so both
+/// generations of files load side by side.
+pub async fn parse_call_record_ciphered(
+    raw: &str,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+) -> Result<CallRecord> {
+    let mut value: serde_json::Value = serde_json::from_str(raw)?;
+    transform_record_json_values(&mut value, cipher, false).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Decipher the sensitive columns of database rows in place (one batched
+/// cipher call per page; legacy plaintext rows cost nothing). The mirror of
+/// the persist-path column enciphering.
+pub async fn decipher_call_record_models(
+    models: &mut [rustpbx_models::call_record::Model],
+    cipher: &dyn rustpbx_crypto::FieldCipher,
+) {
+    // Fixed field order per row mirrors the persist path: from, to,
+    // rewrite_from, rewrite_to, caller_uri, callee_uri.
+    let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(models.len());
+    let mut batch: Vec<String> = Vec::new();
+    for model in models.iter() {
+        let mut slot: [Option<String>; 6] = Default::default();
+        for (position, value) in [
+            model.from_number.clone(),
+            model.to_number.clone(),
+            model.rewrite_original_from.clone(),
+            model.rewrite_original_to.clone(),
+            model.caller_uri.clone(),
+            model.callee_uri.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(text) = value {
+                if !text.is_empty() {
+                    batch.push(text);
+                    slot[position] = Some(String::new());
+                }
+            }
+        }
+        slots.push(slot);
+    }
+    if batch.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+    // Infallible contract: undecryptable values pass through unchanged.
+    let settled = match cipher.decode_many(&refs).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            tracing::warn!(%error, "cdr decipher failed; rows returned as stored");
+            return;
+        }
+    };
+    let mut cursor = settled.into_iter();
+    for (model, slot) in models.iter_mut().zip(slots) {
+        for (position, marker) in slot.into_iter().enumerate() {
+            if marker.is_none() {
+                continue;
+            }
+            let settled = cursor.next();
+            match position {
+                0 => model.from_number = settled,
+                1 => model.to_number = settled,
+                2 => model.rewrite_original_from = settled,
+                3 => model.rewrite_original_to = settled,
+                4 => model.caller_uri = settled,
+                _ => model.callee_uri = settled,
+            }
+        }
+    }
 }
 
 pub fn format_file_name(root: &str, record: &CallRecord) -> String {
@@ -581,6 +965,7 @@ pub fn format_sipflow_signaling_file_name(record: &CallRecord) -> String {
 pub struct CallRecordManager {
     pub batch_size: usize,
     pub sender: CallRecordSender,
+    pub overflow: Option<Arc<dyn CallRecordOverflowHandler>>,
     pub stats: Arc<CallRecordStats>,
     channel_capacity: usize,
     track_queue_latency: bool,
@@ -596,8 +981,10 @@ pub struct CallRecordManagerBuilder {
     pub channel_capacity: Option<usize>,
     pub batch_size: Option<usize>,
     hooks: Vec<Box<dyn CallRecordHook>>,
+    overflow_handler: Option<Arc<dyn CallRecordOverflowHandler>>,
     main_db: Option<DatabaseConnection>,
     pool_config: Option<DatabasePoolConfig>,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 impl Default for CallRecordManagerBuilder {
@@ -614,9 +1001,18 @@ impl CallRecordManagerBuilder {
             channel_capacity: None,
             batch_size: None,
             hooks: Vec::new(),
+            overflow_handler: None,
             main_db: None,
             pool_config: None,
+            cipher: Arc::new(rustpbx_crypto::IdentityCipher),
         }
+    }
+
+    /// Scope-bound [`rustpbx_crypto::FieldCipher`] for persisted CDR fields.
+    /// Defaults to the identity passthrough (encryption off).
+    pub fn with_cipher(mut self, cipher: Arc<dyn rustpbx_crypto::FieldCipher>) -> Self {
+        self.cipher = cipher;
+        self
     }
 
     pub fn with_main_db(mut self, db: DatabaseConnection) -> Self {
@@ -644,6 +1040,14 @@ impl CallRecordManagerBuilder {
         self
     }
 
+    pub fn with_overflow_handler(
+        mut self,
+        handler: Arc<dyn CallRecordOverflowHandler>,
+    ) -> Self {
+        self.overflow_handler = Some(handler);
+        self
+    }
+
     pub fn with_channel_capacity(mut self, channel_capacity: usize) -> Self {
         self.channel_capacity = Some(channel_capacity.max(1));
         self
@@ -661,8 +1065,10 @@ impl CallRecordManagerBuilder {
             channel_capacity,
             batch_size,
             hooks,
+            overflow_handler,
             main_db,
             pool_config,
+            cipher,
         } = self;
         let cancel_token = cancel_token.unwrap_or_default();
         let channel_capacity = channel_capacity
@@ -675,13 +1081,19 @@ impl CallRecordManagerBuilder {
             .max(1);
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
         let track_queue_latency = config.as_ref().is_some_and(|c| c.track_queue_latency);
+        let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = overflow_handler.or_else(|| {
+            config
+                .as_ref()
+                .and_then(LocalFileOverflowHandler::from_config)
+                .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+        });
         let saver: Box<dyn CallRecordSaver> = match config.map(|c| c.storage) {
             // No [callrecord] section → default: database → rustpbx_call_records
             None => {
                 let db = main_db.ok_or_else(|| {
                     anyhow::anyhow!("main_db is required when [callrecord] is not configured")
                 })?;
-                Box::new(BuiltinDatabaseSaver { db })
+                Box::new(BuiltinDatabaseSaver { db, cipher })
             }
             // [callrecord] type = "database" with default settings → SeaORM path
             Some(CallRecordStorageConfig::Database {
@@ -693,7 +1105,7 @@ impl CallRecordManagerBuilder {
                 let db = main_db.ok_or_else(|| {
                     anyhow::anyhow!("main_db is required for default call record storage")
                 })?;
-                Box::new(BuiltinDatabaseSaver { db })
+                Box::new(BuiltinDatabaseSaver { db, cipher })
             }
             // Database variant with custom settings → raw SQL
             Some(CallRecordStorageConfig::Database {
@@ -762,7 +1174,7 @@ impl CallRecordManagerBuilder {
                         }
                     }
                 }
-                Box::new(LocalCallRecordSaver { root })
+                Box::new(LocalCallRecordSaver { root, cipher })
             }
             Some(CallRecordStorageConfig::S3 {
                 root,
@@ -798,6 +1210,7 @@ impl CallRecordManagerBuilder {
                     bucket,
                     endpoint,
                     storage,
+                    cipher,
                 })
             }
             Some(config @ CallRecordStorageConfig::Http { .. }) => {
@@ -806,6 +1219,7 @@ impl CallRecordManagerBuilder {
                 })?;
                 Box::new(HttpCallRecordSaver {
                     storage: crate::storage::Storage::from_http(http_config)?,
+                    cipher,
                 })
             }
         };
@@ -816,6 +1230,7 @@ impl CallRecordManagerBuilder {
             track_queue_latency,
             cancel_token,
             sender,
+            overflow,
             receiver,
             saver,
             hooks,
@@ -834,6 +1249,7 @@ impl CallRecordSaver for NoopCallRecordSaver {
 
 struct LocalCallRecordSaver {
     root: String,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
@@ -841,7 +1257,7 @@ impl CallRecordSaver for LocalCallRecordSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
         try_join_all(records.iter().map(|record| async move {
             let start = std::time::Instant::now();
-            let file_content = format_call_record(record)?;
+            let file_content = format_call_record_ciphered(record, self.cipher.as_ref()).await?;
             let file_name = format_file_name(&self.root, record);
 
             if let Some(parent) = Path::new(&file_name).parent() {
@@ -866,13 +1282,15 @@ impl CallRecordSaver for LocalCallRecordSaver {
 
 struct HttpCallRecordSaver {
     storage: crate::storage::Storage,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
 impl CallRecordSaver for HttpCallRecordSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
         try_join_all(records.iter().map(|record| async move {
-            let call_log_json = format_call_record(record)?;
+            let call_log_json =
+                format_call_record_ciphered(record, self.cipher.as_ref()).await?;
             let key = format!("{}.json", record.call_id);
             // The payload is sent as the configured text form field (default
             // `calllog.json`) to preserve the historical wire format.
@@ -896,6 +1314,7 @@ struct S3CallRecordSaver {
     bucket: String,
     endpoint: Option<String>,
     storage: crate::storage::Storage,
+    cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
@@ -903,7 +1322,8 @@ impl CallRecordSaver for S3CallRecordSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
         try_join_all(records.iter().map(|record| async move {
             let start_time = Instant::now();
-            let call_log_json = format_call_record(record)?;
+            let call_log_json =
+                format_call_record_ciphered(record, self.cipher.as_ref()).await?;
             let filename = format_file_name(&self.root, record);
             let buf_size = call_log_json.len();
             match self.storage.write(&filename, call_log_json.into()).await {
@@ -1016,8 +1436,10 @@ impl CallRecordRow {
 
         let caller_uri = crate::models::call_record::normalize_endpoint_uri(&record.caller);
         let callee_uri = crate::models::call_record::normalize_endpoint_uri(&record.callee);
-        let media_quality =
-            crate::callrecord::extract_trunk_media_quality(metadata.as_ref(), &direction);
+        let media_quality = crate::callrecord::extract_trunk_media_quality(
+            metadata.as_ref().and_then(|m| m.get("media_quality")),
+            &direction,
+        );
 
         Self {
             call_id: record.call_id.clone(),
@@ -1069,15 +1491,36 @@ impl CallRecordRow {
 /// SeaORM-based saver for the built-in `rustpbx_call_records` table.
 pub(crate) struct BuiltinDatabaseSaver {
     pub db: DatabaseConnection,
+    pub cipher: Arc<dyn rustpbx_crypto::FieldCipher>,
 }
 
 #[async_trait::async_trait]
 impl CallRecordSaver for BuiltinDatabaseSaver {
     async fn save(&self, records: &[CallRecord]) -> Result<Vec<String>> {
-        database::persist_call_records(&self.db, records).await?;
+        database::persist_call_records_with_cipher(&self.db, records, self.cipher.as_ref())
+            .await?;
         Ok(records
             .iter()
             .map(|record| format!("rustpbx_call_records/{}", record.call_id))
+            .collect())
+    }
+
+    async fn save_batch(&self, records: &mut [CallRecord]) -> Result<Vec<String>> {
+        if let Err(error) =
+            database::persist_call_record_batch_with_cipher(&self.db, records, self.cipher.as_ref())
+                .await
+        {
+            for record in records {
+                record.extensions.insert(DatabaseSaveFailed);
+            }
+            return Err(error);
+        }
+        for record in records.iter_mut() {
+            record.extensions.remove::<DatabaseSaveFailed>();
+        }
+        Ok(records
+            .iter()
+            .map(|record| format!("rustpbx_call_records/{}", record.stored_call_id()))
             .collect())
     }
 }
@@ -1163,25 +1606,25 @@ impl CallRecordSaver for RotatingSqliteSaver {
 }
 
 impl RotatingSqliteSaver {
-    /// Open (and create the table for) the daily database OUTSIDE the state
-    /// lock, then re-lock to publish it. A concurrent rotation that already
-    /// published today's connection wins; ours is discarded.
+    /// Serialize daily database rotation under the state lock so concurrent
+    /// callers crossing midnight do not race to open/initialize the same new
+    /// SQLite file (`SQLITE_BUSY`). Waiters re-check `current_date` and reuse
+    /// the winner's connection immediately.
     async fn rotate_to(&self, today: String) -> Result<DatabaseConnection> {
+        let mut st = self.state.lock().await;
+        if st.current_date == today {
+            return Ok(st.db.clone());
+        }
         let url = derive_daily_url(&self.base_url, &today);
         let new_db = crate::models::connect_db(&url, None).await?;
         if !self.skip_create_table {
             create_call_record_table(&new_db, &self.table_name).await?;
         }
-        let mut st = self.state.lock().await;
-        if st.current_date == today {
-            Ok(st.db.clone())
-        } else {
-            *st = RotateState {
-                current_date: today,
-                db: new_db.clone(),
-            };
-            Ok(new_db)
-        }
+        *st = RotateState {
+            current_date: today,
+            db: new_db.clone(),
+        };
+        Ok(new_db)
     }
 }
 
@@ -1479,44 +1922,72 @@ pub fn derive_daily_url(base_url: &str, date: &str) -> String {
     } else {
         "sqlite:"
     };
-    let p = std::path::Path::new(path);
+    // Swap only the file name and keep the directory text as written, so the
+    // URL keeps its own separators (`Path::join` would add `\` on Windows).
+    let (dir, file) = match path.rfind(std::path::is_separator) {
+        Some(index) => path.split_at(index + 1),
+        None => ("", path),
+    };
+    let p = std::path::Path::new(file);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     let ext = p.extension().unwrap_or_default().to_string_lossy();
-    let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
     let filename = if ext.is_empty() {
         format!("{}-{}", stem, date)
     } else {
         format!("{}-{}.{}", stem, date, ext)
     };
-    let full = parent.join(&filename);
-    format!("{}{}", prefix, full.display())
+    format!("{}{}{}", prefix, dir, filename)
 }
 
-impl CallRecordManager {
-    pub async fn serve(&mut self) {
-        let token = self.cancel_token.clone();
-        let batch_size = self.batch_size.max(1);
-        let track_queue_latency = self.track_queue_latency;
-        info!(
-            batch_size,
-            channel_capacity = self.channel_capacity,
-            track_queue_latency,
-            "CallRecordManager serving"
-        );
-        crate::metrics::cdr::set_queue_size(self.channel_capacity);
-        crate::metrics::cdr::set_queue_current(0);
-        let mut gauge_interval = tokio::time::interval(Duration::from_secs(5));
-        gauge_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let receiver = &mut self.receiver;
-        let saver = self.saver.as_ref();
-        let hooks = &self.hooks;
-        // Identity of the node processing this call — stamped into every
-        // record's metadata so the console can tell which machine handled a
-        // CDR in multi-node deployments. Reuses the Contact-advertising
-        // address resolved once per process at startup.
+/// Stamp this node's `self_ip` and `hostname` into `record.details.metadata`
+/// (if not already present) using the process-wide cached helpers so
+/// overflowed records carry the same node identity as records processed by
+/// [`CallRecordManager::serve`].
+pub(crate) fn stamp_node_identity(record: &mut CallRecord) {
+    let metadata = record.details.metadata.get_or_insert_with(Default::default);
+    metadata.entry("self_ip".to_string()).or_insert_with(|| {
         let self_ip = crate::proxy::sip_contact::pick_local_interface_ip()
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        serde_json::Value::String(self_ip)
+    });
+    metadata
+        .entry("hostname".to_string())
+        .or_insert_with(|| serde_json::Value::String(crate::utils::instance_id()));
+}
+
+impl CallRecordManager {
+    pub async fn serve(self) {
+        let CallRecordManager {
+            batch_size,
+            sender,
+            overflow,
+            stats: _,
+            channel_capacity,
+            track_queue_latency,
+            cancel_token: token,
+            mut receiver,
+            saver,
+            hooks,
+        } = self;
+        // Drop the manager's own sender handle so the channel closes naturally
+        // once all external producers (AppState/SipServer on shutdown + active
+        // call sessions) have dropped their clones.
+        drop(sender);
+        let batch_size = batch_size.max(1);
+        info!(
+            batch_size,
+            channel_capacity,
+            track_queue_latency,
+            "CallRecordManager serving"
+        );
+        crate::metrics::cdr::set_queue_size(channel_capacity);
+        crate::metrics::cdr::set_queue_current(0);
+        let mut gauge_interval = tokio::time::interval(Duration::from_secs(5));
+        gauge_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let saver = saver.as_ref();
+        let hooks = &hooks;
+        let overflow = overflow.as_deref();
         let mut records = Vec::with_capacity(batch_size);
         let mut receiver_closed = false;
         let mut shutting_down = false;
@@ -1529,6 +2000,20 @@ impl CallRecordManager {
 
             records.clear();
             tokio::select! {
+                biased;
+
+                _ = &mut shutdown_timeout, if shutting_down => {
+                    warn!(
+                        pending = receiver.len(),
+                        "CallRecordManager shutdown timed out before the channel drained"
+                    );
+                    break;
+                }
+                _ = token.cancelled(), if !shutting_down => {
+                    shutting_down = true;
+                    info!(pending = receiver.len(), "CallRecordManager received shutdown");
+                    shutdown_timeout = Box::pin(sleep(Duration::from_secs(5)));
+                }
                 received = receiver.recv_many(&mut records, batch_size) => {
                     if received == 0 {
                         receiver_closed = true;
@@ -1548,21 +2033,20 @@ impl CallRecordManager {
 
                     let started_at = Instant::now();
                     for record in records.iter_mut() {
-                        let metadata = record.details.metadata.get_or_insert_with(Default::default);
-                        metadata
-                            .entry("self_ip".to_string())
-                            .or_insert_with(|| serde_json::Value::String(self_ip.clone()));
-                        metadata
-                            .entry("hostname".to_string())
-                            .or_insert_with(|| serde_json::Value::String(crate::utils::instance_id()));
+                        stamp_node_identity(record);
                     }
+                    let enrich_started = Instant::now();
                     for hook in hooks {
                         if let Err(e) = hook.on_record_enrich(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook enrich failed: {}", e);
                         }
                     }
+                    let enrich_elapsed = enrich_started.elapsed();
 
-                    match saver.save(&records).await {
+                    let save_started = Instant::now();
+                    let save_result = save_with_retry(saver, &mut records).await;
+                    let save_elapsed = save_started.elapsed();
+                    let save_succeeded = match save_result {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
@@ -1577,51 +2061,121 @@ impl CallRecordManager {
                             }
                             info!(
                                 elapsed = ?started_at.elapsed(),
+                                enrich_ms = enrich_elapsed.as_millis() as u64,
+                                save_ms = save_elapsed.as_millis() as u64,
                                 batch_size = records.len(),
                                 "CallRecordManager saved batch"
                             );
+                            true
                         }
                         Err(err) => {
                             crate::metrics::cdr::push_failed(records.len() as u64);
+                            let duplicate_call_ids = find_duplicate_call_ids(&records);
+                            if !duplicate_call_ids.is_empty() || is_call_id_conflict_error(&err) {
+                                tracing::error!(
+                                    batch_size = records.len(),
+                                    duplicate_call_ids = ?duplicate_call_ids,
+                                    first_call_id = records.first().map(|r| r.call_id.as_str()).unwrap_or("-"),
+                                    error = %err,
+                                    "CallRecordManager batch save hit call_id conflict"
+                                );
+                            }
+                            let mut detail = serde_json::json!({ "batch_size": records.len() });
+                            if !duplicate_call_ids.is_empty() {
+                                detail["duplicate_call_ids"] = serde_json::json!(duplicate_call_ids);
+                            }
                             // The call record IS the record here — nothing to
                             // attach a trace to; error! + db_write_failed
                             // webhook is the only signal.
                             crate::db_report::report_db_write_failure_with_detail(
                                 "rustpbx_call_records",
                                 "insert",
-                                None,
+                                duplicate_call_ids.first().copied(),
                                 &err,
-                                Some(serde_json::json!({ "batch_size": records.len() })),
+                                Some(detail),
                                 crate::db_report::THROTTLE_COOLDOWN,
                             );
+                            if let Some(overflow) = overflow {
+                                let count = records.len();
+                                for mut record in records.drain(..) {
+                                    stamp_node_identity(&mut record);
+                                    overflow.on_overflow(record);
+                                }
+                                warn!(
+                                    batch_size = count,
+                                    reason = "save_failed",
+                                    "CallRecordManager routed failed batch to overflow handler"
+                                );
+                            }
+                            false
                         }
+                    };
+
+                    if !save_succeeded {
+                        continue;
                     }
 
+                    let completed_started = Instant::now();
                     for hook in hooks {
                         if let Err(e) = hook.on_record_completed(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook failed: {}", e);
                         }
                     }
+                    let completed_elapsed = completed_started.elapsed();
+                    let total_elapsed = started_at.elapsed();
+                    if total_elapsed >= Duration::from_millis(200) {
+                        warn!(
+                            batch_size = records.len(),
+                            total_ms = total_elapsed.as_millis() as u64,
+                            enrich_ms = enrich_elapsed.as_millis() as u64,
+                            save_ms = save_elapsed.as_millis() as u64,
+                            completed_ms = completed_elapsed.as_millis() as u64,
+                            "CallRecordManager slow batch breakdown"
+                        );
+                    }
                 }
                 _ = gauge_interval.tick(), if !shutting_down => {
                     crate::metrics::cdr::set_queue_current(receiver.len());
                 }
-                _ = token.cancelled(), if !shutting_down => {
-                    shutting_down = true;
-                    info!(pending = receiver.len(), "CallRecordManager received shutdown");
-                    shutdown_timeout = Box::pin(sleep(Duration::from_secs(5)));
-                }
-                _ = &mut shutdown_timeout, if shutting_down => {
-                    warn!(
-                        pending = receiver.len(),
-                        "CallRecordManager shutdown timed out before the channel drained"
-                    );
-                    break;
-                }
             }
+        }
+        receiver.close();
+        if let Some(overflow) = overflow {
+            let mut drained = 0usize;
+            while let Ok(mut record) = receiver.try_recv() {
+                stamp_node_identity(&mut record);
+                overflow.on_overflow(record);
+                drained += 1;
+            }
+            if drained > 0 {
+                warn!(
+                    drained,
+                    "CallRecordManager drained remaining queued records to overflow handler on exit"
+                );
+            }
+            overflow.flush();
         }
         info!(pending = receiver.len(), "CallRecordManager exiting");
     }
+}
+
+fn find_duplicate_call_ids(records: &[CallRecord]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::with_capacity(records.len());
+    let mut dups = Vec::new();
+    for record in records {
+        let id = record.call_id.as_str();
+        if !seen.insert(id) && !dups.contains(&id) {
+            dups.push(id);
+        }
+    }
+    dups
+}
+
+fn is_call_id_conflict_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<sea_orm::DbErr>())
+        .and_then(sea_orm::DbErr::sql_err)
+        .is_some_and(|sql_err| matches!(sql_err, sea_orm::SqlErr::UniqueConstraintViolation(_)))
 }
 
 // ── Model conversion ──────────────────────────────────────────────────
@@ -1764,5 +2318,58 @@ pub fn extract_trunk_media_quality(
             (loss, jitter, rtt)
         }
         None => (None, None, None),
+    }
+}
+
+/// Mask the sensitive columns of database row views in place. Pure CPU —
+/// runs after deciphering, before the row is surfaced to the console.
+/// Mirror of [`decipher_call_record_models`]: same field set.
+pub fn mask_call_record_models(
+    models: &mut [rustpbx_models::call_record::Model],
+    masker: &rustpbx_crypto::masking::DefaultMasker,
+) {
+    for model in models.iter_mut() {
+        for slot in [
+            &mut model.from_number,
+            &mut model.to_number,
+            &mut model.rewrite_original_from,
+            &mut model.rewrite_original_to,
+            &mut model.caller_uri,
+            &mut model.callee_uri,
+        ] {
+            if let Some(text) = slot.as_deref() {
+                *slot = Some(masker.mask(text));
+            }
+        }
+    }
+}
+
+/// Mask the sensitive fields of a parsed [`CallRecord`] in place (CDR files
+/// and file-derived payloads). Same field set as the storage walk; the
+/// metadata bag is deliberately untouched.
+pub fn mask_call_record(record: &mut CallRecord, masker: &rustpbx_crypto::masking::DefaultMasker) {
+    record.caller = masker.mask(&record.caller);
+    record.callee = masker.mask(&record.callee);
+    if let Some(v) = record.details.from_number.as_mut() {
+        *v = masker.mask(v);
+    }
+    if let Some(v) = record.details.to_number.as_mut() {
+        *v = masker.mask(v);
+    }
+    for slot in [
+        &mut record.details.rewrite.caller_original,
+        &mut record.details.rewrite.caller_final,
+        &mut record.details.rewrite.callee_original,
+        &mut record.details.rewrite.callee_final,
+    ] {
+        *slot = masker.mask(slot);
+    }
+    for slot in [
+        &mut record.details.rewrite.contact,
+        &mut record.details.rewrite.destination,
+    ] {
+        if let Some(v) = slot.as_mut() {
+            *v = masker.mask(v);
+        }
     }
 }

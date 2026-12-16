@@ -110,6 +110,8 @@ pub enum TransferOutcome {
     NotConnected,
     /// Target connected and later ended (caller may resume IVR).
     TargetEnded,
+    /// Connected target was ended by its configured segment-duration limit.
+    MaxDuration,
     /// CPA: callee busy / rejected the call (SIP 486/600/603…).
     Busy,
     /// CPA: ring timeout / temporarily unavailable (SIP 408/480…).
@@ -118,6 +120,13 @@ pub enum TransferOutcome {
     Failed,
     /// CPA: request cancelled before answer (SIP 487).
     Cancelled,
+}
+
+/// Optional deadlines for a synchronous SIP transfer; omitted values preserve existing policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferTimeouts {
+    pub connect_timeout_ms: Option<std::num::NonZeroU64>,
+    pub max_duration_ms: Option<std::num::NonZeroU64>,
 }
 
 impl TransferOutcome {
@@ -157,6 +166,18 @@ impl TransferOutcome {
 pub type CallCommandTx = mpsc::Sender<CallCommand>;
 pub type CallCommandRx = mpsc::Receiver<CallCommand>;
 
+/// Where an outgoing leg was dialed (its INVITE options), so a request can
+/// be sent to the same device outside the call's dialog.
+pub struct DeviceDialTarget(pub Box<rsipstack::dialog::invitation::InviteOption>);
+
+impl std::fmt::Debug for DeviceDialTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeviceDialTarget")
+            .field(&self.0.callee.to_string())
+            .finish()
+    }
+}
+
 /// Unified command for session control
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -165,6 +186,17 @@ pub enum CallCommand {
     #[serde(skip)]
     QueueDispatchDiagnostic {
         request: crate::call::app::QueueDiagnosticRequest,
+    },
+
+    /// Internal self-command: the retained-commit UPDATE the session sent to
+    /// the registration node came back refused (any failed
+    /// `accept_attended_commit` gate → 409/481). The actor closes the
+    /// retained outcome promise it kept when reporting (the consumer of the
+    /// `retained` outcome would otherwise wait for the never-armed handoff
+    /// fact until the session ends). Never serialized onto the wire.
+    #[serde(skip)]
+    RetainedCommitRejected {
+        leg: crate::call::domain::LegId,
     },
 
     /// Recovery-only origination, revalidated by the session when actually executed.
@@ -259,6 +291,8 @@ pub enum CallCommand {
         leg_id: LegId,
         target: String,
         headers: HashMap<String, String>,
+        #[serde(default)]
+        timeouts: Option<TransferTimeouts>,
     },
 
     /// Customer-anchored blind transfer (CC `POST /cc/calls/{id}/transfer`).
@@ -647,10 +681,24 @@ pub enum CallCommand {
         body: String,
     },
 
-    /// Join a conference mixer (for attended-transfer or 3-way calling)
+    /// Resolve where a ringing outgoing leg was dialed, so the caller can
+    /// ask the device itself to answer (`NOTIFY` with `Event: talk`).
+    /// `leg_id: None` picks the only ringing leg; several ringing legs are
+    /// ambiguous and rejected. Replies with the leg's dial options (no SDP).
+    #[serde(skip)]
+    DeviceAnswerTarget {
+        leg_id: Option<String>,
+        reply: oneshot::Sender<std::result::Result<DeviceDialTarget, String>>,
+    },
+
+    /// Join a conference mixer (for supervisor monitor, attended-transfer, or 3-way calling)
     JoinMixer {
         /// Mixer ID / conference room ID
         mixer_id: String,
+        /// When true (e.g. `supervisor.listen`), mute this participant's uplink
+        /// in the mixer immediately after joining so it hears the mix without
+        /// being heard.
+        muted: bool,
     },
 
     /// Join a specific leg of this session into a conference mixer.
@@ -668,11 +716,15 @@ pub enum CallCommand {
     },
 
     /// The shared room ended; its owning session must hang up the participant.
-    /// REFER-Replaces chain: mark the REPLACED (consult) session so its end
-    /// suppresses the CDR row — the replacement session inherits the root
-    /// session id and carries the transferred call's record.
+    /// REFER-Replaces chain: the REPLACED (consult) session hands its frozen
+    /// recording segments and record identity to the replacement session
+    /// through the handoff channel, then suppresses its own CDR row. A
+    /// failed/closed receiver keeps the old record authoritative.
     #[serde(skip)]
-    SuppressCallRecord,
+    SuppressCallRecord {
+        recordings: crate::call::RecordingHandoff,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
 
     /// REFER-Replaces chain: the relayed replacement never reached a final
     /// REFER NOTIFY within the watchdog window. The session releases the
@@ -703,7 +755,18 @@ pub enum CallCommand {
     },
 
     #[serde(skip)]
-    ConferenceEnded { conference_id: String },
+    ConferenceEnded {
+        conference_id: String,
+        /// Whether the room ended because the attended transfer committed
+        /// (owner kept the room alive to the talk edge / explicit teardown).
+        /// `false` on an uncommitted end: the owning session rolls the room
+        /// back and restores the customer to their held pre-transfer state.
+        transfer_committed: bool,
+        /// An attended transfer carries the departing owner's terminal
+        /// reason onto the surviving leg (e.g. the inbound caller's BYE);
+        /// `None` for ordinary SIP rooms, which have their own lifecycle.
+        hangup_reason: Option<crate::callrecord::CallRecordHangupReason>,
+    },
 
     /// Ask the owning session to attach the peer of an established SIP dialog.
     #[serde(skip)]
@@ -721,7 +784,28 @@ pub enum CallCommand {
     BindTransferPartner {
         cmd_tx: CallCommandTx,
         partner_session: String,
+        root_session_id: String,
+        direction: crate::call::DialDirection,
+        /// The transferor's agent identity (when the REFER rode an agent's
+        /// dialog) — the departing seat named on `call_transfer_retained`.
+        transferor_agent: Option<String>,
+        /// The original parties captured by the dispatching node, carried to
+        /// the retained participant's registration node.
+        original_parties: Option<crate::rwi::RootCallInfo>,
         their_leg: LegId,
+        /// Resolves once the owner session has bound its side (Ok) or can
+        /// no longer accept the binding (Err). The REFER waits on this —
+        /// the local room binding completes it; peer delivery of the commit
+        /// UPDATE runs on its own afterwards.
+        completion: Option<oneshot::Sender<Result<(), String>>>,
+        /// Whether THIS (the receiving) session's room leg is the retained
+        /// (consult target) leg. Decided by the sender, which knows which
+        /// dialog the REFER rode and which session is the consult session.
+        /// `false`: the receiver only binds the cross-session hold path and
+        /// the commit duty runs in the session that holds the retained leg
+        /// (production 2026-11-26: the commit rode the binding blindly and
+        /// died on the customer-side leg).
+        execute_commit: bool,
     },
 
     /// Join the caller leg into a conference room, waiting for the leg to be

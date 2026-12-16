@@ -26,6 +26,10 @@ pub struct IvrExecState {
     pub initiator_leg: LegId,
     /// Optional webhook URL for posting the result.
     pub webhook_url: Option<String>,
+    /// Snapshot of `[proxy] ivr_exec_webhook_allow_private_hosts` taken when
+    /// the exec was armed: when set, the SSRF guard on the result webhook is
+    /// bypassed (trusted deployments / loopback test receivers).
+    pub webhook_allow_private_hosts: bool,
     /// Application name (e.g. "ivr", "csat_survey").
     pub app_name: String,
     /// Opaque metadata from the caller, echoed back in the result.
@@ -130,6 +134,41 @@ pub(crate) fn fail_suspended_ivr_exec(extensions: &SessionExtensions, reason: &s
         status: "failed".to_string(),
         reason: reason.to_string(),
         routing_target: None,
+        collected: HashMap::new(),
+        trace: Vec::new(),
+        duration_ms: 0,
+        completion_time: chrono::Utc::now().to_rfc3339(),
+    });
+    true
+}
+
+/// Finalize a suspended invocation. `Ok(target)` = a successful SIP handoff
+/// (routed IVR jump) replaced the held peer — the executor learns the jump
+/// target and the held leg is forgotten; `Err(reason)` mirrors
+/// [`fail_suspended_ivr_exec`].
+pub(crate) fn finish_suspended_ivr_exec(
+    extensions: &SessionExtensions,
+    outcome: Result<String, &str>,
+) -> bool {
+    let mut guard = extensions.write();
+    let Some(state) = guard
+        .get_mut::<IvrExecState>()
+        .filter(|state| state.app_execution_id.is_none())
+    else {
+        return false;
+    };
+    let (status, reason, target) = match outcome {
+        Ok(target) => {
+            state.held_leg = None;
+            ("transferred", "transfer".to_string(), Some(target))
+        }
+        Err(reason) => ("failed", reason.to_string(), None),
+    };
+    guard.insert(IvrExecResult {
+        app_execution_id: None,
+        status: status.to_string(),
+        reason,
+        routing_target: target,
         collected: HashMap::new(),
         trace: Vec::new(),
         duration_ms: 0,
@@ -300,8 +339,12 @@ impl CallSessionHook for IvrExecHook {
         if let Some(url) = webhook_url {
             // SSRF guard: the URL arrives via SIP INFO payload parameters, so
             // any in-call client can supply it. Refuse non-public targets
-            // (loopback / private / link-local, including after DNS).
-            if !crate::utils::is_url_ssrf_safe_async(&url).await {
+            // (loopback / private / link-local, including after DNS) unless
+            // the deployment opted in via
+            // `[proxy] ivr_exec_webhook_allow_private_hosts` (trusted
+            // deployments / loopback test receivers).
+            let allow_private = exec_state.webhook_allow_private_hosts;
+            if !allow_private && !crate::utils::is_url_ssrf_safe_async(&url).await {
                 warn!(
                     call_id = %session_id,
                     "IVR exec webhook refused: URL does not point at a public host"
@@ -385,6 +428,7 @@ mod tests {
                 held_leg: Some(LegId::from("callee")),
                 initiator_leg: LegId::from("callee"),
                 webhook_url: None,
+                webhook_allow_private_hosts: false,
                 app_name: "ivr".into(),
                 metadata: serde_json::Value::Null,
             });
@@ -404,6 +448,7 @@ mod tests {
             leg_generation: None,
             session_id: "test-session".into(),
             root_session_id: None,
+            routing_session_id: None,
             caller: "caller".into(),
             callee: "callee".into(),
             connected_callee: None,
@@ -428,6 +473,7 @@ mod tests {
             leg_generation: None,
             session_id: "test-session".into(),
             root_session_id: None,
+            routing_session_id: None,
             caller: "caller".into(),
             callee: "callee".into(),
             connected_callee: None,

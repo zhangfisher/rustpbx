@@ -3,7 +3,7 @@ use super::{
     dialog_auth_cache::{AuthCacheKey, DialogAuthCache},
     server::SipServerRef,
 };
-use crate::call::cookie::SpamResult;
+use crate::call::cookie::{AuthenticatedSipUser, SpamResult};
 use crate::call::user::SipUser;
 use crate::call::{CalleeDisplayName, TransactionCookie, TrunkContext};
 use crate::config::ProxyConfig;
@@ -392,9 +392,13 @@ impl ProxyModule for AuthModule {
             }
         }
 
-        // Only authenticate INVITE and REGISTER requests (out-of-dialog)
+        // A versioned PUBLISH receipt can disclose account state. Authenticate
+        // opt-in requests with the configured token backends. Unauthenticated
+        // PUBLISH retains historical SIP behavior and receives no receipt.
+        let presence_result = super::presence::requests_presence_result(&tx.original);
         if tx.original.method != rsipstack::sip::Method::Invite
             && tx.original.method != rsipstack::sip::Method::Register
+            && !presence_result
         {
             return Ok(ProxyAction::Continue);
         }
@@ -404,6 +408,7 @@ impl ProxyModule for AuthModule {
                 Ok(Some(mut user)) => {
                     user.merge_with(&tx_user);
                     cookie.set_user(user);
+                    cookie.insert_extension(AuthenticatedSipUser);
 
                     // Cache the authenticated dialog for in-dialog requests
                     if let (Some(ref cache), Some(source_addr)) =
@@ -429,6 +434,11 @@ impl ProxyModule for AuthModule {
         if cookie.is_spam() {
             return Ok(ProxyAction::Abort);
         }
+        // An opted-in PUBLISH that no backend authenticated still publishes,
+        // but the handler grants no receipt (identity stays unauthenticated).
+        if presence_result {
+            return Ok(ProxyAction::Continue);
+        }
 
         let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
         if is_from_trunk {
@@ -448,6 +458,7 @@ impl ProxyModule for AuthModule {
             Ok((authenticated, outcome, attempt_username)) => {
                 if let Some(user) = authenticated {
                     cookie.set_user(user);
+                    cookie.insert_extension(AuthenticatedSipUser);
 
                     // Cache the authenticated dialog for in-dialog requests
                     if let (Some(ref cache), Some(source_addr)) =
@@ -514,6 +525,67 @@ impl ProxyModule for AuthModule {
                 let request_host = tx.original.uri().host().to_string();
                 let proxy_config = self.server.proxy_config.load();
                 let realm = proxy_config.select_realm(request_host.as_str());
+
+                // Browser SIP stacks cannot answer INVITE challenges (see
+                // `trust_registered_invite` in config.rs). When the From user
+                // holds an ACTIVE registration sourced from this request's
+                // source IP, the INVITE rides an authenticated registration —
+                // trust it instead of challenging the call to death.
+                if tx.original.method == rsipstack::sip::Method::Invite
+                    && proxy_config.trust_registered_invite
+                {
+                    let src_ip = self
+                        .get_source_addr(tx)
+                        .and_then(|a| crate::security::ip_from_source(&a.to_string()));
+                    let aor = rsipstack::sip::Uri::try_from(format!(
+                        "sip:{}@{}",
+                        from_uri.user().unwrap_or_default(),
+                        from_uri.host()
+                    ))
+                    .ok();
+                    if let (Some(src_ip), Some(aor)) = (src_ip, aor) {
+                        match self.server.locator.lookup(&aor).await {
+                            Ok(locations) => {
+                                let registered_here = locations.iter().any(|loc| {
+                                    loc.expires > 0
+                                        && loc
+                                            .destination
+                                            .as_ref()
+                                            .and_then(|d| {
+                                                crate::security::ip_from_source(
+                                                    &d.addr.to_string(),
+                                                )
+                                            })
+                                            .is_some_and(|ip| ip == src_ip)
+                                });
+                                if registered_here {
+                                    info!(
+                                        caller = %tx_user.username,
+                                        %source,
+                                        "INVITE from an active registration at this source — trusting, skipping challenge"
+                                    );
+                                    cookie.set_user(tx_user.clone());
+                                    cookie.insert_extension(AuthenticatedSipUser);
+                                    return Ok(ProxyAction::Continue);
+                                }
+                                debug!(
+                                    caller = %tx_user.username,
+                                    %source,
+                                    locations = locations.len(),
+                                    "trust_registered_invite: no registration from this source"
+                                );
+                            }
+                            Err(e) => {
+                                debug!(
+                                    error = %e,
+                                    %source,
+                                    "trust_registered_invite: locator lookup failed"
+                                );
+                            }
+                        }
+                    }
+                }
+
 
                 if proxy_config.ensure_user.unwrap_or_default() {
                     match self

@@ -18,6 +18,7 @@ pub mod config_store;
 #[cfg(feature = "console")]
 pub mod console;
 pub mod db_report;
+pub mod file_identity;
 pub mod handler;
 pub mod license;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub use rustpbx_http_util as http_util;
 pub use rustpbx_media as media;
 pub mod metrics;
 pub use rustpbx_models as models;
+pub use rustpbx_crypto as crypto;
 pub mod metrics_sampler;
 pub mod outbound;
 pub mod preflight;

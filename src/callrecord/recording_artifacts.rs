@@ -1,6 +1,8 @@
 //! Shared helpers for call-recording artifacts: segment naming, local
 //! archival layout, upload-failure markers, and signaling JSONL paths.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -24,11 +26,13 @@ impl RecordingSubdir {
         }
     }
 
-    /// Directory relative to the recording root for `at`.
-    pub fn relative_dir(&self, at: DateTime<Utc>) -> String {
+    /// Directory relative to the recording root for `at`, built from path
+    /// components so it uses the platform's separator.
+    pub fn relative_dir(&self, at: DateTime<Utc>) -> PathBuf {
+        let day = PathBuf::from(at.format("%Y%m%d").to_string());
         match self {
-            Self::Daily => at.format("%Y%m%d").to_string(),
-            Self::Hourly => at.format("%Y%m%d/%H").to_string(),
+            Self::Daily => day,
+            Self::Hourly => day.join(at.format("%H").to_string()),
         }
     }
 }
@@ -125,6 +129,10 @@ pub struct RecordingSegment {
     /// per-leg MP4 video recorded alongside an audio segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_kind: Option<String>,
+    /// Session snapshot at recording start (agent attribution, routing
+    /// metadata), mirrored into originate-path CDRs' segment extras.
+    #[serde(default)]
+    pub metadata: HashMap<String, serde_json::Value>,
 }
 
 /// In-flight recording bookkeeping owned by `SipSession`.
@@ -152,6 +160,11 @@ pub struct ActiveRecording {
     /// recording events / CDR registration. Used by the outbound
     /// pre-answer ringback segment: kept only when the call is NOT answered.
     pub discard: bool,
+    /// Session snapshot at recording start (agent attribution, routing
+    /// metadata): rides the completed segment into originate-path CDRs whose
+    /// recording metadata is assembled from gateway state, so the uploaded
+    /// artifact still names the recorded agent.
+    pub metadata: HashMap<String, serde_json::Value>,
 }
 
 /// Build `{session_id}_{seq:02}_{label}.wav` under `root`, bumping `seq`
@@ -435,7 +448,10 @@ mod tests {
         );
         assert_eq!(
             predicted_archive_path(root, src, RecordingSubdir::Daily, at),
-            "/sipflow/20260907/call-1.wav"
+            Path::new("/sipflow")
+                .join("20260907")
+                .join("call-1.wav")
+                .to_string_lossy()
         );
     }
 

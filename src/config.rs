@@ -201,6 +201,10 @@ fn default_session_id_inherit_callid() -> bool {
     true
 }
 
+fn default_session_id_live_reentry_adopt() -> bool {
+    true
+}
+
 fn default_user_backends() -> Vec<UserBackendConfig> {
     vec![UserBackendConfig::default()]
 }
@@ -368,8 +372,9 @@ pub struct RecordingPolicy {
     /// the legacy `stereo_swap`.
     #[serde(default)]
     pub stereo_mode: Option<crate::media::recorder::StereoChannelMode>,
-    /// Local archival layout when `type = "local"`: `daily` (default) or
-    /// `hourly`. Files are moved under `{path}/YYYYMMDD[/HH]/` after the call.
+    /// Local recording subdirectory layout: `daily` (default, `YYYYMMDD`) or
+    /// `hourly` (`YYYYMMDD/HH`). Auto-generated recordings are written directly
+    /// under `{path}/YYYYMMDD[/HH]/`.
     #[serde(default)]
     pub subdir: Option<String>,
     /// Lifetime in seconds of presigned download URLs generated on demand for
@@ -524,6 +529,117 @@ impl RecordingPolicy {
             .unwrap_or_else(default_config_recorder_path)
     }
 
+    /// Merge `overrides` on top of `self` (`self` = lower-priority base such as
+    /// global config, `overrides` = higher-priority layer such as trunk or
+    /// dialplan). Every `Some` / non-empty field in `overrides` wins.
+    pub fn merge_with(&self, overrides: &RecordingPolicy) -> RecordingPolicy {
+        let mut merged = self.clone();
+        if overrides.enabled.is_some() {
+            merged.enabled = overrides.enabled;
+        }
+        if overrides.recording_type.is_some() {
+            merged.recording_type = overrides.recording_type;
+        }
+        if !overrides.directions.is_empty() {
+            merged.directions = overrides.directions.clone();
+        }
+        if !overrides.caller_allow.is_empty() {
+            merged.caller_allow = overrides.caller_allow.clone();
+        }
+        if !overrides.caller_deny.is_empty() {
+            merged.caller_deny = overrides.caller_deny.clone();
+        }
+        if !overrides.callee_allow.is_empty() {
+            merged.callee_allow = overrides.callee_allow.clone();
+        }
+        if !overrides.callee_deny.is_empty() {
+            merged.callee_deny = overrides.callee_deny.clone();
+        }
+        if overrides.auto_start.is_some() {
+            merged.auto_start = overrides.auto_start;
+        }
+        if overrides.auto_start_at.is_some() {
+            merged.auto_start_at = overrides.auto_start_at;
+        }
+        if !overrides.auto_start_except.is_empty() {
+            merged.auto_start_except = overrides.auto_start_except.clone();
+        }
+        if overrides.discard_unanswered.is_some() {
+            merged.discard_unanswered = overrides.discard_unanswered;
+        }
+        if overrides.filename_pattern.is_some() {
+            merged.filename_pattern = overrides.filename_pattern.clone();
+        }
+        if overrides.samplerate.is_some() {
+            merged.samplerate = overrides.samplerate;
+        }
+        if overrides.ptime.is_some() {
+            merged.ptime = overrides.ptime;
+        }
+        if overrides
+            .path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            merged.path = overrides.path.clone();
+        }
+        if overrides
+            .subdir
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            merged.subdir = overrides.subdir.clone();
+        }
+        if overrides.stereo_swap.is_some() {
+            merged.stereo_swap = overrides.stereo_swap;
+        }
+        if overrides.stereo_mode.is_some() {
+            merged.stereo_mode = overrides.stereo_mode;
+        }
+        if overrides.url.is_some() {
+            merged.url = overrides.url.clone();
+        }
+        if overrides.headers.is_some() {
+            merged.headers = overrides.headers.clone();
+        }
+        if overrides.vendor.is_some() {
+            merged.vendor = overrides.vendor.clone();
+        }
+        if overrides.bucket.is_some() {
+            merged.bucket = overrides.bucket.clone();
+        }
+        if overrides.region.is_some() {
+            merged.region = overrides.region.clone();
+        }
+        if overrides.access_key.is_some() {
+            merged.access_key = overrides.access_key.clone();
+        }
+        if overrides.secret_key.is_some() {
+            merged.secret_key = overrides.secret_key.clone();
+        }
+        if overrides.endpoint.is_some() {
+            merged.endpoint = overrides.endpoint.clone();
+        }
+        if overrides.root.is_some() {
+            merged.root = overrides.root.clone();
+        }
+        if overrides.force_file.is_some() {
+            merged.force_file = overrides.force_file;
+        }
+        if overrides.video.is_some() {
+            merged.video = overrides.video.clone();
+        }
+        merged
+    }
+
+    /// Target directory for new auto-generated recordings:
+    /// `{path}/{YYYYMMDD}` (`daily`, default) or `{path}/{YYYYMMDD}/{HH}`
+    /// (`hourly`). Explicit paths passed by RWI/IVR bypass this helper.
+    pub fn recording_output_dir(&self, at: chrono::DateTime<chrono::Utc>) -> std::path::PathBuf {
+        let subdir = crate::callrecord::RecordingSubdir::parse(self.subdir.as_deref());
+        std::path::PathBuf::from(self.recorder_path()).join(subdir.relative_dir(at))
+    }
+
     /// Build the generic HTTP upload config for `type = "http"`. Defaults
     /// preserve the historical wire format (multipart field `recording`,
     /// `audio/wav`). Returns `None` when no `url` is configured.
@@ -670,10 +786,13 @@ pub struct Config {
     /// When true, SIP Contact always uses `proxy.addr` (never RTP/public IP).
     #[serde(default)]
     pub sip_contact_always_bind: bool,
-    /// Named network profiles (public WAN, overlay, etc.). When empty, a
-    /// synthetic `default` profile is derived from the top-level fields above.
+    /// Named network profiles for trunk / route overrides (e.g. `wan`, `lan`,
+    /// `overlay`). When `default_network_profile` is unset, the default profile
+    /// is derived from the top-level global fields above.
     #[serde(default, rename = "network_profile", alias = "network_profiles")]
     pub network_profiles: Vec<NetworkProfile>,
+    /// Optional default network profile id. When unset (or empty), the built-in
+    /// `"default"` profile generated from top-level global config is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_network_profile: Option<String>,
     #[serde(default = "default_config_rtp_start_port")]
@@ -750,10 +869,47 @@ pub struct Config {
     /// `[rolling]` section is absent. Opt in with `[rolling] enabled = true`.
     #[serde(default = "default_rolling_config")]
     pub rolling: Option<RollingConfig>,
+    /// `[cipher]` section: at-rest encryption of persisted sensitive values
+    /// (CDR columns / CDR JSON files / config secrets). Section absent →
+    /// encryption off (everywhere passthrough). See `CipherConfig`.
+    #[serde(default)]
+    pub cipher: Option<CipherConfig>,
     /// Maximum size (in bytes) for audio files downloaded over HTTP from the
     /// console (queue prompts, voicemail prompts, ...). Defaults to 20 MB.
     #[serde(default = "default_max_audio_download_bytes")]
     pub max_audio_download_bytes: u64,
+}
+
+/// The `[cipher]` section.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CipherConfig {
+    /// Remote encryption service (`[cipher.http]`). Absent → encryption
+    /// globally off. Reload can enable or retarget it; disabling a running
+    /// cipher via reload is refused (see `rustpbx_crypto::reload`).
+    #[serde(default)]
+    pub http: Option<rustpbx_crypto::http::CipherHttpConfig>,
+    /// Display masking of sensitive CDR values on console read paths
+    /// (`[cipher.masking]`). Independent of the storage cipher: it also
+    /// masks plaintext deployments. See `MaskingConfig`.
+    #[serde(default)]
+    pub masking: Option<MaskingConfig>,
+}
+
+/// `[cipher.masking]` section: bulk/default console reads surface masked
+/// numbers; the reveal-phone endpoint is the only plaintext exit.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MaskingConfig {
+    /// Mask sensitive CDR values on console read paths (list / CSV /
+    /// detail / cdr-json download). Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Per-operator reveal-phone rate limit (requests per minute).
+    #[serde(default = "default_reveal_rate_limit_per_min")]
+    pub reveal_rate_limit_per_min: u32,
+}
+
+fn default_reveal_rate_limit_per_min() -> u32 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -873,6 +1029,27 @@ fn default_locales() -> std::collections::HashMap<String, LocaleInfo> {
         LocaleInfo {
             name: "Chinese".to_string(),
             native_name: "中文".to_string(),
+        },
+    );
+    m.insert(
+        "de".to_string(),
+        LocaleInfo {
+            name: "German".to_string(),
+            native_name: "Deutsch".to_string(),
+        },
+    );
+    m.insert(
+        "ja".to_string(),
+        LocaleInfo {
+            name: "Japanese".to_string(),
+            native_name: "日本語".to_string(),
+        },
+    );
+    m.insert(
+        "ar".to_string(),
+        LocaleInfo {
+            name: "Arabic".to_string(),
+            native_name: "العربية".to_string(),
         },
     );
     m
@@ -1177,7 +1354,7 @@ pub enum LocatorConfig {
 pub use crate::storage::S3Vendor;
 
 pub const DEFAULT_CALL_RECORD_CHANNEL_CAPACITY: usize = 2048;
-pub const DEFAULT_CALL_RECORD_BATCH_SIZE: usize = 16;
+pub const DEFAULT_CALL_RECORD_BATCH_SIZE: usize = 32;
 
 fn default_call_record_channel_capacity() -> usize {
     DEFAULT_CALL_RECORD_CHANNEL_CAPACITY
@@ -1200,6 +1377,10 @@ pub struct CallRecordConfig {
     /// excluded; disabled by default.
     #[serde(default)]
     pub track_queue_latency: bool,
+    /// Optional local directory where overflow CDRs are written when the
+    /// primary CDR channel is full or closed.
+    #[serde(default)]
+    pub fallback_dir: Option<String>,
     #[serde(flatten)]
     pub storage: CallRecordStorageConfig,
 }
@@ -1419,10 +1600,19 @@ pub fn parse_local_networks(raw: &[String]) -> Vec<IpNet> {
     raw.iter().filter_map(|s| s.trim().parse().ok()).collect()
 }
 
+/// Reserved ID of the built-in default network profile generated from top-level
+/// global config. Extensions and unpinned trunks always use this profile.
+pub const DEFAULT_NETWORK_PROFILE_ID: &str = "default";
+
 #[derive(Clone, Debug)]
 pub struct SipContactConfig {
     pub sip_external_ip: Option<String>,
     pub auto_sip_external_ip: Option<String>,
+    /// RTP / interface bind IP from the network profile (NOT a separate SIP
+    /// listener bind address — RustPBX binds a single SIP listener on
+    /// `[proxy].addr`). Used only as the Contact host fallback when
+    /// `[proxy].addr` is `0.0.0.0` or `sip_contact_always_bind` is true.
+    pub rtp_bind_ip: Option<String>,
     pub local_networks: Vec<IpNet>,
     pub contact_lan_use_bind: bool,
     pub sip_contact_always_bind: bool,
@@ -1433,6 +1623,7 @@ impl Default for SipContactConfig {
         Self {
             sip_external_ip: None,
             auto_sip_external_ip: None,
+            rtp_bind_ip: None,
             local_networks: default_local_networks(),
             contact_lan_use_bind: true,
             sip_contact_always_bind: false,
@@ -1455,10 +1646,11 @@ pub struct NetworkProfile {
     pub auto_sip_external_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_networks: Vec<String>,
-    #[serde(default = "default_contact_lan_use_bind")]
+    #[serde(default)]
     pub contact_lan_use_bind: bool,
     #[serde(default)]
     pub sip_contact_always_bind: bool,
+    /// RTP socket bind IP for legs using this profile.
     pub bind_ip: Option<String>,
     pub rtp_start_port: Option<u16>,
     pub rtp_end_port: Option<u16>,
@@ -1469,6 +1661,7 @@ impl NetworkProfile {
         SipContactConfig {
             sip_external_ip: self.sip_external_ip.clone(),
             auto_sip_external_ip: self.auto_sip_external_ip.clone(),
+            rtp_bind_ip: self.bind_ip.clone(),
             local_networks: parse_local_networks(&self.local_networks),
             contact_lan_use_bind: self.contact_lan_use_bind,
             sip_contact_always_bind: self.sip_contact_always_bind,
@@ -1537,7 +1730,7 @@ pub struct RtpConfig {
     #[serde(default)]
     pub volume_stats: crate::media::volume_stats::VolumeStatsConfig,
     /// In-band audio DTMF detection policy (`auto` | `on` | `off`, default
-    /// `auto`): `auto` runs the Goertzel detector on every leg that
+    /// `off`): `auto` runs the Goertzel detector on every leg that
     /// negotiated NO `telephone-event` (old phones / PSTN), so IVR /
     /// voicemail flows still receive key presses. Detected digits are tagged
     /// `source=inband` on the RWI `dtmf` event.
@@ -1587,7 +1780,7 @@ pub struct MediaSection {
     #[serde(default)]
     pub volume_stats: crate::media::volume_stats::VolumeStatsConfig,
     /// In-band audio DTMF detection policy override (see
-    /// `RtpConfig::inband_dtmf`). Defaults to `auto`.
+    /// `RtpConfig::inband_dtmf`). Defaults to `off`.
     #[serde(default)]
     pub inband_dtmf: crate::media::inband_dtmf::InbandDtmfMode,
 }
@@ -1619,6 +1812,14 @@ pub struct LocatorWebhookConfig {
     /// explicitly.
     #[serde(default)]
     pub track_queue_latency: Option<bool>,
+    /// Require a matching ACK for durable RWI events and use their confirmed
+    /// wire types: a confirmed delivery succeeds only on HTTP 2xx AND an
+    /// event-specific receipt — the receiver's JSON response body echoes the
+    /// envelope's `event_id` back as `{"event_ack": "<event_id>"}`. Enable
+    /// only on receivers that implement the receipt; defaults to plain HTTP
+    /// 2xx (legacy wire contract).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_event_ack: Option<bool>,
 }
 
 /// Global recovery for Step IVR when the external provider cannot continue.
@@ -1814,6 +2015,27 @@ pub struct ProxyConfig {
     /// CallMeta) and skip the RFC wire channels (`Session-ID` header / UUI).
     #[serde(default)]
     pub session_id_default_header: Option<String>,
+    /// Opt in to CUSTOM (non-hex) session-id ROOT linkage declared by LAN
+    /// devices on CC UUI: a non-peer, non-trunk INVITE whose UUI carries
+    /// `purpose=call-center`, a known `leg=` intent, and a
+    /// `normalize_custom`-shaped data part gets that data part adopted as
+    /// the logical-call root (`meta.root_session_id`). Default false — the
+    /// data part must stay UUID-shaped, because custom business correlation
+    /// strings are guessable and a planted root merges the call's events /
+    /// CDR / trunk correlation header into another logical call. Opt in only
+    /// for first-party device fleets that forward business correlation ids
+    /// (e.g. restsend-call consult legs).
+    #[serde(default)]
+    pub session_id_device_custom_root: bool,
+    /// Keep an occupied trusted trunk root as the logical session ID on
+    /// re-entry (the G↔R multi-hop chain re-enters while the previous leg
+    /// is still up — the overlap is structural, not a teardown race). The
+    /// re-entering leg gets an INDEPENDENT call id for control, its CDR
+    /// episode and recording upload; the first leg keeps owning the root
+    /// call id (claimed atomically node- and cluster-wide). Default true.
+    /// False derives an independent ID without root linkage (warn-logged).
+    #[serde(default = "default_session_id_live_reentry_adopt")]
+    pub session_id_live_reentry_adopt: bool,
     pub t1_timer: Option<u64>,
     pub t1x64_timer: Option<u64>,
     pub ssl_private_key: Option<String>,
@@ -1912,6 +2134,10 @@ pub struct ProxyConfig {
     pub session_timer_always: bool,
     #[serde(default)]
     pub session_expires: Option<u64>,
+    /// Advertise `Supported: 100rel` (RFC 3262 / PRACK) on outbound INVITEs by
+    /// default. Disabled by default; per-trunk `support_prack` overrides this.
+    #[serde(default)]
+    pub support_prack: bool,
     #[serde(default = "default_rtp_timeout")]
     pub rtp_timeout: Option<u64>,
     #[serde(default = "default_session_cmd_channel_capacity")]
@@ -1943,6 +2169,13 @@ pub struct ProxyConfig {
     /// a built-in IVR; if no rule matches, use `default`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivr_fallback: Option<IvrFallbackConfig>,
+    /// Allow `ivr.exec` result webhooks to target private/loopback hosts.
+    /// The webhook URL arrives via SIP INFO payload parameters (any in-call
+    /// client can supply it), so the default keeps the SSRF guard: only
+    /// public hosts are POSTed. Set `true` for trusted deployments and test
+    /// harnesses whose receivers live on loopback/private addresses.
+    #[serde(default)]
+    pub ivr_exec_webhook_allow_private_hosts: bool,
     #[serde(default)]
     pub recording: Option<RecordingPolicy>,
     /// External realtime inspection service; offline transcript addon is independent.
@@ -1954,6 +2187,16 @@ pub struct ProxyConfig {
     pub generated_db: bool,
     #[serde(default = "default_nat_fix")]
     pub nat_fix: bool,
+    /// Trust out-of-dialog INVITEs whose From user has an ACTIVE REGISTRATION
+    /// from the same source IP as the request. Browser SIP stacks (JsSIP and
+    /// friends) answer REGISTER challenges with digest but fail the initial
+    /// INVITE outright on 401/407 (AUTHENTICATION_ERROR, no retry), so a
+    /// deployment serving browser phones must either exempt registered
+    /// sources or the first call from every page load dies. Security note:
+    /// the source-IP match means a caller must both claim the identity AND
+    /// sit at the IP the registration came from. Default false.
+    #[serde(default)]
+    pub trust_registered_invite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addons: Option<Vec<String>>,
     #[serde(default = "default_passthrough_failure")]
@@ -2250,6 +2493,10 @@ where
 
 #[derive(Default)]
 pub struct DialplanHints {
+    /// Caller URI explicitly rewritten by the matched forward route
+    /// (`from.user` / `from.host` rewrites). Transfer legs re-dial through
+    /// the matched route and present this instead of the original caller.
+    pub rewritten_caller: Option<rsipstack::sip::Uri>,
     pub enable_recording: Option<bool>,
     pub recording: Option<RecordingPolicy>,
     pub bypass_media: Option<bool>,
@@ -2295,6 +2542,9 @@ pub struct DialplanHints {
     /// stamped during routing. `None` when no trunk/route policy applies —
     /// the session then falls back to the global proxy config.
     pub diversion_policy: Option<crate::proxy::routing::DiversionPolicy>,
+    /// Per-trunk override to advertise `Supported: 100rel` (RFC 3262 / PRACK)
+    /// on outbound INVITEs. `None` inherits global `proxy.support_prack`.
+    pub support_prack: Option<bool>,
     /// Concurrency slots acquired during routing policy enforcement. The
     /// session releases them on hangup to avoid leaking the concurrency budget.
     pub concurrency_holds: Vec<crate::call::policy::ConcurrencyHold>,
@@ -2325,6 +2575,7 @@ impl std::fmt::Debug for DialplanHints {
             )
             .field("busy_wait", &self.busy_wait)
             .field("diversion_policy", &self.diversion_policy)
+            .field("support_prack", &self.support_prack)
             .finish()
     }
 }
@@ -2447,6 +2698,26 @@ pub struct RollingConfig {
     /// 3× this window. Default 2s.
     #[serde(default = "default_rolling_hello_interval_secs")]
     pub hello_interval_secs: u64,
+    /// How long the PREDECESSOR keeps serving its handed-over calls during
+    /// the drain window before hanging them up and finishing the handover.
+    /// Hitting the cap hangs up the remaining live calls through their
+    /// sessions so every CDR completes before exit — the in-flight record
+    /// is never orphaned. Default 3600s (== the per-call max duration).
+    #[serde(default = "default_rolling_drain_cap_secs")]
+    pub drain_cap_secs: u64,
+    /// Answer 5xx while draining — 503 to out-of-dialog requests other than
+    /// REGISTER / INVITE / CANCEL, 500 to every OPTIONS — so a load balancer
+    /// that probes this node takes it out of rotation. Default true.
+    ///
+    /// Turn it off when nothing probes this node that way. In a rolling
+    /// handover the successor already owns the public listeners, so these
+    /// replies reach only clients that still hold a connection on the
+    /// draining process: they do no routing work and merely turn requests
+    /// that succeed in steady state into errors for the rest of the window
+    /// (rolling_guard, dev-1 2026-12-10: OPTIONS 200 → 500, MESSAGE 200 →
+    /// 503, SUBSCRIBE 501 → 503).
+    #[serde(default = "default_rolling_drain_reply_5xx")]
+    pub drain_reply_5xx: bool,
 }
 
 /// Rolling handover is disabled by default. Opt in with `[rolling] enabled = true`.
@@ -2467,6 +2738,14 @@ fn default_rolling_bind_wait_secs() -> u64 {
     60
 }
 
+fn default_rolling_drain_reply_5xx() -> bool {
+    true
+}
+
+fn default_rolling_drain_cap_secs() -> u64 {
+    3600
+}
+
 fn default_rolling_hello_interval_secs() -> u64 {
     2
 }
@@ -2479,6 +2758,8 @@ impl Default for RollingConfig {
             bind_wait_secs: default_rolling_bind_wait_secs(),
             handoff_registrations: false,
             hello_interval_secs: default_rolling_hello_interval_secs(),
+            drain_cap_secs: default_rolling_drain_cap_secs(),
+            drain_reply_5xx: default_rolling_drain_reply_5xx(),
         }
     }
 }
@@ -2781,6 +3062,7 @@ impl Default for ProxyConfig {
         Self {
             presence_sweep_secs: None,
             locator_sweep_secs: None,
+            ivr_exec_webhook_allow_private_hosts: false,
             acl_rules: Some(vec!["allow all".to_string(), "deny all".to_string()]),
             ua_white_list: Some(vec![]),
             ua_black_list: Some(vec![]),
@@ -2788,6 +3070,8 @@ impl Default for ProxyConfig {
             addr: "0.0.0.0".to_string(),
             session_id_length: default_session_id_length(),
             session_id_header_mode: Default::default(),
+            session_id_device_custom_root: false,
+            session_id_live_reentry_adopt: true,
             session_id_inherit_callid: default_session_id_inherit_callid(),
             session_id_default_header: None,
             modules: Some(vec![
@@ -2836,6 +3120,7 @@ impl Default for ProxyConfig {
             session_timer: true,
             session_timer_always: false,
             session_expires: Some(600),
+            support_prack: false,
             rtp_timeout: default_rtp_timeout(),
             session_cmd_channel_capacity: default_session_cmd_channel_capacity(),
             session_state_channel_capacity: default_session_state_channel_capacity(),
@@ -2853,6 +3138,7 @@ impl Default for ProxyConfig {
             generated_dir: default_generated_config_dir(),
             generated_db: false,
             nat_fix: true,
+            trust_registered_invite: false,
             addons: None,
             passthrough_failure: true,
             video_codecs: default_video_codecs(),
@@ -2907,6 +3193,7 @@ impl Default for CallRecordConfig {
             channel_capacity: default_call_record_channel_capacity(),
             batch_size: default_call_record_batch_size(),
             track_queue_latency: false,
+            fallback_dir: None,
             storage: CallRecordStorageConfig::Local {
                 #[cfg(target_os = "windows")]
                 root: "./config/cdr".to_string(),
@@ -2973,6 +3260,7 @@ impl Default for Config {
             cluster: None,
             outbound: None,
             realtime: None,
+            cipher: None,
             max_audio_download_bytes: default_max_audio_download_bytes(),
         }
     }
@@ -2998,9 +3286,25 @@ impl Config {
     }
 
     pub fn load(path: &str) -> Result<Self, Error> {
-        let mut config: Self = toml::from_str(
-            &std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{}: {}", e, path))?,
-        )?;
+        let contents =
+            std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{}: {}", e, path))?;
+        let doc: toml::Value = toml::from_str(&contents)?;
+        if doc.get("cipher").and_then(|c| c.get("http")).is_some() {
+            // The sync loader runs before any async runtime exists (one-shot
+            // CLI commands), so the remote cipher cannot serve it. Values
+            // stay as envelopes; the async boot path decrypts them.
+            tracing::warn!(
+                "sync Config::load cannot decrypt [cipher.http] values; \
+                 use the async boot path for the server process"
+            );
+        }
+        let mut config: Self = doc.try_into()?;
+        if std::env::var("RUSTPBX_DEMO_MODE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false)
+        {
+            config.demo_mode = true;
+        }
         config.ensure_recording_defaults();
         Ok(config)
     }
@@ -3009,7 +3313,37 @@ impl Config {
         let contents = tokio::fs::read_to_string(path)
             .await
             .map_err(|e| anyhow::anyhow!("{}: {}", e, path))?;
-        let mut config: Self = toml::from_str(&contents)?;
+        Self::from_document_async(&contents).await
+    }
+
+    /// Parse + deserialize a config document, decrypting `[cipher.http]`
+    /// protected values through the config-scoped cipher first. The key
+    /// material lives on the remote service, so there is no bootstrap
+    /// problem: the section itself stays plaintext.
+    pub async fn from_document_async(contents: &str) -> Result<Self, Error> {
+        let mut doc: toml::Value = toml::from_str(contents)?;
+        let section: Option<CipherConfig> = doc
+            .get("cipher")
+            .cloned()
+            .and_then(|value| value.try_into().ok());
+        let handles = rustpbx_crypto::build_from_config(section.as_ref().and_then(|c| c.http.as_ref()))
+            .map_err(|e| anyhow::anyhow!("cipher init failed: {e}"))?;
+        if section.as_ref().and_then(|c| c.http.as_ref()).is_some() {
+            rustpbx_crypto::walk::decode_toml_values(
+                handles.config.as_ref(),
+                rustpbx_crypto::CipherScope::Config,
+                &mut doc,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("cipher decrypt of config failed: {e}"))?;
+        }
+        let mut config: Self = doc.try_into()?;
+        if std::env::var("RUSTPBX_DEMO_MODE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false)
+        {
+            config.demo_mode = true;
+        }
         config.ensure_recording_defaults();
         Ok(config)
     }
@@ -3046,7 +3380,7 @@ impl Config {
             quality_stats: media.map(|m| m.quality_stats.clone()).unwrap_or_default(),
             volume_stats: media.map(|m| m.volume_stats.clone()).unwrap_or_default(),
             // The media section may override the platform default; absent →
-            // `auto` (serde default of `InbandDtmfMode`).
+            // `off` (serde default of `InbandDtmfMode`).
             inband_dtmf: media
                 .map(|m| m.inband_dtmf)
                 .unwrap_or_default(),
@@ -3064,15 +3398,19 @@ impl Config {
         SipContactConfig {
             sip_external_ip: self.sip_external_ip.clone(),
             auto_sip_external_ip: self.auto_sip_external_ip.clone(),
+            rtp_bind_ip: None,
             local_networks: parse_local_networks(&self.local_networks),
             contact_lan_use_bind: self.contact_lan_use_bind,
             sip_contact_always_bind: self.sip_contact_always_bind,
         }
     }
 
-    pub fn synthetic_default_network_profile(&self) -> NetworkProfile {
+    /// Build the default network profile from top-level global RTP / SIP
+    /// Contact settings. Used when `default_network_profile` is unset (or does
+    /// not match any named `[[network_profile]]`).
+    pub fn default_network_profile(&self) -> NetworkProfile {
         NetworkProfile {
-            id: "default".to_string(),
+            id: DEFAULT_NETWORK_PROFILE_ID.to_string(),
             label: Some("Default".to_string()),
             description: Some("Derived from top-level RTP/SIP Contact settings".to_string()),
             external_ip: self.external_ip.clone(),
@@ -3088,42 +3426,35 @@ impl Config {
         }
     }
 
-    pub fn effective_network_profiles(&self) -> Vec<NetworkProfile> {
-        if self.network_profiles.is_empty() {
-            return vec![self.synthetic_default_network_profile()];
-        }
-        self.network_profiles.clone()
+    /// Resolve the active default network profile: if `default_network_profile`
+    /// names a configured `[[network_profile]]`, return it; otherwise build
+    /// the default profile from top-level global config.
+    pub fn resolved_default_network_profile(&self) -> NetworkProfile {
+        self.default_network_profile
+            .as_deref()
+            .and_then(|id| self.network_profile(id))
+            .unwrap_or_else(|| self.default_network_profile())
     }
 
     pub fn default_network_profile_id(&self) -> String {
         self.default_network_profile
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| {
-                self.network_profiles
-                    .first()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| "default".to_string())
-            })
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(DEFAULT_NETWORK_PROFILE_ID)
+            .to_string()
     }
 
+    /// Look up a user-configured named `[[network_profile]]` by id.
     pub fn network_profile(&self, id: &str) -> Option<NetworkProfile> {
         let trimmed = id.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(found) = self
-            .network_profiles
+        self.network_profiles
             .iter()
             .find(|p| p.id == trimmed)
             .cloned()
-        {
-            return Some(found);
-        }
-        if trimmed == "default" && self.network_profiles.is_empty() {
-            return Some(self.synthetic_default_network_profile());
-        }
-        None
     }
 
     pub fn recorder_path(&self) -> String {
@@ -3174,6 +3505,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_drain_reply_5xx_defaults_on_and_can_be_turned_off() {
+        // Default: on (load balancers that probe with OPTIONS rely on it).
+        assert!(RollingConfig::default().drain_reply_5xx);
+        // (`[rolling]` is deserialized as this struct.)
+        let cfg = toml::from_str::<RollingConfig>("enabled = true\n").expect("parse");
+        assert!(cfg.drain_reply_5xx);
+        // Explicit opt-out for nodes that nothing probes this way.
+        let cfg = toml::from_str::<RollingConfig>("enabled = true\ndrain_reply_5xx = false\n")
+            .expect("parse");
+        assert!(!cfg.drain_reply_5xx);
+    }
 
     #[test]
     fn console_acl_bootstrap_defaults_to_loopback_only() {
@@ -4073,6 +4417,18 @@ bucket = "default-recordings"
     }
 
     #[test]
+    fn test_support_prack_defaults_off_and_deserializes() {
+        assert!(!ProxyConfig::default().support_prack);
+
+        let omitted: ProxyConfig = toml::from_str("addr = \"127.0.0.1\"").unwrap();
+        assert!(!omitted.support_prack);
+
+        let enabled: ProxyConfig =
+            toml::from_str("addr = \"127.0.0.1\"\nsupport_prack = true").unwrap();
+        assert!(enabled.support_prack);
+    }
+
+    #[test]
     fn test_rtp_config_uses_proxy_addr_for_bind_ip() {
         let mut config = Config::default();
         config.proxy.addr = "198.51.100.10".to_string();
@@ -4182,6 +4538,7 @@ bucket = "default-recordings"
         let config: Config = toml::from_str(raw).unwrap();
         assert_eq!(config.network_profiles.len(), 2);
         assert_eq!(config.default_network_profile_id(), "wan");
+        assert_eq!(config.resolved_default_network_profile().id, "wan");
         let wan = config.network_profile("wan").unwrap();
         assert_eq!(wan.external_ip.as_deref(), Some("203.0.113.10"));
         assert_eq!(
@@ -4216,11 +4573,10 @@ bucket = "default-recordings"
     }
 
     #[test]
-    fn test_effective_network_profiles_synthetic_when_empty() {
+    fn test_resolved_default_network_profile_when_empty() {
         let config = Config::default();
-        let profiles = config.effective_network_profiles();
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].id, "default");
+        let profile = config.resolved_default_network_profile();
+        assert_eq!(profile.id, "default");
     }
 
     #[test]
@@ -4433,5 +4789,158 @@ bucket = "default-recordings"
         cloned2.http_addr = "0.0.0.0:9999".to_string();
         assert_ne!(original.http_addr, cloned2.http_addr);
         assert_eq!(original.http_addr, "127.0.0.1:8080");
+    }
+
+    /// Mock config-scope cipher service for the bootstrap test below.
+    async fn spawn_mock_cipher_service() -> String {
+        use axum::routing::post;
+        async fn handle(
+            axum::Json(request): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let op = request["op"].as_str().unwrap_or_default().to_string();
+            let items: Vec<String> = request["items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let out: Vec<String> = items
+                .iter()
+                .map(|item| match op.as_str() {
+                    "enc" => format!("e1.cfg.{item}"),
+                    _ => item.strip_prefix("e1.cfg.").map(str::to_string).unwrap_or_else(|| item.clone()),
+                })
+                .collect();
+            axum::Json(serde_json::json!({ "items": out }))
+        }
+        let app = axum::Router::new().route("/cipher", post(handle));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/cipher", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok(); });
+        address
+    }
+
+    #[tokio::test]
+    async fn from_document_async_decrypts_envelope_values_through_the_cipher() {
+        let endpoint = spawn_mock_cipher_service().await;
+        let doc = format!(
+            r#"
+http_addr = "127.0.0.1:8080"
+
+[proxy]
+addr = "::"
+
+[cipher.http]
+endpoint = "{endpoint}"
+
+[console]
+session_secret = "e1.cfg.sk-real-secret"
+"#
+        );
+        let config = Config::from_document_async(&doc).await.expect("decrypt config");
+        // The envelope value arrived decrypted; the [cipher] section itself
+        // stays untouched (bootstrap).
+        assert_eq!(config.console.as_ref().unwrap().session_secret, "sk-real-secret");
+        assert_eq!(
+            config.cipher.as_ref().unwrap().http.as_ref().unwrap().endpoint,
+            endpoint
+        );
+    }
+
+    /// Boot-document decryption must reach every secret-bearing runtime
+    /// surface: console signing, TURN REST credential minting (ice_servers)
+    /// and object-storage credentials (storage / sipflow upload). The
+    /// behavioral pin is the exact coturn-compatible HMAC vector — an
+    /// envelope string used as the TURN secret would silently mint garbage.
+    #[tokio::test]
+    async fn boot_decryption_covers_turn_and_object_storage_secrets() {
+        let endpoint = spawn_mock_cipher_service().await;
+        let doc = format!(
+            r#"
+[proxy]
+addr = "127.0.0.1"
+
+[cipher.http]
+endpoint = "{endpoint}"
+
+[console]
+session_secret = "e1.cfg.console-signing-secret"
+
+[[ice_servers]]
+urls = ["stun:stun.example.com:3478"]
+[[ice_servers]]
+urls = ["turn:turn.example.com:3478", "turns:turn.example.com:5349"]
+secrete = "e1.cfg.interop-secret"
+
+[storage]
+type = "s3"
+vendor = "aliyun"
+bucket = "oss-bucket"
+access_key = "e1.cfg.oss-ak"
+secret_key = "e1.cfg.oss-sk"
+endpoint = "https://oss-cn.aliyuncs.com"
+
+[sipflow]
+type = "local"
+root = "/tmp/sipflow-test"
+
+[sipflow.upload]
+type = "s3"
+vendor = "aliyun"
+bucket = "flow-bucket"
+access_key = "e1.cfg.flow-ak"
+secret_key = "e1.cfg.flow-sk"
+endpoint = "https://oss-cn.aliyuncs.com"
+root = "flows"
+"#
+        );
+        let config = Config::from_document_async(&doc).await.expect("decrypt config");
+
+        assert_eq!(
+            config.console.as_ref().unwrap().session_secret,
+            "console-signing-secret"
+        );
+        assert_eq!(
+            config.ice_servers.as_ref().unwrap()[1].secrete.as_deref(),
+            Some("interop-secret")
+        );
+        match config.storage.as_ref().unwrap() {
+            StorageConfig::S3 {
+                access_key,
+                secret_key,
+                ..
+            } => {
+                assert_eq!(access_key.as_deref(), Some("oss-ak"));
+                assert_eq!(secret_key.as_deref(), Some("oss-sk"));
+            }
+            other => panic!("unexpected storage config: {other:?}"),
+        }
+        let sipflow_upload = match config.sipflow.as_ref().unwrap() {
+            SipFlowConfig::Local { upload, .. } => upload.as_ref().unwrap(),
+            other => panic!("unexpected sipflow config: {other:?}"),
+        };
+        match sipflow_upload {
+            SipFlowUploadConfig::S3 {
+                access_key,
+                secret_key,
+                ..
+            } => {
+                assert_eq!(access_key.as_deref(), Some("flow-ak"));
+                assert_eq!(secret_key.as_deref(), Some("flow-sk"));
+            }
+            other => panic!("unexpected sipflow upload config: {other:?}"),
+        }
+
+        // Behavioral: minting uses the DECRYPTED secret — the credential must
+        // equal the reference vector for "interop-secret" (see
+        // test_turn_rest_ice_servers_match_miuturn).
+        let servers = config.browser_ice_servers(4_102_441_200).unwrap();
+        assert_eq!(servers[1].username.as_deref(), Some("4102444800:rustpbx"));
+        assert_eq!(
+            servers[1].credential.as_deref(),
+            Some("+dOIp7n9DHzIT8uNfVz8tNFZoLs=")
+        );
     }
 }

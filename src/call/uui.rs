@@ -50,6 +50,13 @@ pub struct CcUui {
     /// legs so the consulted side can render the customer, not the
     /// consulting extension.
     pub caller: Option<String>,
+    /// Verified business parent of a device-dialed consultation
+    /// (`consult-parent=<session id>`). Stamped only toward another
+    /// configured PBX (home-proxy routing); see
+    /// `call::session_id::extract_peer_consultation_ids`.
+    pub consult_parent: Option<String>,
+    /// Originator's consultation ID (`consult-session=<session id>`).
+    pub consult_session: Option<String>,
 }
 
 /// Leg roles the `leg=` UUI parameter may carry. Each maps to a dial intent
@@ -78,6 +85,8 @@ pub fn parse_uui(value: &str) -> Option<CcUui> {
     let mut skill_group = None;
     let mut leg = None;
     let mut caller = None;
+    let mut consult_parent = None;
+    let mut consult_session = None;
     for param in parts {
         let param = param.trim();
         let (k, v) = match param.split_once('=') {
@@ -97,6 +106,20 @@ pub fn parse_uui(value: &str) -> Option<CcUui> {
             "skill" => skill_group = Some(v.to_string()),
             "leg" if !v.is_empty() => leg = Some(v.to_string()),
             "caller" if !v.is_empty() => caller = Some(v.to_string()),
+            "consult-parent" if !v.is_empty() => {
+                consult_parent = Some(
+                    urlencoding::decode(v)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| v.to_string()),
+                )
+            }
+            "consult-session" if !v.is_empty() => {
+                consult_session = Some(
+                    urlencoding::decode(v)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| v.to_string()),
+                )
+            }
             _ => {}
         }
     }
@@ -111,6 +134,8 @@ pub fn parse_uui(value: &str) -> Option<CcUui> {
         skill_group,
         leg,
         caller,
+        consult_parent,
+        consult_session,
     })
 }
 
@@ -251,6 +276,122 @@ pub fn build_uui_header(
     )
 }
 
+/// Append URL-encoded parameters to a UUI header value (`k=v;k2=v2`).
+pub fn append_uui_params(value: &str, params: &[(&str, &str)]) -> String {
+    let mut out = value.to_string();
+    for (key, value) in params {
+        out.push(';');
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&urlencoding::encode(value));
+    }
+    out
+}
+
+/// Read one parameter from a (possibly non-CC) UUI header value such as
+/// `consult-state=talk;k=v`. Values are URL-decoded like `qn`.
+pub fn uui_param(value: &str, key: &str) -> Option<String> {
+    value.split(';').skip(1).find_map(|param| {
+        let (k, v) = param.trim().split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| {
+                urlencoding::decode(v.trim())
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| v.trim().to_string())
+            })
+    })
+}
+
+/// Whether any UUI header carries one of the named parameters.
+pub fn uui_param_present(headers: &[Header], keys: &[&str]) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case(UUI_HEADER_NAME))
+        .any(|h| keys.iter().any(|k| uui_param(&h.value(), k).is_some()))
+}
+
+/// Drop the named parameters from every UUI header carrying them (in place).
+pub fn remove_uui_params(headers: &mut Vec<Header>, keys: &[&str]) {
+    for header in headers.iter_mut() {
+        if !header.name().eq_ignore_ascii_case(UUI_HEADER_NAME) {
+            continue;
+        }
+        let value = header.value().to_string();
+        let parts: Vec<&str> = value.split(';').collect();
+        let kept: Vec<&str> = parts
+            .iter()
+            .filter(|p| {
+                let key = p.split('=').next().unwrap_or(p).trim();
+                !keys.iter().any(|k| key.eq_ignore_ascii_case(k))
+            })
+            .copied()
+            .collect();
+        if kept.len() != parts.len() {
+            *header = Header::Other(UUI_HEADER_NAME.to_string(), kept.join(";"));
+        }
+    }
+}
+
+/// Set (replace or append) one URL-encoded parameter on the existing CC UUI
+/// header. A request without a CC UUI header is left untouched.
+pub fn set_uui_param(headers: &mut Vec<Header>, key: &str, value: &str) {
+    let existing = headers.iter().position(|h| {
+        h.name().eq_ignore_ascii_case(UUI_HEADER_NAME) && parse_uui(&h.value()).is_some()
+    });
+    let Some(pos) = existing else {
+        return;
+    };
+    let current = headers[pos].value().to_string();
+    let kept: Vec<&str> = current
+        .split(';')
+        .filter(|p| {
+            let k = p.split('=').next().unwrap_or(p).trim();
+            !k.eq_ignore_ascii_case(key)
+        })
+        .collect();
+    headers[pos] = Header::Other(
+        UUI_HEADER_NAME.to_string(),
+        format!(
+            "{};{}={}",
+            kept.join(";"),
+            key,
+            urlencoding::encode(value)
+        ),
+    );
+}
+
+/// Stamp the additive consultation identity onto the CC UUI header
+/// (`consult-parent=` / `consult-session=` data segments, URL-encoded like
+/// `qn`). Merges into an existing CC UUI header, replacing any previous
+/// consult params; a request without a CC UUI header is left untouched —
+/// the consult chain then correlates through the Session-ID header alone,
+/// and inventing a UUI header here would fork the root-adoption channel.
+pub fn set_uui_consult_params(headers: &mut Vec<Header>, parent: &str, child: &str) {
+    let existing = headers.iter().position(|h| {
+        h.name().eq_ignore_ascii_case(UUI_HEADER_NAME) && parse_uui(&h.value()).is_some()
+    });
+    let Some(pos) = existing else {
+        return;
+    };
+    let encode = |v: &str| urlencoding::encode(v).into_owned();
+    let params = format!(
+        ";consult-parent={};consult-session={}",
+        encode(parent),
+        encode(child)
+    );
+    let stripped = headers[pos]
+        .value()
+        .split(';')
+        .filter(|p| {
+            let key = p.split('=').next().unwrap_or(p).trim().to_ascii_lowercase();
+            key != "consult-parent" && key != "consult-session"
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    headers[pos] = Header::Other(UUI_HEADER_NAME.to_string(), format!("{stripped}{params}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +411,38 @@ mod tests {
         assert_eq!(uui.queue_name.as_deref(), Some("Sales Hotline"));
         assert_eq!(uui.skill_group.as_deref(), Some("sg-1"));
         assert!(uui.leg.is_none());
+    }
+
+    /// The consultation identity merges into the existing CC UUI header
+    /// (params replaced, never duplicated) and leaves a request without a
+    /// CC UUI header untouched — the root-adoption channel is never forked.
+    #[test]
+    fn consult_params_merge_into_existing_cc_uui_only() {
+        let mut headers = vec![
+            Header::Other("Max-Forwards".into(), "70".into()),
+            build_uui_header("root-1", Some("sales"), None, None, Some("agent")),
+        ];
+        set_uui_consult_params(&mut headers, "parent-1", "child-1");
+        let uui = extract_cc_uui_from_slice(&headers).expect("CC UUI survives");
+        assert_eq!(uui.session_id, "root-1");
+        assert_eq!(uui.queue_id.as_deref(), Some("sales"));
+        assert_eq!(uui.leg.as_deref(), Some("agent"));
+        assert_eq!(uui.consult_parent.as_deref(), Some("parent-1"));
+        assert_eq!(uui.consult_session.as_deref(), Some("child-1"));
+        assert_eq!(
+            headers.iter().filter(|h| h.name().eq_ignore_ascii_case(UUI_HEADER_NAME)).count(),
+            1,
+            "never a second UUI header"
+        );
+        // Re-stamping replaces instead of appending.
+        set_uui_consult_params(&mut headers, "parent-2", "child-2");
+        let uui = extract_cc_uui_from_slice(&headers).unwrap();
+        assert_eq!(uui.consult_parent.as_deref(), Some("parent-2"));
+        assert_eq!(uui.consult_session.as_deref(), Some("child-2"));
+
+        let mut bare = vec![Header::Other("Max-Forwards".into(), "70".into())];
+        set_uui_consult_params(&mut bare, "parent-1", "child-1");
+        assert!(bare.iter().all(|h| !h.name().eq_ignore_ascii_case(UUI_HEADER_NAME)));
     }
 
     #[test]

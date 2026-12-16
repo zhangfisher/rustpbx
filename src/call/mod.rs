@@ -53,6 +53,78 @@ pub use cookie::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CdrSuppressedMarker;
 
+/// Local recording ownership transfer, including the successor's Drop safety net.
+#[derive(Clone, Debug, Default)]
+pub struct RecordingHandoff(std::sync::Arc<parking_lot::Mutex<RecordingHandoffState>>);
+
+#[derive(Debug, Default)]
+enum RecordingHandoffState {
+    #[default]
+    Pending,
+    Delivered {
+        identity: TransferredRecordIdentity,
+        segments: Vec<crate::callrecord::RecordingSegment>,
+    },
+    Closed,
+}
+
+impl RecordingHandoff {
+    pub(crate) fn deliver(
+        &self,
+        identity: TransferredRecordIdentity,
+        segments: &mut Vec<crate::callrecord::RecordingSegment>,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    ) -> bool {
+        let mut state = self.0.lock();
+        if !matches!(*state, RecordingHandoffState::Pending) {
+            let _ = reply.send(false);
+            return false;
+        }
+        if reply.send(true).is_err() {
+            return false;
+        }
+        *state = RecordingHandoffState::Delivered {
+            identity,
+            segments: std::mem::take(segments),
+        };
+        true
+    }
+
+    pub(crate) fn committed_or_close(&self) -> bool {
+        let mut state = self.0.lock();
+        // The deadline can win while the acknowledgement is being delivered.
+        // Decide ownership under the same lock as delivery.
+        if matches!(*state, RecordingHandoffState::Delivered { .. }) {
+            return true;
+        }
+        *state = RecordingHandoffState::Closed;
+        false
+    }
+
+    pub(crate) fn take(
+        &self,
+    ) -> Option<(TransferredRecordIdentity, Vec<crate::callrecord::RecordingSegment>)> {
+        match std::mem::replace(&mut *self.0.lock(), RecordingHandoffState::Closed) {
+            RecordingHandoffState::Delivered { identity, segments } => Some((identity, segments)),
+            _ => None,
+        }
+    }
+}
+
+/// Captured exact replaced actor; the logical root registry key can be reused.
+#[derive(Clone)]
+pub struct ReplacedSessionRecord {
+    pub root_session_id: String,
+    pub handle: crate::proxy::proxy_call::sip_session::SipSessionHandle,
+    pub recordings: RecordingHandoff,
+}
+
+/// Persistent record ID adopted by a successfully replaced SIP session.
+/// Read by the CC addon to key the transferred call's CDR row on the id the
+/// replacement adopted.
+#[derive(Clone, Debug)]
+pub struct TransferredRecordIdentity(pub String);
+
 /// Attended-transfer REFER-Replaces chain: marker on the REPLACEMENT session
 /// — its target leg is a RFC 3891 auto-answered transfer. The CC hook admits
 /// the connect even though the replaced dialog's release already pushed the
@@ -317,12 +389,23 @@ impl Location {
         let Some(home_proxy) = self.home_proxy.as_ref() else {
             return false;
         };
-        match self_ident {
+        let result = match self_ident {
             Some(self_addr) => self_addr.addr.to_string() != home_proxy.addr.to_string(),
             // Unknown self identity: deliver through the home node, which is
             // authoritative for its own registrations.
             None => true,
-        }
+        };
+        tracing::debug!(
+            cluster_enabled,
+            home_proxy = ?home_proxy,
+            self_ident = ?self_ident,
+            aor = %self.aor,
+            registered_aor = ?self.registered_aor,
+            destination = ?self.destination,
+            routes_via_home = result,
+            "routes_via_remote_home_proxy decision"
+        );
+        result
     }
 }
 
@@ -1385,6 +1468,10 @@ pub struct Dialplan {
     /// routing hints are applied. `None` → the session falls back to globals.
     pub diversion_policy: Option<crate::proxy::routing::DiversionPolicy>,
 
+    /// Per-trunk override to advertise `Supported: 100rel` (RFC 3262 / PRACK)
+    /// on outbound INVITEs (`None` inherits global `proxy.support_prack`).
+    pub support_prack: Option<bool>,
+
     /// Headers modified/added by routing (rewrite rules, trunk config, HTTP router).
     /// When present, these take priority over the original SIP request headers
     /// when building CallInfo for application flows (IVR, voicemail, etc.).
@@ -1455,6 +1542,7 @@ impl Dialplan {
             audio_profile: self.audio_profile.clone(),
             busy_wait: self.busy_wait.clone(),
             diversion_policy: self.diversion_policy,
+            support_prack: self.support_prack,
             routed_headers: self.routed_headers.clone(),
             concurrency_holds: self.concurrency_holds.clone(),
             concurrent_call_lease: Default::default(),
@@ -1658,6 +1746,7 @@ impl Dialplan {
             audio_profile: None,
             busy_wait: None,
             diversion_policy: None,
+            support_prack: None,
             routed_headers: None,
             concurrency_holds: Arc::new(Mutex::new(Vec::new())),
             concurrent_call_lease: concurrent_call_limiter::ConcurrentCallLease::default(),

@@ -1775,9 +1775,11 @@ action = { type = "transfer", target = "100" }
         // Trigger webhook entry — it will fail (connection refused)
         stack.dtmf("1");
 
-        // On error the IVR should fall back: re-enter current menu (re-play greeting)
+        // On error the IVR should fall back: re-enter current menu (re-play greeting).
+        // 5s, not 2s: Windows retries a refused loopback connect for ~2s before
+        // reporting the error, while Linux fails it immediately.
         stack
-            .assert_cmd(2000, "PlayPrompt-fallback-greeting", |c| {
+            .assert_cmd(5000, "PlayPrompt-fallback-greeting", |c| {
                 matches!(c, CallCommand::Play { .. })
             })
             .await;
@@ -3172,6 +3174,7 @@ action = { type = "transfer", target = "100" }
                 held_leg: Some(crate::call::domain::LegId::from("callee")),
                 initiator_leg: crate::call::domain::LegId::from("callee"),
                 webhook_url: None,
+                webhook_allow_private_hosts: false,
                 app_name: "ivr".into(),
                 metadata: serde_json::Value::Null,
             });

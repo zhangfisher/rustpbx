@@ -227,6 +227,29 @@ impl std::ops::Deref for SessionExtensions {
 #[derive(Clone)]
 pub struct OriginatingAgentSnapshot(pub crate::call::app::agent_registry::AgentRecord);
 
+/// Core-normalized terminal `hangup_by` (`agent` / `caller` / `callee` /
+/// `system` / `transfer` / `unknown`), computed once from the FIRST-BYE
+/// dialog's actual leg role and inserted into the session extension bag
+/// before `on_call_ended` hooks run. Addons (CC `cc_calls`) persist this
+/// exact value instead of re-deriving the CC-centric
+/// `CallRecordHangupReason::initiator()`, so every consumer surface (RWI
+/// `call_hangup`, CDR metadata, `cc_calls`) agrees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedHangupBy(pub String);
+
+/// The peer's control ID that owns the shared CC reservation.
+#[derive(Clone)]
+/// Visible to the CC addon: the peer-delivery binding keys on this control
+/// id (`agent_binding_session_id`).
+pub struct PeerDispatchSessionId(pub String);
+
+/// Active parent verified from the authenticated agent's occupied call.
+#[derive(Clone)]
+pub struct VerifiedConsultationParent {
+    pub binding_session_id: String,
+    pub root_session_id: String,
+}
+
 /// Lightweight context passed to every session-hook callback.
 /// All fields are cheaply cloneable.
 pub struct CallSessionContext {
@@ -238,6 +261,9 @@ pub struct CallSessionContext {
     /// inherited across transfers). `None` means this session is the root —
     /// resolve with `session_id`. See `call::uui` / RFC 7433 UUI.
     pub root_session_id: Option<String>,
+    /// Control session that owns this session's IVR/queue visit on a split
+    /// trunk re-entry (or the peer dispatch's). `None` for ordinary calls.
+    pub routing_session_id: Option<String>,
     /// Original caller URI / number as it arrived.
     pub caller: String,
     /// Original callee URI / number as it arrived.
@@ -283,9 +309,9 @@ pub struct CallSessionContext {
     /// agent differs from the session attribution: a customer-anchored blind
     /// transfer hands the SESSION attribution to the target only at the
     /// answer edge, while the target leg's ring/connect events and the
-    /// transferor's departure must resolve to their own leg's agent. Filled
-    /// only for transfer-target legs (`transfer-*`); `None` keeps the
-    /// session-attribution resolution everywhere else.
+    /// transferor's departure must resolve to their own leg's agent.
+    /// Terminal transfer-room callbacks carry the agent on the retained leg.
+    /// `None` leaves identity resolution to the session attribution.
     pub leg_agent_id: Option<String>,
 }
 
@@ -311,6 +337,7 @@ impl Clone for CallSessionContext {
             session_id: self.session_id.clone(),
             leg_generation: self.leg_generation,
             root_session_id: self.root_session_id.clone(),
+            routing_session_id: self.routing_session_id.clone(),
             caller: self.caller.clone(),
             callee: self.callee.clone(),
             connected_callee: self.connected_callee.clone(),

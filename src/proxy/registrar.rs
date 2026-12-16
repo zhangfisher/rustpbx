@@ -3,7 +3,10 @@ use crate::call::user::SipUser;
 use crate::call::{Location, TransactionCookie};
 use crate::config::ProxyConfig;
 use crate::metrics;
-use crate::proxy::locator::{LocatorEvent, locations_without_active_bindings};
+use crate::proxy::locator::{
+    LocatorEvent, StreamBindingLiveness, locations_without_active_bindings,
+    locations_without_active_bindings_with_stream_liveness,
+};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use rsipstack::sip::prelude::HeadersExt;
@@ -673,7 +676,7 @@ impl ProxyModule for RegistrarModule {
                     .original
                     .user_agent_header()
                     .map(|header| header.value().to_string()),
-                home_proxy,
+                home_proxy: home_proxy.clone(),
                 outbound_trunk: None,
             };
 
@@ -681,42 +684,32 @@ impl ProxyModule for RegistrarModule {
                 location.transport = destination.r#type;
             }
 
-            let _event_guard = self.server.locator_event_lock.lock().await;
-            // An existing identity keeps its business presence when renewing
-            // or adding a Contact; only a new registration starts a login.
-            let is_refresh = if location.expires == 0 {
-                false
-            } else {
-                match self.server.locator
-                    .has_active_bindings(user.username.as_str(), user.realm.as_deref())
-                    .await
-                {
-                    Ok(active) => active,
-                    Err(e) => {
-                        info!("failed to verify registration bindings: {:?}", e);
-                        metrics::sip::registration_failed(&realm, "storage_error");
-                        tx.reply(rsipstack::sip::StatusCode::ServiceUnavailable).await.ok();
-                        return Ok(ProxyAction::Abort);
-                    }
-                }
-            };
-            match self
-                .server
-                .locator
-                .register(
-                    user.username.as_str(),
-                    user.realm.as_deref(),
-                    location.clone(),
-                )
-                .await
-            {
-                Ok(_) => {
+            match self.server.locator.register_serialized(
+                user.username.as_str(),
+                user.realm.as_deref(),
+                location.clone(),
+                &self.server.locator_event_lock,
+            ).await {
+                Ok((_event_guard, is_refresh)) => {
                     metrics::sip::registration_succeeded(&realm);
                     if let Some(locator_events) = &self.server.locator_events {
                         if location.expires == 0 {
-                            let removed = locations_without_active_bindings(
+                            // Judge the remaining bindings by reachability, not
+                            // mere presence: a sibling binding whose stream
+                            // connection is already gone (died inside the
+                            // unregister grace, so it lingers until its TTL)
+                            // must not keep this logout from ending the user's
+                            // registration — and the CC login interval behind
+                            // it. Peer-homed bindings stay their node's to
+                            // judge; UDP bindings and unanswerable queries
+                            // fail open to the plain remaining-bindings check.
+                            let removed = locations_without_active_bindings_with_stream_liveness(
                                 self.server.locator.as_ref().as_ref(),
                                 vec![location],
+                                &StreamBindingLiveness::attached(
+                                    self.server.endpoint.inner.clone(),
+                                ),
+                                home_proxy.as_ref(),
                             )
                             .await;
                             if let Some(location) = removed.into_iter().next() {

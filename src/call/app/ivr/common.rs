@@ -291,11 +291,17 @@ pub(crate) fn node_delay(delay_ms: u64) -> Duration {
 pub async fn execute_action(
     action: &EntryAction,
     wait_for_result: bool,
+    transfer_timeouts: Option<crate::call::domain::TransferTimeouts>,
     ctrl: &mut CallController,
     ctx: &ApplicationContext,
     sess: &mut SessionData,
     tts_service: Option<&Arc<TtsService>>,
 ) -> anyhow::Result<ActionResult> {
+    if transfer_timeouts.is_some()
+        && (!wait_for_result || !matches!(action, EntryAction::Transfer { .. }))
+    {
+        return Err(anyhow::anyhow!("transfer_timeouts require an awaited transfer action"));
+    }
     match action {
         EntryAction::Transfer {
             target,
@@ -318,7 +324,7 @@ pub async fn execute_action(
                 t.push_str(&query);
             }
             if wait_for_result {
-                ctrl.transfer_await_result(t, headers.clone()).await?;
+                ctrl.transfer_await_result(t, headers.clone(), transfer_timeouts).await?;
                 return Ok(ActionResult::WaitFor(WaitEvent::TransferResult));
             }
             if !headers.is_empty() {
@@ -778,15 +784,11 @@ pub async fn execute_action(
                     ctrl.play_audio(a, false).await?;
                 }
             }
-            let recording_path = format!(
-                "recordings/{}/{}.wav",
-                sess.variables
-                    .get("session_id")
-                    .unwrap_or(&"unknown".into()),
-                chrono::Utc::now().format("%Y%m%d_%H%M%S")
-            );
+            // Empty path delegates path generation to SipSession so torecord
+            // uses the unified `{recording_output_dir}/{session_id}_{seq}_{label}.wav`
+            // layout instead of a hardcoded relative directory.
             ctrl.start_recording(
-                recording_path,
+                String::new(),
                 max_duration_secs.map(|s| Duration::from_secs(s as u64)),
                 *beep,
             )

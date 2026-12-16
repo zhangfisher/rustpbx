@@ -11,7 +11,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use crate::file_identity;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, OnceLock,
@@ -199,17 +203,16 @@ fn changed() -> SearchError {
     )
 }
 
-fn identity(metadata: &fs::Metadata) -> String {
-    format!("{}-{}", metadata.dev(), metadata.ino())
-}
-
 fn open_regular(path: &Path) -> Result<File, SearchError> {
     #[cfg(target_os = "linux")]
     const NO_FOLLOW: i32 = 0x20000;
     #[cfg(target_os = "macos")]
     const NO_FOLLOW: i32 = 0x100;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     const NO_FOLLOW: i32 = 0;
+    // FILE_FLAG_OPEN_REPARSE_POINT: open a symlink itself instead of its target.
+    #[cfg(windows)]
+    const NO_FOLLOW: u32 = 0x0020_0000;
     let before = fs::symlink_metadata(path)?;
     if !before.is_file() || before.file_type().is_symlink() {
         return Err(SearchError(
@@ -217,12 +220,13 @@ fn open_regular(path: &Path) -> Result<File, SearchError> {
             "Log search requires regular files",
         ));
     }
+    let before_identity = file_identity::of_path(path, &before)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(NO_FOLLOW)
         .open(path)?;
     let after = file.metadata()?;
-    if !after.is_file() || identity(&before) != identity(&after) {
+    if !after.is_file() || before_identity != file_identity::of_file(&file, &after)? {
         return Err(changed());
     }
     Ok(file)
@@ -275,10 +279,16 @@ fn candidate(path: PathBuf, priority: u8) -> Result<Option<Candidate>, SearchErr
             "Log search refuses symbolic links",
         ));
     }
+    // Windows reads the identity through a handle, so the file can vanish here too.
+    let identity = match file_identity::of_path(&path, &metadata) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     Ok(Some(Candidate {
         path,
         snapshot: FileSnapshot {
-            identity: identity(&metadata),
+            identity,
             len: metadata.len(),
         },
         priority,
@@ -621,7 +631,9 @@ fn search(
         }
         let handle = open_regular(&file.path)?;
         let metadata = handle.metadata()?;
-        if identity(&metadata) != snapshot.identity || metadata.len() < snapshot.len {
+        if file_identity::of_file(&handle, &metadata)? != snapshot.identity
+            || metadata.len() < snapshot.len
+        {
             return Err(changed());
         }
         let mut reader = BufReader::with_capacity(
@@ -791,5 +803,78 @@ pub async fn search_response(path: Option<String>, query: SearchQuery) -> Respon
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).expect("valid timestamp")
+    }
+
+    fn query(ids: &[&str]) -> SearchQuery {
+        SearchQuery {
+            node: None,
+            start: utc(0),
+            end: utc(1_800_000_000),
+            call_ids: ids.iter().map(|id| id.to_string()).collect(),
+            cursor: None,
+            limit: None,
+        }
+    }
+
+    /// A third-party rendered record appends a ` | traceid=... spanid=...`
+    /// region after the message. Console search keys on call-id text
+    /// matching, so enhanced records must stay findable and their message
+    /// (including inline JSON) must survive intact.
+    #[test]
+    fn search_matches_legacy_and_enhanced_records_alike() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.log");
+        let legacy = "2026-12-08T10:00:00.000000+08:00  INFO rustpbx::proxy::call: call started call_id=abc123";
+        let enhanced = "2026-12-08T10:00:01.000000+08:00  INFO rustpbx::proxy::proxy_call::media: media bridge attached session_id=abc123 {\"event\":\"bridge\",\"call_id\":\"abc123\"} | traceid=abc123 spanid=abc123";
+        let other = "2026-12-08T10:00:02.000000+08:00  INFO rustpbx::proxy::call: unrelated call_id=zzz999";
+        std::fs::write(
+            &path,
+            format!("{legacy}\n{enhanced}\n{other}\n"),
+        )
+        .unwrap();
+
+        let result = search(&path, query(&["abc123"]), Arc::new(AtomicBool::new(false)))
+            .expect("search succeeds");
+        assert!(result.exists);
+        assert_eq!(result.lines.len(), 2, "{}", result.lines.join("\n"));
+        assert!(result.lines[0] == legacy, "{}", result.lines[0]);
+        assert!(result.lines[1] == enhanced, "{}", result.lines[1]);
+        // The inline JSON object must not be disturbed by the trailing
+        // region — the collector's half-line-safe JSON extraction depends
+        // on message-level bytes staying where they are.
+        assert!(
+            result.lines[1].contains("\"event\":\"bridge\""),
+            "line: {}",
+            result.lines[1]
+        );
+    }
+
+    /// Enhanced records are longer than legacy ones; the 64KiB per-line
+    /// cap must still truncate oversized records the same way (skipped
+    /// with an omission marker), regardless of format.
+    #[test]
+    fn oversized_enhanced_records_are_truncated_like_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.log");
+        let oversized = format!(
+            "2026-12-08T10:00:03.000000+08:00  INFO t: huge record call_id=big456 {} | traceid=big456 spanid=big456",
+            "x".repeat(MAX_LINE_BYTES + 1024)
+        );
+        let normal = "2026-12-08T10:00:04.000000+08:00  INFO t: small record call_id=big456 | traceid=big456 spanid=big456";
+        std::fs::write(&path, format!("{oversized}\n{normal}\n")).unwrap();
+
+        let result = search(&path, query(&["big456"]), Arc::new(AtomicBool::new(false)))
+            .expect("search succeeds");
+        assert_eq!(result.lines.len(), 1, "oversized record must be skipped");
+        assert_eq!(result.lines[0], normal);
     }
 }

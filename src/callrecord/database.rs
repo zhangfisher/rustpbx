@@ -1,6 +1,12 @@
-use sea_orm::{DatabaseConnection, DbBackend, EntityTrait, Set};
+use std::collections::HashSet;
+
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    QuerySelect, Set, TransactionTrait,
+};
 
 use crate::callrecord::CallRecord;
+use std::time::Duration;
 
 /// Null out a FK id when the referenced row no longer exists (e.g. an
 /// auto-created trunk / extension that was never persisted, or was deleted
@@ -10,65 +16,332 @@ use crate::callrecord::CallRecord;
 /// If the referent table cannot be queried (DB hiccup / table missing), keep
 /// the id — the FK would not be enforceable anyway, and we must not lose the
 /// call record because of a verification query.
-macro_rules! fk_id_or_none {
-    ($db:expr, $entity:path, $id:expr) => {{
-        let result: Result<Option<i64>, sea_orm::DbErr> = match $id {
-            Some(id) if id > 0 => {
-                match <$entity>::find_by_id(id).one($db).await {
-                    Ok(Some(_)) => Ok(Some(id)),
-                    Ok(None) => Ok(None),
-                    Err(e) => {
-                        tracing::debug!(
-                            error = %e,
-                            "call record FK referent lookup failed; keeping id {id}"
-                        );
-                        Ok(Some(id))
-                    }
-                }
-            }
-            _ => Ok(None),
-        };
-        result
-    }};
+/// Validated positive FK IDs present in the database for a single batch of
+/// call records.
+///
+/// Nulling out stale FK IDs (e.g. an auto-created trunk / extension that was
+/// never persisted, or was deleted before the CDR landed) prevents the INSERT
+/// from failing with a `FOREIGN KEY constraint failed` error and losing the
+/// call record.
+///
+/// Collecting distinct IDs across the whole batch and querying each referent
+/// table once with `SELECT id ... WHERE id IN (...)` avoids up to
+/// `4 * batch_size` sequential `SELECT` round-trips before every batch INSERT.
+struct ValidatedFkIds {
+    departments: HashSet<i64>,
+    extensions: HashSet<i64>,
+    sip_trunks: HashSet<i64>,
+    routes: HashSet<i64>,
 }
 
-async fn build_active_model(
+impl ValidatedFkIds {
+    async fn resolve(db: &DatabaseConnection, records: &[CallRecord]) -> Self {
+        let mut department_ids = HashSet::new();
+        let mut extension_ids = HashSet::new();
+        let mut sip_trunk_ids = HashSet::new();
+        let mut route_ids = HashSet::new();
+
+        for record in records {
+            let details = &record.details;
+            if let Some(id) = details.department_id.filter(|&id| id > 0) {
+                department_ids.insert(id);
+            }
+            if let Some(id) = details.extension_id.filter(|&id| id > 0) {
+                extension_ids.insert(id);
+            }
+            if let Some(id) = details.sip_trunk_id.filter(|&id| id > 0) {
+                sip_trunk_ids.insert(id);
+            }
+            if let Some(id) = details.route_id.filter(|&id| id > 0) {
+                route_ids.insert(id);
+            }
+        }
+
+        let (departments, extensions, sip_trunks, routes) = tokio::join!(
+            filter_existing_ids::<rustpbx_models::department::Entity>(
+                db,
+                rustpbx_models::department::Column::Id,
+                department_ids,
+            ),
+            filter_existing_ids::<rustpbx_models::extension::Entity>(
+                db,
+                rustpbx_models::extension::Column::Id,
+                extension_ids,
+            ),
+            filter_existing_ids::<rustpbx_models::sip_trunk::Entity>(
+                db,
+                rustpbx_models::sip_trunk::Column::Id,
+                sip_trunk_ids,
+            ),
+            filter_existing_ids::<rustpbx_models::routing::Entity>(
+                db,
+                rustpbx_models::routing::Column::Id,
+                route_ids,
+            ),
+        );
+
+        Self {
+            departments,
+            extensions,
+            sip_trunks,
+            routes,
+        }
+    }
+
+    fn department(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.departments.contains(id))
+    }
+
+    fn extension(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.extensions.contains(id))
+    }
+
+    fn sip_trunk(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.sip_trunks.contains(id))
+    }
+
+    fn route(&self, id: Option<i64>) -> Option<i64> {
+        id.filter(|id| *id > 0 && self.routes.contains(id))
+    }
+}
+
+/// Return the subset of `ids` that exist in `E`.
+///
+/// If the referent table cannot be queried (DB hiccup / table missing), keep
+/// all `ids` — the FK would not be enforceable anyway, and we must not lose
+/// the call record because of a verification query.
+async fn filter_existing_ids<E>(
     db: &DatabaseConnection,
+    id_col: E::Column,
+    ids: HashSet<i64>,
+) -> HashSet<i64>
+where
+    E: EntityTrait,
+    E::Column: ColumnTrait,
+{
+    if ids.is_empty() {
+        return ids;
+    }
+    let lookup: Vec<i64> = ids.iter().copied().collect();
+    match E::find()
+        .select_only()
+        .column(id_col)
+        .filter(id_col.is_in(lookup))
+        .into_tuple::<i64>()
+        .all(db)
+        .await
+    {
+        Ok(found) => found.into_iter().collect(),
+        Err(e) => {
+            tracing::debug!(
+                error = %e,
+                table = %E::default().table_name(),
+                count = ids.len(),
+                "call record batch FK referent lookup failed; keeping ids"
+            );
+            ids
+        }
+    }
+}
+
+use rustpbx_crypto::FieldCipher;
+
+/// Enciphered column values for one record, aligned with the fixed collection
+/// order of [`encipher_cdr_fields`]. `None` keeps the field absent in the row.
+#[derive(Default)]
+pub(crate) struct CdrEnciphered {
+    from_number: Option<String>,
+    to_number: Option<String>,
+    rewrite_original_from: Option<String>,
+    rewrite_original_to: Option<String>,
+    caller_uri: Option<String>,
+    callee_uri: Option<String>,
+}
+
+const FROM_NUMBER_COLUMN_LEN: usize = 64;
+const REWRITE_COLUMN_LEN: usize = 128;
+
+/// One batched cipher call for the whole persist batch. Never fails: a
+/// crypto outage degrades the batch to plaintext (availability over
+/// confidentiality for the call path), exactly like the width fallback.
+async fn encipher_cdr_fields(
+    records: &[CallRecord],
+    cipher: &dyn FieldCipher,
+) -> Vec<CdrEnciphered> {
+    let identity = || {
+        records
+            .iter()
+            .map(|record| CdrEnciphered::from_record(record))
+            .collect::<Vec<_>>()
+    };
+    // Fixed field order per record: from, to, rewrite_from, rewrite_to,
+    // caller_uri, callee_uri. Only `Some` values enter the batch.
+    let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(records.len());
+    let mut batch: Vec<(String, usize)> = Vec::new();
+    for record in records {
+        let details = &record.details;
+        let mut slot: [Option<String>; 6] = Default::default();
+        for (position, value) in [
+            details.from_number.clone(),
+            details.to_number.clone(),
+            (!details.rewrite.caller_original.is_empty())
+                .then(|| details.rewrite.caller_original.clone()),
+            (!details.rewrite.callee_original.is_empty())
+                .then(|| details.rewrite.callee_original.clone()),
+            rustpbx_models::call_record::normalize_endpoint_uri(&record.caller),
+            rustpbx_models::call_record::normalize_endpoint_uri(&record.callee),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(text) = value {
+                if !text.is_empty() {
+                    let max_len = if position < 2 {
+                        FROM_NUMBER_COLUMN_LEN
+                    } else if position < 4 {
+                        REWRITE_COLUMN_LEN
+                    } else {
+                        usize::MAX
+                    };
+                    batch.push((text.clone(), max_len));
+                    slot[position] = Some(text);
+                }
+            }
+        }
+        slots.push(slot);
+    }
+    let refs: Vec<(&str, usize)> = batch.iter().map(|(v, cap)| (v.as_str(), *cap)).collect();
+    let encoded = match rustpbx_crypto::walk::encode_many_fitting(cipher, &refs).await {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                count = records.len(),
+                "cdr encipher unavailable; storing the batch as plaintext"
+            );
+            return identity();
+        }
+    };
+    // Redistribute the settled values back into their per-record slots.
+    let mut cursor = encoded.into_iter();
+    slots
+        .into_iter()
+        .map(|slot| {
+            let mut enciphered = CdrEnciphered::default();
+            for (position, value) in slot.into_iter().enumerate() {
+                // The fallback inside encode_many_fitting may return the
+                // original plaintext; both cases are stored as-is.
+                let settled = value.map(|original| cursor.next().unwrap_or(original));
+                match position {
+                    0 => enciphered.from_number = settled,
+                    1 => enciphered.to_number = settled,
+                    2 => enciphered.rewrite_original_from = settled,
+                    3 => enciphered.rewrite_original_to = settled,
+                    4 => enciphered.caller_uri = settled,
+                    _ => enciphered.callee_uri = settled,
+                }
+            }
+            enciphered
+        })
+        .collect()
+}
+
+impl CdrEnciphered {
+    fn from_record(record: &CallRecord) -> Self {
+        let details = &record.details;
+        Self {
+            from_number: details.from_number.clone(),
+            to_number: details.to_number.clone(),
+            rewrite_original_from: (!details.rewrite.caller_original.is_empty())
+                .then(|| details.rewrite.caller_original.clone()),
+            rewrite_original_to: (!details.rewrite.callee_original.is_empty())
+                .then(|| details.rewrite.callee_original.clone()),
+            caller_uri: rustpbx_models::call_record::normalize_endpoint_uri(&record.caller),
+            callee_uri: rustpbx_models::call_record::normalize_endpoint_uri(&record.callee),
+        }
+    }
+}
+
+/// Retain the canonical root row while storing later, physically disjoint
+/// episodes under their own existing call_id key.
+pub(super) async fn persist_call_record_batch_with_cipher(
+    db: &DatabaseConnection,
+    records: &mut [CallRecord],
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<()> {
+    let episode_ids = persist_records(db, records, OWNER_ROW_WAIT_BUDGET, true, cipher).await?;
+    for (index, id) in episode_ids {
+        records[index].extensions.insert(super::StoredCallRecordId(id));
+    }
+    Ok(())
+}
+
+fn is_foreign_key_violation(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr::SqlxError};
+
+    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
+        error.downcast_ref::<DbErr>()
+    else {
+        return false;
+    };
+    error
+        .as_database_error()
+        .map(|e| {
+            // SQLite: FOREIGN KEY constraint failed; MySQL: a foreign key
+            // constraint fails (insert child row / delete parent row).
+            e.code().as_deref() == Some("787") || e.code().as_deref() == Some("1452")
+        })
+        .unwrap_or(false)
+}
+
+fn has_any_fk_id(records: &[CallRecord]) -> bool {
+    records.iter().any(|record| {
+        let details = &record.details;
+        details.department_id.is_some()
+            || details.extension_id.is_some()
+            || details.sip_trunk_id.is_some()
+            || details.route_id.is_some()
+    })
+}
+
+fn build_active_model(
     record: &CallRecord,
-) -> anyhow::Result<rustpbx_models::call_record::ActiveModel> {
+    valid_fks: Option<&ValidatedFkIds>,
+    enciphered: &CdrEnciphered,
+) -> rustpbx_models::call_record::ActiveModel {
     use rustpbx_models::call_record::ActiveModel;
 
     let details = &record.details;
 
     let direction = details.direction.trim().to_ascii_lowercase();
     let status = details.status.trim().to_ascii_lowercase();
-    let from_number = details.from_number.clone();
-    let to_number = details.to_number.clone();
+    let from_number = enciphered.from_number.clone();
+    let to_number = enciphered.to_number.clone();
     let caller_name = details.caller_name.clone();
     let agent_name = details.agent_name.clone();
     let queue = details.queue.clone();
-    // Validate FK referents before insert so stale in-memory ids cannot fail
-    // the write (see `fk_id_or_none`).
-    let department_id = fk_id_or_none!(
-        db,
-        rustpbx_models::department::Entity,
-        details.department_id
-    )?;
-    let extension_id = fk_id_or_none!(db, rustpbx_models::extension::Entity, details.extension_id)?;
-    let sip_trunk_id = fk_id_or_none!(db, rustpbx_models::sip_trunk::Entity, details.sip_trunk_id)?;
-    let route_id = fk_id_or_none!(db, rustpbx_models::routing::Entity, details.route_id)?;
+    // Optimistic insert: FK referents are validated ONLY after a FK-violation
+    // retry (see `persist_call_records`) — the happy path pays no per-record
+    // SELECT round-trips (the old `fk_id_or_none!` walk cost up to 4 queries
+    // per record before every batch insert).
+    let (department_id, extension_id, sip_trunk_id, route_id) = match valid_fks {
+        Some(valid) => (
+            valid.department(details.department_id),
+            valid.extension(details.extension_id),
+            valid.sip_trunk(details.sip_trunk_id),
+            valid.route(details.route_id),
+        ),
+        None => (
+            details.department_id,
+            details.extension_id,
+            details.sip_trunk_id,
+            details.route_id,
+        ),
+    };
     let sip_gateway = details.sip_gateway.clone();
 
-    let rewrite_original_from = if !details.rewrite.caller_original.is_empty() {
-        Some(details.rewrite.caller_original.clone())
-    } else {
-        None
-    };
-    let rewrite_original_to = if !details.rewrite.callee_original.is_empty() {
-        Some(details.rewrite.callee_original.clone())
-    } else {
-        None
-    };
+    let rewrite_original_from = enciphered.rewrite_original_from.clone();
+    let rewrite_original_to = enciphered.rewrite_original_to.clone();
 
     let recording_url = details
         .recording_url
@@ -84,8 +357,8 @@ async fn build_active_model(
         .map(|answer_time| (record.end_time - answer_time).num_seconds().max(0) as i32)
         .unwrap_or(0);
 
-    let caller_uri = rustpbx_models::call_record::normalize_endpoint_uri(&record.caller);
-    let callee_uri = rustpbx_models::call_record::normalize_endpoint_uri(&record.callee);
+    let caller_uri = enciphered.caller_uri.clone();
+    let callee_uri = enciphered.callee_uri.clone();
 
     let transcript_status_str = transcript_status
         .clone()
@@ -179,24 +452,281 @@ async fn build_active_model(
         ..Default::default()
     };
 
-    Ok(active)
+    active
+}
+
+/// How long a node that only carries a leg waits for the row's owner to write
+/// it, and how often it looks.
+const OWNER_ROW_WAIT_BUDGET: Duration = std::time::Duration::from_millis(1000);
+const OWNER_ROW_WAIT_INTERVAL: Duration = std::time::Duration::from_millis(20);
+
+fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
+    use sea_orm::{DbErr, RuntimeErr::SqlxError};
+
+    let Some(DbErr::Exec(SqlxError(error)) | DbErr::Query(SqlxError(error))) =
+        error.downcast_ref::<DbErr>()
+    else {
+        return false;
+    };
+    error
+        .as_database_error()
+        .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        .is_some_and(|error| error.number() == 1213)
+}
+
+/// A root row (`session_id == call_id`) that overlaps in time with the stored
+/// anchor is a DIFFERENT physical episode of the same logical call (two
+/// trunk legs re-entering the same root): it gets its own row id, so each
+/// leg keeps its own recording and CDR while the root row stays the first
+/// leg's. Overlapping snapshots that are peer copies of one episode stay
+/// on the root row.
+async fn persist_owned_episodes(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owned: &[usize],
+    mut models: Vec<rustpbx_models::call_record::ActiveModel>,
+    mut roots: Vec<usize>,
+) -> anyhow::Result<Vec<(usize, String)>> {
+    use rustpbx_models::call_record::{Column, Entity};
+    use std::collections::HashMap;
+
+    roots.sort_by(|&a, &b| {
+        records[owned[a]]
+            .call_id
+            .cmp(&records[owned[b]].call_id)
+            .then_with(|| records[owned[a]].start_time.cmp(&records[owned[b]].start_time))
+    });
+    let tx = db.begin().await?;
+    // Insert first to serialize concurrent writers even when no root row exists yet.
+    Entity::insert_many(roots.iter().map(|&index| models[index].clone()))
+        .on_conflict_do_nothing_on([Column::CallId])
+        .exec_without_returning(&tx)
+        .await?;
+    type Times = (
+        String,
+        chrono::DateTime<chrono::Utc>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<serde_json::Value>,
+    );
+    let query = Entity::find()
+        .select_only()
+        .columns([Column::CallId, Column::StartedAt, Column::EndedAt, Column::Metadata])
+        .filter(
+            Column::CallId
+                .is_in(roots.iter().map(|&index| records[owned[index]].call_id.clone())),
+        );
+    let query = if db.get_database_backend() == DbBackend::Sqlite {
+        query
+    } else {
+        query.lock_exclusive()
+    };
+    let stored: HashMap<_, _> = query
+        .into_tuple::<Times>()
+        .all(&tx)
+        .await?
+        .into_iter()
+        .map(|(key, start, end, metadata)| (key, (start, end, metadata)))
+        .collect();
+
+    let mut episode_ids = Vec::new();
+    for index in roots {
+        let record = &records[owned[index]];
+        let (start, end, metadata) = stored
+            .get(&record.call_id)
+            .ok_or_else(|| anyhow::anyhow!("canonical CDR reservation returned no row"))?;
+        let precise_time = |field: &str| {
+            metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(field))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+                .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
+        };
+        let anchor_start = precise_time("start_time").unwrap_or(*start);
+        let anchor_end = precise_time("end_time").or(*end);
+        // Overlapping snapshots can be peer copies of the same episode.
+        if record.start_time != anchor_start
+            && (anchor_end.is_some_and(|end| record.start_time >= end)
+                || record.end_time <= anchor_start)
+        {
+            use base64::Engine;
+            use sha2::{Digest, Sha256};
+            let key = format!("{}:{}", record.call_id, record.start_time.to_rfc3339());
+            let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(key));
+            let id = format!("cdr-{digest}");
+            models[index].call_id = Set(id.clone());
+            episode_ids.push((owned[index], id));
+        }
+    }
+    upsert_call_record_models(&tx, models).await?;
+    tx.commit().await?;
+    Ok(episode_ids)
 }
 
 pub async fn persist_call_records(
     db: &DatabaseConnection,
     records: &[CallRecord],
 ) -> anyhow::Result<()> {
+    persist_call_records_with_cipher(db, records, &rustpbx_crypto::IdentityCipher).await
+}
+
+/// Persist rows, enciphering sensitive fields through `cipher`. One batched
+/// cipher call covers the whole batch.
+pub async fn persist_call_records_with_cipher(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<()> {
+    // InnoDB rolls back the deadlocked statement. Rebuild the batch on each retry.
+    let mut backoff_ms = [5, 10, 20].into_iter();
+    loop {
+        let result =
+            persist_call_records_waiting_with_cipher(db, records, OWNER_ROW_WAIT_BUDGET, cipher)
+                .await;
+        if let Err(error) = &result
+            && is_mysql_deadlock(error)
+            && let Some(delay) = backoff_ms.next()
+        {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            continue;
+        }
+        return result;
+    }
+}
+
+/// [`persist_call_records_with_cipher`] with an explicit wait for the rows
+/// this node does not write; for tests.
+#[cfg(test)]
+pub(crate) async fn persist_call_records_waiting(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owner_wait: Duration,
+) -> anyhow::Result<()> {
+    persist_call_records_waiting_with_cipher(db, records, owner_wait, &rustpbx_crypto::IdentityCipher)
+        .await
+}
+
+pub(crate) async fn persist_call_records_waiting_with_cipher(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owner_wait: Duration,
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<()> {
+    persist_records(db, records, owner_wait, false, cipher).await?;
+    Ok(())
+}
+
+async fn persist_records(
+    db: &DatabaseConnection,
+    records: &[CallRecord],
+    owner_wait: Duration,
+    split_episodes: bool,
+    cipher: &dyn FieldCipher,
+) -> anyhow::Result<Vec<(usize, String)>> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // One node writes the row (see `CdrRowOwner`): the session that minted
+    // the call id. The other records in this batch are legs this node only
+    // carries. They still went through the enrich hooks before this call and
+    // still reach the completed hooks after it — those update the row in
+    // place (recording URL, signaling fragment, trace) — so return only
+    // once the owner's row is there for them to update.
+    // One batched cipher call for the whole batch (one round-trip for remote
+    // implementations), before any row model is built.
+    let enciphered = encipher_cdr_fields(records, cipher).await;
+    // Only the row owner inserts. Carrying nodes wait for its row before
+    // their completed hooks update recording and signaling fragments.
+    let mut owned = Vec::new();
+    let mut carried = Vec::new();
+    let mut roots = Vec::new();
+    let mut models = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        if record.owns_cdr_row() {
+            if split_episodes && record.session_id.as_deref() == Some(record.call_id.as_str()) {
+                roots.push(owned.len());
+            }
+            owned.push(index);
+            models.push(build_active_model(record, None, &enciphered[index]));
+        } else {
+            carried.push(record);
+        }
+    }
+    if !carried.is_empty() {
+        tracing::debug!(
+            batch_size = records.len(),
+            carried = carried.len(),
+            "call-record rows are written by the node that minted the call id; not inserting their rows"
+        );
+        crate::metrics::cdr::skipped_non_owner(carried.len() as u64);
+    }
+    let episode_ids = if roots.is_empty() {
+        match upsert_call_record_models(db, models).await {
+            Ok(()) => Vec::new(),
+            // Optimistic insert hit a stale FK id: validate the batch's
+            // referents (4 batched IN-queries, not 4*N) and retry ONCE with
+            // the stale ids nulled. A second violation is a real error.
+            Err(e) if is_foreign_key_violation(&e) && has_any_fk_id(records) => {
+                tracing::warn!(
+                    batch_size = records.len(),
+                    error = %e,
+                    "call record batch hit FK violation; validating FK referents and retrying"
+                );
+                let valid_fks = ValidatedFkIds::resolve(db, records).await;
+                let retry_models: Vec<_> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, record)| record.owns_cdr_row())
+                    .map(|(index, record)| {
+                        build_active_model(record, Some(&valid_fks), &enciphered[index])
+                    })
+                    .collect();
+                upsert_call_record_models(db, retry_models).await?;
+                Vec::new()
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        match persist_owned_episodes(db, records, &owned, models, roots).await {
+            Ok(ids) => ids,
+            Err(e) if is_foreign_key_violation(&e) && has_any_fk_id(records) => {
+                tracing::warn!(
+                    batch_size = records.len(),
+                    error = %e,
+                    "call record episode batch hit FK violation; validating FK referents and retrying"
+                );
+                let valid_fks = ValidatedFkIds::resolve(db, records).await;
+                let retry_models: Vec<_> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, record)| record.owns_cdr_row())
+                    .map(|(index, record)| {
+                        build_active_model(record, Some(&valid_fks), &enciphered[index])
+                    })
+                    .collect();
+                upsert_call_record_models(db, retry_models).await?;
+                Vec::new()
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    wait_for_owner_rows(db, &carried, owner_wait).await;
+    Ok(episode_ids)
+}
+
+/// Upsert the given rows (see [`CdrRowOwner`]).
+async fn upsert_call_record_models(
+    db: &impl ConnectionTrait,
+    active_models: Vec<rustpbx_models::call_record::ActiveModel>,
+) -> anyhow::Result<()> {
     use rustpbx_models::call_record::{Column, Entity};
     use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func};
 
-    if records.is_empty() {
+    if active_models.is_empty() {
         return Ok(());
     }
-
-    let mut active_models = Vec::with_capacity(records.len());
-    for record in records {
-        active_models.push(build_active_model(db, record).await?);
-    }
+    let batch_size = active_models.len();
     let incoming = |column| -> Expr {
         if db.get_database_backend() == DbBackend::MySql {
             Func::cust(Alias::new("VALUES")).arg(Expr::col(column)).into()
@@ -279,10 +809,57 @@ pub async fn persist_call_records(
             return Err(e.into());
         }
         tracing::debug!(
-            batch_size = records.len(),
+            batch_size,
             "call-record batch already stored with identical values"
         );
     }
 
     Ok(())
+}
+
+/// Wait until the rows of `records` exist — the nodes that minted their call
+/// ids write them — or `budget` runs out.
+///
+/// Both nodes process the same hangup at the same moment, and the owner
+/// writing its row within tens of milliseconds of it is not ordered against
+/// this node reaching its completed hooks. Without this wait an update that
+/// lands first would be a silent no-op and the leg's recording URL,
+/// signaling fragment and trace would never be stored. A budget that runs
+/// out means the owner never wrote its row (its node failed); this node's
+/// updates are then dropped, which is the price of one writer per row.
+async fn wait_for_owner_rows(db: &DatabaseConnection, records: &[&CallRecord], budget: Duration) {
+    use rustpbx_models::call_record::{Column, Entity};
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut pending: Vec<&str> = records
+        .iter()
+        .map(|record| record.call_id.as_str())
+        .collect();
+    while !pending.is_empty() {
+        let mut waiting = Vec::new();
+        for call_id in pending {
+            let written = Entity::find()
+                .filter(Column::CallId.eq(call_id))
+                .count(db)
+                .await
+                .unwrap_or(0)
+                > 0;
+            if !written {
+                waiting.push(call_id);
+            }
+        }
+        pending = waiting;
+        let now = tokio::time::Instant::now();
+        if pending.is_empty() || now >= deadline {
+            break;
+        }
+        tokio::time::sleep(OWNER_ROW_WAIT_INTERVAL.min(deadline - now)).await;
+    }
+    if !pending.is_empty() {
+        tracing::debug!(
+            calls = pending.len(),
+            "the nodes that minted these call ids have not written their call-record rows; updates from this node are dropped"
+        );
+    }
 }

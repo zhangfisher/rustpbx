@@ -37,6 +37,7 @@
 //! only holds the push side. This keeps the pipeline unit-testable without a
 //! real PeerConnection.
 
+use crate::spawn_inherited;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -54,7 +55,7 @@ use rustrtc::media::track::SampleStreamSource;
 use rustrtc::{PeerConnection, RtpRewriteBridgeOptions, RtpRewriteRule};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 use crate::audio_source::{AudioSource, ResamplingAudioSource};
 
@@ -192,11 +193,38 @@ pub(crate) struct EgressCodec {
 /// PeerConnection). Stop by dropping the pipeline or calling [`Self::stop`].
 pub(crate) struct EgressPipeline {
     volume: crate::volume_stats::VolumeSink,
+    volume_enabled: AtomicBool,
+    /// Mirror of the caller-side ingress sampler (installed via
+    /// `set_source_with_ingress`). `finalize_volume` must not be skipped
+    /// while one is active: the FinalizeVolume command flushes the ingress
+    /// window too (main routes the ingress sampler through this actor —
+    /// upstream gates on egress stats alone).
+    ingress_volume_active: AtomicBool,
     cmd_tx: mpsc::Sender<EgressCmd>,
     cancel: CancellationToken,
 }
 
 const VOLUME_FINALIZE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Send a locally generated control packet (RFC 4733 telephone-event) on
+/// the sender's outbound timeline: the timeline assigns the wire sequence
+/// number and SSRC (continuing the sequence space the receiver follows for
+/// relayed or generated media, then ends the peer mapping so the relay
+/// re-anchors instead of reusing that number); the timestamp is the caller's.
+pub(crate) async fn send_control_packet(
+    sender: &rustrtc::RtpSender,
+    mut packet: rustrtc::rtp::RtpPacket,
+) -> Result<()> {
+    let transport = sender
+        .transport()
+        .ok_or_else(|| anyhow::anyhow!("audio RTP transport is not ready"))?;
+    if let Some((id, mid)) = sender.sdes_mid() {
+        packet.header.set_extension(id, mid.as_bytes())?;
+    }
+    sender.timeline().write_control(&mut packet);
+    transport.send_rtp(packet).await?;
+    Ok(())
+}
 
 enum EgressCmd {
     FinalizeVolume(oneshot::Sender<()>),
@@ -205,7 +233,11 @@ enum EgressCmd {
         config: crate::quality_stats::QualityStatsConfig,
         identity: Option<(String, String)>,
     },
-    SetSource(EgressSource, oneshot::Sender<()>),
+    SetSource(
+        EgressSource,
+        Option<crate::volume_stats::VolumeSampler>,
+        oneshot::Sender<()>,
+    ),
     UpdateCodec(EgressCodec),
 }
 
@@ -222,6 +254,7 @@ impl EgressPipeline {
         initial: EgressSource,
         ptime_ms: Option<u32>,
         gate: Option<Arc<AtomicBool>>,
+        identity: Option<Arc<str>>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
@@ -230,6 +263,12 @@ impl EgressPipeline {
 
         let volume = Arc::new(parking_lot::Mutex::new(Default::default()));
         let task = EgressTask {
+            identity,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: volume.clone(),
             sender,
@@ -252,12 +291,14 @@ impl EgressPipeline {
             transcode_in_dtx: false,
             transcode_sid_silence_pending: false,
         };
-        tokio::spawn(task.run(cmd_rx, ptime, cancel.clone()).with_current_subscriber());
+        spawn_inherited(task.run(cmd_rx, ptime, cancel.clone()).with_current_subscriber());
 
         Self {
             cmd_tx,
             cancel,
             volume,
+            volume_enabled: AtomicBool::new(false),
+            ingress_volume_active: AtomicBool::new(false),
         }
     }
 
@@ -265,9 +306,16 @@ impl EgressPipeline {
                                   identity: Option<(String, String)>) -> anyhow::Result<()> {
         self.cmd_tx
             .try_send(EgressCmd::VolumeStats { enabled, config, identity })
-            .map_err(|error| anyhow::anyhow!("volume stats configuration failed: {error}"))
+            .map_err(|error| anyhow::anyhow!("volume stats configuration failed: {error}"))?;
+        self.volume_enabled.store(enabled, Ordering::Release);
+        Ok(())
     }
     pub(crate) async fn finalize_volume(&self) -> Result<()> {
+        if !self.volume_enabled.load(Ordering::Acquire)
+            && !self.ingress_volume_active.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
         let (completed, receiver) = oneshot::channel();
         self.cmd_tx.try_send(EgressCmd::FinalizeVolume(completed))
             .map_err(|error| anyhow::anyhow!("volume finalization command failed: {error}"))?;
@@ -286,13 +334,27 @@ impl EgressPipeline {
         crate::volume_stats::summary(&self.volume, window)
     }
 
-    /// Switch the active source between ticks and discard queued old output.
-    /// Waits until the switch is applied; already dequeued packets remain in flight.
-    /// Returns Err if the pipeline has stopped.
+    /// Switch the active source between ticks (never drops a frame
+    /// mid-encode) and discard queued old output. Waits until the switch is
+    /// applied; already dequeued packets remain in flight. Returns Err if the
+    /// pipeline has stopped.
     pub async fn set_source(&self, source: EgressSource) -> Result<()> {
+        self.set_source_with_ingress(source, None).await
+    }
+
+    /// [`Self::set_source`] plus the input leg's ingress volume sampler, so
+    /// the paced PCM window observes the audio actually flowing in (bridge /
+    /// transcode paths).
+    pub(crate) async fn set_source_with_ingress(
+        &self,
+        source: EgressSource,
+        ingress: Option<crate::volume_stats::VolumeSampler>,
+    ) -> Result<()> {
+        self.ingress_volume_active
+            .store(ingress.is_some(), Ordering::Release);
         let (completed, receiver) = oneshot::channel();
         self.cmd_tx
-            .send(EgressCmd::SetSource(source, completed))
+            .send(EgressCmd::SetSource(source, ingress, completed))
             .await
             .map_err(|_| anyhow::anyhow!("egress pipeline stopped"))?;
         receiver.await.map_err(|_| anyhow::anyhow!("egress pipeline stopped"))
@@ -337,6 +399,26 @@ fn create_egress_encoder(codec: CodecType) -> Box<dyn Encoder> {
 }
 
 /// PCM samples produced per ptime frame for the codec's sample rate.
+const UNDERRUN_WARN_TICKS: u32 = 50;
+
+/// Whether a sustained underrun is due to warn. Brief gaps are normal (app
+/// audio chunk boundaries — every TTS fetch produces one), so only a hole
+/// that persisted [`UNDERRUN_WARN_TICKS`] ticks warns, re-warning every 5s
+/// while it lasts (production 2026-11-23: 5.85s of silent hold music).
+fn underrun_warn_due(
+    ticks: u32,
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if ticks < UNDERRUN_WARN_TICKS {
+        return false;
+    }
+    match last {
+        None => true,
+        Some(t) => now - t >= Duration::from_secs(5),
+    }
+}
+
 fn pcm_samples_per_frame(codec: CodecType, ptime: Duration) -> usize {
     let rate = codec.samplerate();
     (rate as u64 * ptime.as_millis() as u64 / 1000) as usize
@@ -384,6 +466,22 @@ fn media_source_for_codec(audio: Box<dyn AudioSource>, codec: CodecType) -> Box<
 }
 
 struct EgressTask {
+    /// Correlation label (session / leg) for pacing + backlog warnings.
+    identity: Option<Arc<str>>,
+    /// Last pacing warn (behind_ms, when): re-warn only when the stall grows
+    /// by >100ms, or after a 60s quiet stretch so a NEW, smaller incident
+    /// still warns (one big stall must not swallow every smaller future one).
+    last_pacing_warn: Option<(u64, tokio::time::Instant)>,
+    /// Last inject-backlog shed warning instant (rate-limit).
+    last_inject_shed_warn: Option<std::time::Instant>,
+    /// Last media-source underrun warning instant (rate-limit).
+    last_media_underrun_warn: Option<std::time::Instant>,
+    /// Consecutive live-source underrun ticks (reset on any real frame).
+    /// Brief gaps are normal (app audio chunk boundaries); a sustained run is
+    /// what listeners hear as a hole.
+    underrun_ticks: u32,
+    /// Volume of the current peer input after decoding and before resampling.
+    ingress_volume: Option<crate::volume_stats::VolumeSampler>,
     volume: Option<crate::volume_stats::VolumeSampler>,
     volume_sink: crate::volume_stats::VolumeSink,
     sender: SampleStreamSource,
@@ -507,14 +605,17 @@ impl EgressTask {
                     Some(EgressCmd::FinalizeVolume(completed)) => {
                         // Terminal CDR capture owns the final window; later ticks cannot overwrite it.
                         if let Some(mut volume) = self.volume.take() { volume.finish(); }
+                        if let Some(mut volume) = self.ingress_volume.take() { volume.finish(); }
                         let _ = completed.send(());
                     }
                     Some(EgressCmd::VolumeStats { enabled, config, identity }) => {
                         self.volume = enabled.then(|| crate::volume_stats::VolumeSampler::new(config, self.volume_sink.clone(), identity));
                         if !enabled { *self.volume_sink.lock() = Default::default(); }
                     }
-                    Some(EgressCmd::SetSource(s, completed)) => {
+                    Some(EgressCmd::SetSource(s, ingress, completed)) => {
                         self.sender.discard_pending();
+                        if let Some(mut volume) = self.ingress_volume.take() { volume.finish(); }
+                        self.ingress_volume = ingress;
                         if let Some(volume) = self.volume.as_mut() { volume.reset(); }
                         // If we are switching AWAY from an active Media source,
                         // fire its on_end as interrupted so the app knows the
@@ -644,11 +745,43 @@ impl EgressTask {
                         &mut catchup_frames,
                     ) && behind >= ptime
                     {
-                        warn!(
-                            behind_ms = behind.as_millis() as u64,
-                            max_catchup_frames = MAX_CATCHUP_FRAMES,
-                            "egress pacing fell behind; dropped the remaining backlog"
-                        );
+                        // Rate-limit: repeated stalls of the same class are
+                        // one incident; only re-warn when the stall grows.
+                        // After a 60s quiet stretch reset the bar so a NEW,
+                        // smaller incident still warns.
+                        let behind_ms = behind.as_millis() as u64;
+                        if let Some((_, at)) = self.last_pacing_warn {
+                            if now - at >= tokio::time::Duration::from_secs(60) {
+                                self.last_pacing_warn = None;
+                            }
+                        }
+                        let notify = self
+                            .last_pacing_warn
+                            .map(|(last, _)| behind_ms > last + 100)
+                            .unwrap_or(true);
+                        if notify {
+                            self.last_pacing_warn = Some((behind_ms, now));
+                            if let Some(id) = &self.identity {
+                                warn!(
+                                    session_leg = %id,
+                                    behind_ms,
+                                    max_catchup_frames = MAX_CATCHUP_FRAMES,
+                                    "egress pacing fell behind; dropped the remaining backlog"
+                                );
+                            } else {
+                                warn!(
+                                    behind_ms,
+                                    max_catchup_frames = MAX_CATCHUP_FRAMES,
+                                    "egress pacing fell behind; dropped the remaining backlog"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(volume) = self.volume.as_mut() {
+                        volume.advance(now);
+                    }
+                    if let Some(volume) = self.ingress_volume.as_mut() {
+                        volume.advance(now);
                     }
                     if let Some(frame) = self.next_frame().await {
                         let clear_marker = self.marker_pending;
@@ -662,6 +795,7 @@ impl EgressTask {
             }
         }
         if let Some(volume) = self.volume.as_mut() { volume.finish(); }
+        if let Some(volume) = self.ingress_volume.as_mut() { volume.finish(); }
     }
 
     /// Produce exactly one frame for this tick. Sources that have no data fall
@@ -730,18 +864,92 @@ impl EgressTask {
                         // Live source underrun (ChannelAudioSource between app
                         // TTS chunks). Keep RTP cadence with digital silence —
                         // comfort noise here pops when the next chunk arrives.
+                        // sustained silence is what listeners hear as a hole
+                        // (2026-11-23 production: 5.85s of silent hold music).
+                        // Warn only once the hole persists ~1s.
+                        self.underrun_ticks = self.underrun_ticks.saturating_add(1);
+                        let now = std::time::Instant::now();
+                        if underrun_warn_due(
+                            self.underrun_ticks,
+                            self.last_media_underrun_warn,
+                            now,
+                        ) {
+                            self.last_media_underrun_warn = Some(now);
+                            warn!(
+                                session_leg = self.identity.as_deref().unwrap_or(""),
+                                underrun_ticks = self.underrun_ticks,
+                                "media source underrun sustained >1s; emitting \
+                                 digital silence (listeners hear a hole — \
+                                 upstream stall/fetch)"
+                            );
+                        }
                         self.encode_digital_silence()
                     }
                 } else {
+                    self.underrun_ticks = 0;
                     self.encode_pcm_frame(n)
                 };
                 self.build_frame(encoded)
             }
             EgressSource::Inject { rx } => {
-                let passed = rx.lock().try_recv().ok().and_then(|sample| match sample {
+                // Drain-to-live: play the newest queued frame and shed anything
+                // older. A pipeline stall elsewhere (this task late, mixer
+                // hiccup) must surface as a brief content skip — never as
+                // seconds of accumulated lag (production 2026-11-23: repeated
+                // 0.4-0.7s pacing stalls grew merged-conference delay to
+                // seconds because every queued frame was replayed late).
+                let mut newest: Option<MediaSample> = None;
+                let mut shed = 0u64;
+                {
+                    let mut rx = rx.lock();
+                    while let Ok(sample) = rx.try_recv() {
+                        if newest.is_some() {
+                            shed += 1;
+                        }
+                        newest = Some(sample);
+                    }
+                }
+                let passed = newest.and_then(|sample| match sample {
                     MediaSample::Audio(frame) => Some(frame),
                     MediaSample::Video(_) => None,
                 });
+                if shed > 0 {
+                    // Routine small sheds are expected under CPU-quota
+                    // throttling (throttle-as-norm); only a drop big enough
+                    // to hear (>= ~250ms of content) is warn-worthy.
+                    let now = std::time::Instant::now();
+                    let shed_ms = shed * self.ptime.as_millis() as u64;
+                    let warn_worthy = shed_ms >= 250;
+                    let min_gap = if warn_worthy {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    if self
+                        .last_inject_shed_warn
+                        .map(|t| now - t >= min_gap)
+                        .unwrap_or(true)
+                    {
+                        self.last_inject_shed_warn = Some(now);
+                        if warn_worthy {
+                            warn!(
+                                session_leg = self.identity.as_deref().unwrap_or(""),
+                                shed_frames = shed,
+                                shed_ms,
+                                "conference downlink backlog shed to live \
+                                 (stall became a skip, not lag)"
+                            );
+                        } else {
+                            debug!(
+                                session_leg = self.identity.as_deref().unwrap_or(""),
+                                shed_frames = shed,
+                                shed_ms,
+                                "conference downlink backlog shed to live \
+                                 (routine under CPU throttling)"
+                            );
+                        }
+                    }
+                }
                 match passed {
                     Some(frame) => {
                         // Mixed audio and underrun silence share the leg's
@@ -821,6 +1029,13 @@ impl EgressTask {
                                     &input.data,
                                 ) {
                                     crate::dtx::DecodedAudio::Speech { mut pcm, enter_dtx } => {
+                                        // Observe the decoded peer audio (at the
+                                        // SOURCE codec's rate, pre-resample) so the
+                                        // paced PCM window reflects the audio
+                                        // actually flowing into this leg.
+                                        if let Some(volume) = self.ingress_volume.as_mut() {
+                                            volume.observe(&pcm, source_codec.samplerate());
+                                        }
                                         if self.transcode_sid_silence_pending {
                                             // A mixed G.729 speech+SID packet was followed
                                             // by speech before its trailing silence flushed:
@@ -959,7 +1174,7 @@ impl EgressTask {
 
     fn encode_observed_pcm(&mut self) -> Bytes {
         if let Some(volume) = self.volume.as_mut() {
-            volume.observe(&self.pcm_buf);
+            volume.observe(&self.pcm_buf, self.codec.codec.samplerate());
         }
         self.encoder.encode(&self.pcm_buf).into()
     }
@@ -1123,6 +1338,7 @@ mod tests {
             EgressSource::Silence,
             Some(20),
             None,
+                None,
         );
 
         assert!(pipe.volume_summary(Duration::from_secs(2)).is_none());
@@ -1135,7 +1351,6 @@ mod tests {
         let volume = pipe.volume_summary(Duration::from_secs(2)).unwrap();
         assert!(volume.sample_count > 0);
         assert_eq!(volume.rms, 0.0);
-        assert_eq!(volume.peak, 0);
         assert_eq!(volume.attenuation_dbov, 127, "observed silence is distinct from unavailable PCM");
         pipe.set_volume_stats(false, config, None)
             .unwrap();
@@ -1166,7 +1381,7 @@ mod tests {
             let audio = crate::audio_source::ToneAudioSource::new(440, Duration::from_millis(5), 8000).unwrap();
             let pipe = EgressPipeline::start_with_gate(sender, codec,
                 EgressSource::Media { audio: Box::new(audio), loop_playback: false, on_end: None },
-                Some(ptime_ms), None);
+                Some(ptime_ms), None, None);
             for _ in 0..3 {
                 let sample = tokio::time::timeout(Duration::from_secs(1), track.recv()).await.unwrap().unwrap();
                 let MediaSample::Audio(frame) = sample else { panic!("audio expected") };
@@ -1195,6 +1410,12 @@ mod tests {
         };
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1237,7 +1458,7 @@ mod tests {
     async fn queued_playback_emits_generated_frames_without_assigning_numbers() {
         let (sender, track, _) = sample_track(MediaKind::Audio, 1);
         let pipe = EgressPipeline::start_with_gate(sender, pcmu_codec(), EgressSource::Silence,
-            Some(20), None);
+            Some(20), None, None);
         tokio::time::sleep(Duration::from_millis(100)).await;
         for _ in 0..2 {
             let MediaSample::Audio(frame) = track.recv().await.unwrap() else { panic!("audio expected") };
@@ -1267,6 +1488,12 @@ mod tests {
         };
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1331,6 +1558,82 @@ mod tests {
         );
     }
 
+    /// Drain-to-live: a backlog in the Inject channel is shed — the next
+    /// tick plays the NEWEST queued frame, not the oldest (a stall must
+    /// become a brief content skip, never seconds of accumulated lag).
+    #[tokio::test]
+    async fn inject_sheds_backlog_to_the_newest_frame() {
+        let (inj_tx, inj_rx) = tokio::sync::mpsc::channel::<MediaSample>(8);
+        let (sender, _track, _fb) = sample_track(MediaKind::Audio, 64);
+        let codec = EgressCodec {
+            codec: CodecType::PCMU,
+            payload_type: 0,
+            clock_rate: 8000,
+            dtmf_payload_type: Some(101),
+            comfort_noise: false,
+            comfort_noise_level_db: -35.0,
+        };
+        let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
+        let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
+            volume: None,
+            volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
+            sender,
+            codec,
+            encoder: create_encoder(CodecType::PCMU),
+            source: EgressSource::Inject {
+                rx: parking_lot::Mutex::new(inj_rx),
+            },
+            resampler: None,
+            ptime: Duration::from_millis(20),
+            gate: None,
+            marker_pending: false,
+            pcm_buf: vec![0i16; spf],
+            noise_state: 0x9E37_79B9,
+            noise_amplitude: 0.0,
+            noise_lp: 0.0,
+            eof_tail_total: 0,
+            eof_tail_remaining: 0,
+            transcode_pending: Vec::new(),
+            transcode_overflow_samples: 0,
+            transcode_armed: false,
+            transcode_in_dtx: false,
+            transcode_sid_silence_pending: false,
+        };
+
+        let mk = |tag: u8| MediaSample::Audio(AudioFrame {
+            rtp_timestamp: 0,
+            clock_rate: 8000,
+            data: Bytes::from(vec![tag; 160]),
+            sequence_number: None,
+            payload_type: Some(0),
+            marker: false,
+            header_extension: None,
+            raw_packet: None,
+            source_addr: None,
+        });
+        for tag in [0x11u8, 0x22, 0x33] {
+            inj_tx.try_send(mk(tag)).unwrap();
+        }
+
+        let frame = task.next_frame().await.expect("shed tick emits a frame");
+        assert!(
+            frame.data.iter().all(|&b| b == 0x33),
+            "the newest queued frame must win: {:02x?}",
+            &frame.data[..4]
+        );
+        // The channel is drained: the next tick emits silence.
+        let silence = task.next_frame().await.expect("post-drain tick");
+        let mut ref_enc = create_encoder(CodecType::PCMU);
+        let expected: Bytes = ref_enc.encode(&vec![0i16; spf]).into();
+        assert_eq!(silence.data, expected);
+    }
+
     /// Same underrun contract for [`EgressSource::Inject`] (MCU / app push).
     #[tokio::test]
     async fn inject_underrun_emits_digital_silence_not_cng() {
@@ -1346,6 +1649,12 @@ mod tests {
         };
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1434,6 +1743,12 @@ mod tests {
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         assert_eq!(spf, 160);
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1490,6 +1805,7 @@ mod tests {
             EgressSource::Silence,
             Some(20),
             None,
+                None,
         );
         // Switch to a looping media source mid-stream.
         pipe.set_source(EgressSource::Media {
@@ -1518,6 +1834,7 @@ mod tests {
             },
             Some(20),
             None,
+                None,
         );
 
         pipe.set_source(EgressSource::Media {
@@ -1629,7 +1946,7 @@ mod tests {
         };
         let (sender, track, _fb) = sample_track(MediaKind::Audio, 64);
         let pipe =
-            EgressPipeline::start_with_gate(sender, codec, EgressSource::Silence, Some(20), None);
+            EgressPipeline::start_with_gate(sender, codec, EgressSource::Silence, Some(20), None, None);
 
         let consumed = Arc::new(AtomicUsize::new(0));
         pipe.set_source(EgressSource::Media {
@@ -1677,6 +1994,12 @@ mod tests {
         let codec = pcmu_codec();
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender: _sender,
@@ -1726,7 +2049,7 @@ mod tests {
         }
         let pipeline = EgressPipeline::start_with_gate(
             sender, pcmu_codec(), EgressSource::Silence, Some(20),
-            Some(Arc::new(AtomicBool::new(true))),
+            Some(Arc::new(AtomicBool::new(true))), None,
         );
         pipeline.set_source(EgressSource::TranscodePeer {
             peer: peer_track,
@@ -1824,6 +2147,12 @@ mod tests {
         let codec = pcmu_codec();
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -1907,7 +2236,7 @@ mod tests {
             options: RtpRewriteBridgeOptions::default(),
             routes: Vec::new(),
             on_arm_failed: None,
-        }, completed)).await.unwrap();
+        }, None, completed)).await.unwrap();
         ack.await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(40), output_track.recv()).await.is_err(),
             "switch acknowledgement must discard queued playback and park the producer");
@@ -1942,6 +2271,12 @@ mod tests {
         }
 
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -2187,6 +2522,12 @@ mod tests {
         let spf = pcm_samples_per_frame(codec.codec, Duration::from_millis(20));
         let tail = 3;
         let mut task = EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -2264,7 +2605,7 @@ mod tests {
         let (sender, track, _fb) = sample_track(MediaKind::Audio, 64);
         let codec = pcmu_codec();
         let pipe =
-            EgressPipeline::start_with_gate(sender, codec, EgressSource::Silence, Some(20), None);
+            EgressPipeline::start_with_gate(sender, codec, EgressSource::Silence, Some(20), None, None);
 
         pipe.set_source(EgressSource::Media {
             audio: Box::new(FiniteSource { frames_left: 1 }),
@@ -2333,6 +2674,12 @@ mod transcode_drain_tests {
         codec: EgressCodec,
     ) -> EgressTask {
         EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -2720,6 +3067,12 @@ mod transcode_dtx_tests {
         let resampler = (src_sample_rate != dst_sample_rate)
             .then(|| BoxedResampler::new(src_sample_rate as usize, dst_sample_rate as usize).unwrap());
         EgressTask {
+            identity: None,
+            last_pacing_warn: None,
+            last_inject_shed_warn: None,
+            last_media_underrun_warn: None,
+            underrun_ticks: 0,
+            ingress_volume: None,
             volume: None,
             volume_sink: Arc::new(parking_lot::Mutex::new(Default::default())),
             sender,
@@ -3079,6 +3432,7 @@ mod transcode_dtx_tests {
                 dst_codec(CodecType::PCMA, false),
                 EgressSource::Silence,
                 Some(20),
+                None,
                 None,
             );
             let dec = create_decoder(src_codec);

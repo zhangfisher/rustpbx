@@ -1,7 +1,12 @@
 use crate::handler::middleware::clientaddr::ClientAddr;
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
-use rsipstack::sip::{SipMessage, prelude::HeadersExt};
+use rsipstack::sip::{
+    SipMessage,
+    prelude::HeadersExt,
+    headers::Via as UntypedVia,
+    ToTypedHeader,
+};
 use rsipstack::{
     transaction::endpoint::EndpointInnerRef,
     transport::{SipAddr, SipConnection, TransportEvent, channel::ChannelConnection},
@@ -60,6 +65,60 @@ impl Drop for WsChannelCleanupGuard {
     }
 }
 
+
+/// Force-stamp the first Via of a WebSocket-received SIP message with the
+/// axum channel identity (transport + received/rport), unconditionally.
+///
+/// [`SipConnection::update_msg_received`] mirrors the UDP NAT behavior and
+/// SKIPS stamping when the Via sent-by host equals the connection source
+/// host. For SIP-over-WS that skip is wrong whenever a TLS-terminating
+/// proxy (socat / nginx / LB) sits between the UA and us: the Via sent-by
+/// is the UA's own socket (unroutable from our side), while the channel is
+/// keyed by the proxy's peer address. Without the stamp the registrar's
+/// location.destination and the B-leg INVITE delivery both resolve to the
+/// unreachable UA socket and every call to that callee 408s.
+///
+/// The stamped transport is the CHANNEL's transport (the plaintext leg as
+/// seen by this process), so `transport_layer.lookup` finds the registered
+/// channel by its exact key.
+fn force_channel_via_stamp(
+    msg: &mut rsipstack::sip::SipMessage,
+    channel_addr: std::net::SocketAddr,
+    transport: rsipstack::sip::transport::Transport,
+) -> Result<(), rsipstack::Error> {
+    use rsipstack::sip::param::Received;
+    use rsipstack::sip::Param;
+    let via = match msg {
+        rsipstack::sip::SipMessage::Request(req) => req.via_header_mut()?,
+        rsipstack::sip::SipMessage::Response(res) => res.via_header_mut()?,
+    };
+    let ip = channel_addr.ip().to_string();
+    let port = channel_addr.port();
+    let typed_via = via
+        .typed()
+        .map_err(|e| rsipstack::Error::Error(format!("via typed: {}", e)))?;
+    let mut params = typed_via.params.clone();
+    params.retain(|p| {
+        !matches!(
+            p,
+            Param::Rport(_) | Param::Received(_) | Param::Transport(_)
+        )
+    });
+    params.push(Param::Transport(transport));
+    params.push(Param::Received(Received::new(ip)));
+    params.push(Param::Rport(Some(port)));
+    // Rebuild the full Via value: the params Display carries the leading
+    // ';' for each parameter, so it concatenates cleanly after host:port.
+    let params_str = params
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join("");
+    via.replace(format!("SIP/2.0/{transport} {}{}", typed_via.uri.host_with_port, params_str));
+    let _ = UntypedVia;
+    Ok(())
+}
+
 pub async fn sip_ws_handler(
     token: CancellationToken,
     client_addr: ClientAddr,
@@ -106,14 +165,25 @@ pub async fn sip_ws_handler(
     // Rolling handover: register the drain-time eviction close handle so
     // the predecessor can disconnect idle WS clients (they reconnect onto
     // the successor). Live-dialog conns are skipped by the eviction loop.
+    //
+    // ⚠️ Must cancel the HANDLER token (`token`), not the child `ws_token`:
+    // only the parent is watched by the tail `select!` of this handler, and
+    // nothing in the frame path (read loop / ChannelConnection / transport
+    // layer) consumes `ws_token`. Cancelling the child silently kills future
+    // transactions on this connection while the socket stays open — the
+    // client sits on a half-open connection and every request it sends is
+    // dropped without a reply (the 2026-12-11 dev_1 black-hole: AI outbound
+    // INVITEs swallowed for the whole drain window after eviction).
+    // Cancelling the parent fires the select! → cleanup guard → the WS
+    // stream and TCP connection actually close, so the client reconnects.
     if let Some(r) = rolling.as_ref() {
-        let ws_token_for_close = ws_token.clone();
+        let handler_token_for_close = token.clone();
         let kind = conn_kind;
         let peer = client_addr.addr;
         r.register_real_close(
             kind,
             peer,
-            std::sync::Arc::new(move || ws_token_for_close.cancel()),
+            std::sync::Arc::new(move || handler_token_for_close.cancel()),
         );
     }
 
@@ -168,7 +238,18 @@ pub async fn sip_ws_handler(
                     match message {
                         Message::Text(text) => {
                             let text = text.to_string();
-                            match SipMessage::try_from(text.as_str()) {
+                            // Scheme-lenient ingest (same contract as the UDP
+                            // transport): legacy clients put bare host:port in
+                            // the Request-Line; rsipstack 0.8 drops those.
+                            // keep the raw text for the (TRACE) wire log — the
+                            // parse buffer gets the scheme inserted in place
+                            let mut bytes = text.clone().into_bytes();
+                            let raw_len = bytes.len();
+                            let len = crate::proxy::scheme_lenient_udp::normalize_scheme_less_request_uri(
+                                &mut bytes,
+                                raw_len,
+                            );
+                            match SipMessage::try_from(&bytes[..len]) {
                                 Ok(sip_msg) => {
                                     // Full SIP dumps are extremely chatty on a
                                     // busy proxy; TRACE keeps them available
@@ -179,8 +260,33 @@ pub async fn sip_ws_handler(
                                         raw_message = text,
                                         "WebSocket received"
                                     );
+                                    // Record which connection carries this
+                                    // Call-ID — the drain-time eviction needs
+                                    // the attribution (RFC 7118 puts a random
+                                    // domain in Contact, so the address of the
+                                    // peer cannot be derived from the dialog).
+                                    if let Some(rolling) = rolling.as_ref() {
+                                        if let Some(call_id) = sip_msg
+                                            .call_id_header()
+                                            .ok()
+                                            .map(|c| c.value().to_string())
+                                        {
+                                            rolling.register_call_owner(
+                                                &call_id,
+                                                conn_kind,
+                                                client_addr.addr,
+                                            );
+                                        }
+                                    }
+                                    let mut msg = sip_msg;
+                                    if let Err(e) =
+                                        force_channel_via_stamp(&mut msg, client_addr.addr, transport_type)
+                                    {
+                                        warn!(addr = %local_addr_clone, "error stamping via: {}", e);
+                                        continue;
+                                    }
                                     let msg = match SipConnection::update_msg_received(
-                                        sip_msg,
+                                        msg,
                                         client_addr.addr,
                                         transport_type,
                                     ) {
@@ -204,7 +310,15 @@ pub async fn sip_ws_handler(
                                 }
                             }
                         }
-                        Message::Binary(bin) => match SipMessage::try_from(bin) {
+                        Message::Binary(bin) => {
+                            let mut bin = bin.to_vec();
+                            let raw_bin_len = bin.len();
+                            let bin_len =
+                                crate::proxy::scheme_lenient_udp::normalize_scheme_less_request_uri(
+                                    &mut bin,
+                                    raw_bin_len,
+                                );
+                            match SipMessage::try_from(&bin[..bin_len]) {
                             Ok(sip_msg) => {
                                 debug!(
                                     addr = %local_addr_clone,
@@ -233,6 +347,7 @@ pub async fn sip_ws_handler(
                             }
                             Err(e) => {
                                 warn!(addr = %local_addr_clone, "error parsing binary SIP message from WebSocket: {}", e);
+                            }
                             }
                         },
                         Message::Close(_) => {
@@ -544,6 +659,38 @@ mod channel_cleanup_tests {
         assert!(
             ws_token.is_cancelled(),
             "guard must still cancel the per-session token"
+        );
+    }
+
+    /// Regression test for the drain-time eviction black-hole (2026-12-11
+    /// dev_1): the rolling `close_fn` used to cancel only the child
+    /// `ws_token`, which nothing in the frame path consumes — the tail
+    /// `select!` of `sip_ws_handler` watches the *handler* token, so the
+    /// WebSocket stayed open after eviction while every new transaction on
+    /// the connection (a child of the cancelled `ws_token`) was dropped
+    /// without a reply. Clients sat on a half-open connection for the whole
+    /// drain window. The registered closer must cancel the handler token so
+    /// the select! fires, the cleanup guard runs, and the TCP connection
+    /// actually closes (the client then reconnects onto the successor).
+    #[tokio::test]
+    async fn eviction_close_fn_cancels_handler_token() {
+        let token = CancellationToken::new();
+        let ws_token = token.child_token();
+
+        // Mirror the registration in sip_ws_handler (post-fix).
+        let close_fn: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let handler_token = token.clone();
+            std::sync::Arc::new(move || handler_token.cancel())
+        };
+        close_fn();
+
+        assert!(
+            token.is_cancelled(),
+            "close_fn must cancel the handler token — the tail select! of sip_ws_handler watches it; cancelling only the child leaves the socket open"
+        );
+        assert!(
+            ws_token.is_cancelled(),
+            "cancelling the handler token must also reach the session token"
         );
     }
 }

@@ -1,5 +1,6 @@
 use crate::call::SipUser;
 use crate::config::{MediaProxyMode, ProxyConfig, RtpConfig, SipContactConfig};
+use std::collections::HashMap;
 use crate::proxy::active_call_registry::ActiveProxyCallRegistry;
 use crate::proxy::server::SipServerInner;
 use crate::proxy::user::MemoryUserBackend;
@@ -113,7 +114,7 @@ async fn create_test_server_with_dependencies(
     let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
     // Create server inner directly
     let data_context = Arc::new(
-        ProxyDataContext::new(config.clone(), None)
+        ProxyDataContext::new(config.clone(), None, None)
             .await
             .expect("failed to init proxy data context for tests"),
     );
@@ -139,7 +140,12 @@ async fn create_test_server_with_dependencies(
         rtp_config: ArcSwap::new(Arc::new(RtpConfig::default())),
         sip_contact_config: ArcSwap::new(Arc::new(SipContactConfig::default())),
         network_profiles: ArcSwap::new(Arc::new(Vec::new())),
-        default_network_profile_id: ArcSwap::new(Arc::new("default".to_string())),
+        default_network_profile: ArcSwap::new(Arc::new(
+            crate::proxy::server::build_global_default_network_profile(
+                &RtpConfig::default(),
+                &crate::config::SipContactConfig::default(),
+            ),
+        )),
         media_proxy: ArcSwap::new(Arc::new(MediaProxyMode::default())),
         recording_policy: Arc::new(ArcSwap::new(Arc::new(None))),
         proxy_config: ArcSwap::from_pointee(config.as_ref().clone()),
@@ -156,7 +162,8 @@ async fn create_test_server_with_dependencies(
         registration_response_hook: None,
         call_router: None,
         locator,
-        callrecord_sender: None,
+        callrecord_sender: Arc::new(arc_swap::ArcSwapOption::empty()),
+        callrecord_overflow: None,
         endpoint,
         // Test harness builds the server directly (no builder snapshot):
         // empty listen list keeps `is_same_realm` on its user_backend
@@ -173,6 +180,7 @@ async fn create_test_server_with_dependencies(
         sip_flow: sipflow_backend
             .map(|backend| crate::callrecord::sipflow::SipFlow::new(Some(backend), Vec::new())),
         active_call_registry: Arc::new(ActiveProxyCallRegistry::new()),
+        relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
         frequency_limiter: None,
         call_record_hooks: Arc::new(Vec::new()),
         runnings_tx: Arc::new(AtomicUsize::new(0)),

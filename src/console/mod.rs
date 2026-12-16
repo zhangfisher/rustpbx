@@ -15,6 +15,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 use tracing::warn;
@@ -106,6 +107,10 @@ pub struct ConsoleState {
     api_token_permissions: Arc<Mutex<HashMap<i64, HashSet<String>>>>,
     #[cfg(test)]
     test_branding_provider: Arc<RwLock<Option<Arc<dyn crate::branding::BrandingProvider>>>>,
+    /// Per-operator sliding window for the call-record reveal-phone
+    /// endpoint. Bounded LRU on purpose (no unbounded global map); per-app
+    /// instance, never a process global.
+    reveal_rate_limiter: Arc<Mutex<lru::LruCache<String, VecDeque<std::time::Instant>>>>,
 }
 
 /// Trait for addon state types that can be stored in ConsoleState.
@@ -156,6 +161,9 @@ impl ConsoleState {
             api_token_permissions: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_branding_provider: Arc::new(RwLock::new(None)),
+            reveal_rate_limiter: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(4096).expect("non-zero cap"),
+            ))),
         }))
     }
 
@@ -412,6 +420,8 @@ impl ConsoleState {
                 .or_insert_with(|| serde_json::Value::String(locale.to_string()));
             map.entry("t")
                 .or_insert_with(|| self.i18n.get_translations_json(locale));
+            map.entry("locale_version")
+                .or_insert_with(|| self.i18n.version(locale).into());
             map.entry("available_locales")
                 .or_insert_with(|| self.i18n.available_locales_json());
         }
@@ -662,6 +672,30 @@ impl ConsoleState {
                 "departments" => {
                     perms.insert("departments:read".to_string());
                     perms.insert("departments:write".to_string());
+                }
+                // CC addon: the "cc" scope grants the contact-center console
+                // family (the cc_* resources the cc console handlers check).
+                // A bare "cc:*" wildcard does NOT match has_permission's
+                // exact/resource-wildcard lookups for cc_skill_group:write
+                // etc. (the regression harness's api token carries "cc").
+                "cc" => {
+                    for resource in [
+                        "cc_agent",
+                        "cc_skill",
+                        "cc_skill_group",
+                        "cc_supervisor",
+                        "cc_queue",
+                        "cc_reports",
+                        "cc_transfer",
+                        "cc_conference",
+                    ] {
+                        perms.insert(format!("{}:read", resource));
+                        perms.insert(format!("{}:write", resource));
+                    }
+                    perms.insert("cc_supervisor:monitor".to_string());
+                    perms.insert("cc_supervisor:takeover".to_string());
+                    perms.insert("cc_queue:realtime".to_string());
+                    perms.insert("cc_transfer:settings".to_string());
                 }
                 _ => {
                     if let Some((resource, action)) = scope.split_once(':') {

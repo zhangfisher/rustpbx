@@ -295,6 +295,17 @@ pub mod cdr {
     }
 
     /// Records in a batch the saver failed to persist.
+    /// Records whose `call_id` row is written by the node that minted the id
+    /// (this node only carries a child leg); nothing was inserted for them.
+    pub fn skipped_non_owner(n: u64) {
+        metrics::counter!("cdr_records_skipped_non_owner_total").increment(n);
+    }
+
+    /// Batch save attempts retried after a transient database lock error.
+    pub fn save_retried() {
+        metrics::counter!("cdr_save_retries_total").increment(1);
+    }
+
     pub fn push_failed(n: u64) {
         metrics::counter!("cdr_records_push_failed_total").increment(n);
     }
@@ -312,6 +323,17 @@ pub mod cdr {
     /// queue backlog does. Opt-in via `[callrecord] track_queue_latency`.
     pub fn queue_latency_seconds(duration_secs: f64) {
         metrics::histogram!("cdr_queue_latency_seconds").record(duration_secs);
+    }
+
+    /// Overflow records written to the local JSONL fallback file.
+    pub fn fallback_written(n: u64) {
+        metrics::counter!("cdr_records_fallback_written_total").increment(n);
+    }
+
+    /// Overflow records lost in the local fallback (`channel_full`,
+    /// `disconnected`, or `write_error`).
+    pub fn fallback_failed(n: u64, reason: &'static str) {
+        metrics::counter!("cdr_records_fallback_failed_total", "reason" => reason).increment(n);
     }
 }
 
