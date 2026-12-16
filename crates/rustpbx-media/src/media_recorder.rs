@@ -5,6 +5,7 @@
 //! a time. File and Sipflow recording therefore share the same RTP queue and
 //! task lifecycle without exposing recorder mutation on the RTP hot path.
 
+#[cfg(test)]
 use crate::spawn_inherited;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -3167,7 +3168,7 @@ mod tests {
         for seq in 200..260u16 {
             tap.on_ingress(&packet(0, seq, u32::from(seq) * 160), addr);
         }
-        handle.stop_recorder().await;
+        handle.stop_recorder().await.unwrap();
 
         let observed = observed.lock();
         assert_eq!(

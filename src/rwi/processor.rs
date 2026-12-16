@@ -685,6 +685,9 @@ impl RwiCommandProcessor {
                     .app_chain(call_id.as_str(), app_name.clone(), params.clone())
                     .await;
             }
+            RwiCommandPayload::AnswerDevice { call_id, leg_id } => {
+                return self.answer_device(call_id, leg_id.as_deref()).await;
+            }
             RwiCommandPayload::SipOptionsPing { call_id } => {
                 return self.sip_options_ping(call_id).await;
             }
@@ -984,7 +987,7 @@ impl RwiCommandProcessor {
             headers.push(rsipstack::sip::Header::Other(k.clone(), v.clone()));
         }
 
-        let media = server.default_media_config();
+        let mut media = server.default_media_config();
 
         // If routing out a named carrier trunk, respect its audio codec policy.
         // Invalid or empty policies fall back to the default audio codec set.
@@ -1146,6 +1149,46 @@ impl RwiCommandProcessor {
                 }
             };
 
+        // Resolve NetworkProfile: explicit request profile -> trunk profile -> default profile.
+        let profile = if let Some(profile_id) = req
+            .network_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            server.network_profile(profile_id).ok_or_else(|| {
+                CommandError::CommandFailed(format!("unknown network_profile_id '{profile_id}'"))
+            })?
+        } else {
+            originate_trunk_name
+                .as_deref()
+                .map(|name| server.network_profile_for_trunk(name))
+                .unwrap_or_else(|| server.default_network_profile())
+        };
+        server.apply_network_profile_to_media(&profile, &mut media);
+        let transport = invite_option
+            .destination
+            .as_ref()
+            .and_then(|d| d.r#type)
+            .unwrap_or(rsipstack::sip::Transport::Udp);
+        let sip_dest_ip = invite_option
+            .destination
+            .as_ref()
+            .and_then(|d| crate::proxy::sip_contact::ip_from_sip_host(&d.addr.host.to_string()))
+            .or_else(|| {
+                crate::proxy::sip_contact::ip_from_sip_host(
+                    &invite_option.callee.host_with_port.host.to_string(),
+                )
+            });
+        if let Some(contact_uri) = server.contact_uri_for_transport_with_network(
+            transport,
+            sip_dest_ip,
+            media.sip_contact.as_ref(),
+            media.external_ip.as_deref(),
+        ) {
+            invite_option.contact = contact_uri;
+        }
+
         // Outbound correlation header for the selected trunk (explicit or
         // route-table-selected). Without a trunk name the destination is
         // matched against configured trunk next-hops (route-disabled direct
@@ -1181,6 +1224,24 @@ impl RwiCommandProcessor {
             crate::call::session_id::set_correlation_header(headers, &name, &root);
         }
 
+        let support_prack = routed_hints
+            .as_ref()
+            .and_then(|h| h.support_prack)
+            .or_else(|| {
+                server
+                    .data_context
+                    .support_prack_for(originate_trunk_name.as_deref())
+            })
+            .unwrap_or_else(|| server.proxy_config.load().support_prack);
+        if support_prack {
+            invite_option
+                .headers
+                .get_or_insert_with(Vec::new)
+                .push(rsipstack::sip::Header::Supported(
+                    crate::proxy::proxy_call::session_timer::PRACK_TAG.into(),
+                ));
+        }
+
         let call_id = req.call_id.clone();
         let gateway = self.gateway.clone();
         let registry = self.call_registry.clone();
@@ -1212,7 +1273,7 @@ impl RwiCommandProcessor {
             crate::rwi::RwiCallRecordGuard::new(&self.gateway, call_id.clone());
 
         // CDR data for call completion reporting
-        let cdr_sender = server.callrecord_sender.clone();
+        let cdr_sender = server.callrecord_sender();
         let cdr_overflow = server.callrecord_overflow.clone();
         let cdr_start_time = chrono::Utc::now();
 
@@ -3143,6 +3204,63 @@ impl RwiCommandProcessor {
         Ok(CommandResult::Success)
     }
 
+    /// `call.answer_device`: resolve the ringing leg's device and send it a
+    /// `NOTIFY` with `Event: talk`. Waits outside the session loop for the
+    /// device's answer, so a phone without remote-answer support is reported
+    /// (e.g. `489 Bad Event`) instead of silently doing nothing.
+    async fn answer_device(
+        &self,
+        call_id: &str,
+        leg_id: Option<&str>,
+    ) -> Result<CommandResult, CommandError> {
+        let Some(server) = self.sip_server.clone() else {
+            return Err(CommandError::CommandFailed(
+                "SIP server not available".to_string(),
+            ));
+        };
+        let handle = self.get_handle(call_id).await?;
+        let (reply, target) = tokio::sync::oneshot::channel();
+        handle
+            .send_command(CallCommand::DeviceAnswerTarget {
+                leg_id: leg_id.map(str::to_string),
+                reply,
+            })
+            .map_err(|e| CommandError::CommandFailed(e.to_string()))?;
+        let target = target
+            .await
+            .map_err(|_| CommandError::CommandFailed("call ended".to_string()))?
+            .map_err(CommandError::CommandFailed)?
+            .0;
+        let device = target.callee.to_string();
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::call::sip::send_talk_notify(
+                &server.dialog_layer,
+                server.endpoint.inner.clone(),
+                target,
+            ),
+        )
+        .await;
+        match sent {
+            Ok(Ok(Some(response))) if response.status_code.kind()
+                == rsipstack::sip::StatusCodeKind::Successful =>
+            {
+                tracing::info!(%call_id, %device, status = %response.status_code, "Device accepted remote answer");
+                Ok(CommandResult::Success)
+            }
+            Ok(Ok(Some(response))) => Err(CommandError::CommandFailed(format!(
+                "device {device} rejected the talk event: {}",
+                response.status_code
+            ))),
+            Ok(Ok(None)) | Err(_) => Err(CommandError::CommandFailed(format!(
+                "device {device} did not answer the talk event"
+            ))),
+            Ok(Err(e)) => Err(CommandError::CommandFailed(format!(
+                "talk NOTIFY to {device} failed: {e}"
+            ))),
+        }
+    }
+
     async fn sip_notify(
         &self,
         call_id: &str,
@@ -3218,8 +3336,9 @@ impl RwiCommandProcessor {
         gw.broadcast(&crate::rwi::ConferenceCreated {
             conf_id: conf_id.clone(),
             call_id: None,
-            agent_id: None,
-            direction: None,
+            consult_session_id: None,
+            consult_parent_session_id: None,
+            conference_mode: None,
         });
 
         info!(conf_id = %conf_id, "Conference created");
@@ -3274,10 +3393,13 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberJoined {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                consult_session_id: None,
+                consult_parent_session_id: None,
                 leg_id: None,
                 leg_role: None,
-                agent_id: None,
-                direction: None,
+                member_role: None,
+                member_agent_id: None,
+                conference_mode: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberAdded { conf_id, call_id },
             "added",
@@ -3298,10 +3420,17 @@ impl RwiCommandProcessor {
             crate::rwi::ConferenceMemberLeft {
                 conf_id: conf_id.to_string(),
                 call_id: call_id.to_string(),
+                consult_session_id: None,
+                consult_parent_session_id: None,
+                direction: None,
+                session_id: None,
                 leg_id: None,
                 leg_role: None,
+                member_role: None,
+                left_reason: None,
                 agent_id: None,
-                direction: None,
+                agent_name: None,
+                conference_mode: None,
             },
             |conf_id, call_id| CommandResult::ConferenceMemberRemoved { conf_id, call_id },
             "removed",
@@ -3531,10 +3660,13 @@ impl RwiCommandProcessor {
                     gw.broadcast(&crate::rwi::ConferenceMemberJoined {
                         conf_id: conf_id.to_string(),
                         call_id: new_call_id.to_string(),
+                        consult_session_id: None,
+                        consult_parent_session_id: None,
                         leg_id: None,
                         leg_role: None,
-                        agent_id: None,
-                        direction: None,
+                        member_role: None,
+                        member_agent_id: None,
+                        conference_mode: None,
                     });
                 }
 
@@ -3549,10 +3681,17 @@ impl RwiCommandProcessor {
                         gw.broadcast(&crate::rwi::ConferenceMemberLeft {
                             conf_id: conf_id.to_string(),
                             call_id: old_call_id.to_string(),
+                            consult_session_id: None,
+                            consult_parent_session_id: None,
+                            direction: None,
+                            session_id: None,
                             leg_id: None,
                             leg_role: None,
+                            member_role: None,
+                            left_reason: None,
                             agent_id: None,
-                            direction: None,
+                            agent_name: None,
+                            conference_mode: None,
                         });
                     }
                 }

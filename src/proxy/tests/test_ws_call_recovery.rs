@@ -191,6 +191,14 @@ async fn exercise_outbound_connection_loss(loss: FlowLoss) {
         }),
         ..Default::default()
     });
+    // Use the real owner directory on both nodes: original dialog aliases
+    // must be published by the real session path, never injected by the test.
+    use sea_orm_migration::{MigrationTrait, SchemaManager};
+    let shared_database = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+    crate::models::cluster_session::Migration
+        .up(&SchemaManager::new(&shared_database))
+        .await
+        .unwrap();
     let users = MemoryUserBackend::new(None);
     for user in standard_test_users() {
         users.create_user(user).await.unwrap();

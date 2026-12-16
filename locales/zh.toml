@@ -51,6 +51,8 @@ save_changes = "保存更改"
 saving = "保存中…"
 deleting = "删除中…"
 add = "添加"
+active = "生效"
+system = "系统"
 
 [nav]
 dashboard = "仪表盘"
@@ -846,6 +848,7 @@ pagination_showing = "显示 {from}–{to} 共 {total} 条"
 pagination_prev = "上一页"
 pagination_page = "第"
 pagination_next = "下一页"
+sort_sip_trunks = "排序 SIP 中继"
 sort_updated_newest = "更新 · 最新优先"
 sort_updated_oldest = "更新 · 最早优先"
 sort_name_az = "名称 · A → Z"
@@ -884,6 +887,8 @@ search_sip_trunks = "搜索SIP中继"
 [sip_trunk_detail]
 field_send_p_asserted_identity = "发送 P-Asserted-Identity"
 field_send_p_asserted_identity_hint = "默认关闭。启用后使用域名改写前的原始主叫 URI 追加 PAI，不依赖中继认证配置，并保留已有头部。"
+field_support_prack = "100rel (PRACK)"
+field_support_prack_hint = "默认继承全局 proxy.support_prack（默认关闭）。启用后在呼出 INVITE 的 Supported 头部中携带 100rel，以支持可靠临时响应 (RFC 3262)。"
 new_trunk = "新建中继"
 edit_trunk = "编辑中继"
 back_to_list = "返回SIP中继列表"
@@ -1132,6 +1137,7 @@ filter_only_transcribed = "仅已转录"
 filter_all_legs = "显示全部腿"
 filter_departments = "部门"
 filter_sip_trunks = "SIP 中继"
+filter_outbound_sip_trunks = "呼出中继"
 filter_billing_status = "计费状态"
 filter_caller = "主叫"
 filter_callee = "被叫"
@@ -2379,6 +2385,9 @@ internal = "内部 SIP"
 
 [rtp]
 "provider.net" = "运营商网络 (RTP)"
+
+[errors]
+network = "网络错误"
 
 [errors.proxy]
 rtp_timeout = "RTP 无活动超时"

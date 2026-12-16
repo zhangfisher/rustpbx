@@ -110,6 +110,8 @@ pub enum TransferOutcome {
     NotConnected,
     /// Target connected and later ended (caller may resume IVR).
     TargetEnded,
+    /// Connected target was ended by its configured segment-duration limit.
+    MaxDuration,
     /// CPA: callee busy / rejected the call (SIP 486/600/603…).
     Busy,
     /// CPA: ring timeout / temporarily unavailable (SIP 408/480…).
@@ -118,6 +120,13 @@ pub enum TransferOutcome {
     Failed,
     /// CPA: request cancelled before answer (SIP 487).
     Cancelled,
+}
+
+/// Optional deadlines for a synchronous SIP transfer; omitted values preserve existing policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferTimeouts {
+    pub connect_timeout_ms: Option<std::num::NonZeroU64>,
+    pub max_duration_ms: Option<std::num::NonZeroU64>,
 }
 
 impl TransferOutcome {
@@ -156,6 +165,18 @@ impl TransferOutcome {
 /// Type aliases for the CallCommand channel ends.
 pub type CallCommandTx = mpsc::Sender<CallCommand>;
 pub type CallCommandRx = mpsc::Receiver<CallCommand>;
+
+/// Where an outgoing leg was dialed (its INVITE options), so a request can
+/// be sent to the same device outside the call's dialog.
+pub struct DeviceDialTarget(pub Box<rsipstack::dialog::invitation::InviteOption>);
+
+impl std::fmt::Debug for DeviceDialTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeviceDialTarget")
+            .field(&self.0.callee.to_string())
+            .finish()
+    }
+}
 
 /// Unified command for session control
 #[derive(Debug, Serialize, Deserialize)]
@@ -270,6 +291,8 @@ pub enum CallCommand {
         leg_id: LegId,
         target: String,
         headers: HashMap<String, String>,
+        #[serde(default)]
+        timeouts: Option<TransferTimeouts>,
     },
 
     /// Customer-anchored blind transfer (CC `POST /cc/calls/{id}/transfer`).
@@ -658,10 +681,24 @@ pub enum CallCommand {
         body: String,
     },
 
-    /// Join a conference mixer (for attended-transfer or 3-way calling)
+    /// Resolve where a ringing outgoing leg was dialed, so the caller can
+    /// ask the device itself to answer (`NOTIFY` with `Event: talk`).
+    /// `leg_id: None` picks the only ringing leg; several ringing legs are
+    /// ambiguous and rejected. Replies with the leg's dial options (no SDP).
+    #[serde(skip)]
+    DeviceAnswerTarget {
+        leg_id: Option<String>,
+        reply: oneshot::Sender<std::result::Result<DeviceDialTarget, String>>,
+    },
+
+    /// Join a conference mixer (for supervisor monitor, attended-transfer, or 3-way calling)
     JoinMixer {
         /// Mixer ID / conference room ID
         mixer_id: String,
+        /// When true (e.g. `supervisor.listen`), mute this participant's uplink
+        /// in the mixer immediately after joining so it hears the mix without
+        /// being heard.
+        muted: bool,
     },
 
     /// Join a specific leg of this session into a conference mixer.

@@ -1,7 +1,6 @@
 use sea_orm::sea_query::{Func, IntoCondition, SimpleExpr};
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tokio::runtime::Handle;
@@ -13,8 +12,9 @@ use dashmap::DashMap;
 // ─── Node identity ──────────────────────────────────────────────────────────
 
 /// Pinned node identity — fixed by [`init_instance_identity`] at startup, or
-/// frozen lazily by [`instance_id`].
-static INSTANCE_ID: Mutex<Option<String>> = Mutex::new(None);
+/// frozen lazily by [`instance_id`]. Mutex-wrapped (upstream 0.5.1 shape) so
+/// the test hook can drop the pin and re-resolve.
+static INSTANCE_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Fix this node's identity for the process lifetime. Called once at startup,
 /// before any cluster/CC code runs: the identity keys CC presence ownership,
@@ -30,36 +30,35 @@ static INSTANCE_ID: Mutex<Option<String>> = Mutex::new(None);
 /// 3. the system hostname (`HOSTNAME`/`HOST` env first, then the kernel);
 /// 4. `"unknown"`.
 pub fn init_instance_identity(config: &Config) {
-    let mut guard = INSTANCE_ID.lock().unwrap();
-    if guard.is_some() {
-        return;
-    }
-    // Env reads stay at the call sites so tests can exercise every branch
-    // without touching (and racing over) process env.
-    let env_override = std::env::var("RUSTPBX_INSTANCE_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            config
-                .instance_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
-    let hostname_env = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("HOST"))
-        .ok()
-        .filter(|h| !h.is_empty());
-    // The system hostname is resolved inside `resolve_identity_from_parts`
-    // when no explicit override applies.
-    *guard = Some(resolve_identity_from_parts(
-        env_override,
-        config.cluster.as_ref(),
-        hostname_env,
-        config.proxy.udp_port,
-        &local_ips(),
-    ));
+    let mut pinned = INSTANCE_ID.lock().unwrap();
+    pinned.get_or_insert_with(|| {
+        // Env reads stay at the call sites so tests can exercise every branch
+        // without touching (and racing over) process env.
+        let env_override = std::env::var("RUSTPBX_INSTANCE_ID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .instance_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let hostname_env = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("HOST"))
+            .ok()
+            .filter(|h| !h.is_empty());
+        // The system hostname is resolved inside `resolve_identity_from_parts`
+        // when no explicit override applies.
+        resolve_identity_from_parts(
+            env_override,
+            config.cluster.as_ref(),
+            hostname_env,
+            config.proxy.udp_port,
+            &local_ips(),
+        )
+    });
 }
 
 /// This node's stable identity string. Freezes lazily on first use when
@@ -67,8 +66,8 @@ pub fn init_instance_identity(config: &Config) {
 /// which skips the `[cluster].peers` self-match, since there is no config at
 /// hand. Cluster deployments must init early to get the peer-derived identity.
 pub fn instance_id() -> String {
-    let mut guard = INSTANCE_ID.lock().unwrap();
-    guard
+    let mut pinned = INSTANCE_ID.lock().unwrap();
+    pinned
         .get_or_insert_with(|| {
             // No config at hand (single-node processes, tests): skip the
             // configured override and the [cluster].peers self-match, and
@@ -86,6 +85,8 @@ pub fn instance_id() -> String {
 }
 
 /// Test hook: drop the pinned identity so a later call re-resolves.
+/// Ungated (upstream shape): the cc crate's test suites call it through the
+/// path dependency, where core's own `cfg(test)` is not active.
 pub fn reset_instance_identity_for_test() {
     *INSTANCE_ID.lock().unwrap() = None;
 }
