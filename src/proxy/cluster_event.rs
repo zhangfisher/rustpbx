@@ -32,6 +32,8 @@ pub mod event_etags {
     /// Session user-data replication (business context rides every node so a
     /// call that migrates still enriches its events).
     pub const USER_DATA: &str = "user_data";
+    /// Security ban / release replication (console console-wide ban state).
+    pub const SECURITY_BAN: &str = "security_ban";
 }
 
 // ── Event source ────────────────────────────────────────────────────────────
@@ -346,6 +348,18 @@ pub struct ClusterAgentStatusMessage {
     /// Monotonic snapshot revision for stale-write rejection.
     #[serde(default)]
     pub revision: i64,
+    /// The owner's shared_status_since (epoch millis). Lets a peer stamp
+    /// its memory copy so the next presence reconcile sees the alignment
+    /// and skips a writer-pin re-read (P0-2). `0` = unknown — the peer
+    /// keeps its current value; the next reconcile pass adopts the row's.
+    #[serde(default)]
+    pub status_since_ms: i64,
+    /// Definition generation (cc_agents.id) at the sender. Peers reject
+    /// snapshots from a superseded generation (recreated definitions) —
+    /// `0` = a legacy sender without the field; the revision guard alone
+    /// applies for those.
+    #[serde(default)]
+    pub database_id: i64,
 }
 
 /// Wire format for ACD queue events forwarded between cluster peers.
@@ -630,21 +644,6 @@ impl ClusterEventHub {
     pub async fn send_queue_event_to_peers(&self, msg: &ClusterQueueEventMessage) {
         if let Some(ref sync) = *self.cluster_sync.read() {
             sync.broadcast(event_etags::QUEUE, &msg.call_id, msg);
-        }
-    }
-
-    /// Broadcast a session user-data change (upsert or removal) to all peers.
-    ///
-    /// Synchronous (fire-and-forget): called from the RWI gateway under its
-    /// write lock, so it must not await peer I/O. `ClusterSync::broadcast`
-    /// already spawns the delivery task.
-    pub fn send_user_data_to_peers(&self, session_id: &str, data: Option<serde_json::Value>) {
-        if let Some(ref sync) = *self.cluster_sync.read() {
-            let msg = ClusterUserDataMessage {
-                session_id: session_id.to_string(),
-                data,
-            };
-            sync.broadcast(event_etags::USER_DATA, session_id, &msg);
         }
     }
 
@@ -1749,6 +1748,8 @@ mod tests {
             priority: 10,
             instance_id: "node-a".to_string(),
             revision: 1,
+            status_since_ms: 42,
+            database_id: 0,
         };
         let body = ClusterMessageBody::AgentStatus(msg.clone());
         let json = serde_json::to_string(&body).unwrap();
@@ -1759,6 +1760,7 @@ mod tests {
                 assert_eq!(m.status, "idle");
                 assert_eq!(m.max_concurrency, 2);
                 assert_eq!(m.instance_id, "node-a");
+                assert_eq!(m.status_since_ms, 42);
             }
             _ => panic!("expected AgentStatus variant"),
         }
@@ -1776,6 +1778,8 @@ mod tests {
             priority: 0,
             instance_id: "node-b".to_string(),
             revision: 2,
+            status_since_ms: 0,
+            database_id: 0,
         };
         let json = serde_json::to_string(&ClusterMessageBody::AgentStatus(msg)).unwrap();
         assert!(
@@ -2006,78 +2010,4 @@ mod tests {
         assert_eq!(received.data.unwrap()["ticket"], "T-9");
     }
 
-    /// End-to-end: node A's hub broadcasts a user-data update over
-    /// `ClusterSync`; a mock peer (node B's AMI route) applies it to node B's
-    /// gateway, so B's own events can enrich with A's business context.
-    #[tokio::test]
-    async fn user_data_replication_reaches_peer_gateway() {
-        use crate::rwi::{RwiGateway, RwiGatewayRef};
-        use axum::extract::State;
-        use axum::routing::post;
-        use axum::{Json, Router};
-        use parking_lot::RwLock as PlRwLock;
-
-        // Node B gateway + receiver that applies replicated changes.
-        let gateway_b: RwiGatewayRef = Arc::new(PlRwLock::new(RwiGateway::new()));
-        let gw_for_handler = gateway_b.clone();
-        async fn apply(
-            State(gw): State<RwiGatewayRef>,
-            Json(msg): Json<ClusterUserDataMessage>,
-        ) -> axum::http::StatusCode {
-            gw.write().apply_remote_user_data(&msg.session_id, msg.data);
-            axum::http::StatusCode::OK
-        }
-        let app: Router = Router::new()
-            .route("/cluster/event/user_data", post(apply))
-            .with_state(gw_for_handler);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
-
-        // Node A hub wired to the peer.
-        let hub = make_test_hub();
-        let peer = crate::proxy::cluster_sync::AmiPeer {
-            addr: "127.0.0.1".to_string(),
-            ami_port: port,
-            ami_path: String::new(),
-            sip_addr: "127.0.0.1".to_string(),
-        };
-        hub.set_cluster_sync(crate::proxy::cluster_sync::ClusterSync::new(
-            reqwest::Client::new(),
-            vec![peer],
-        ));
-
-        hub.send_user_data_to_peers("sess-1", Some(serde_json::json!({"crm_id": "C-1"})));
-        let mut seen = false;
-        for _ in 0..60 {
-            if gateway_b
-                .read()
-                .get_user_data(&"sess-1".to_string())
-                .contains_key("crm_id")
-            {
-                seen = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(seen, "peer gateway must receive the replicated user data");
-
-        // Removal replicates too.
-        hub.send_user_data_to_peers("sess-1", None);
-        let mut cleared = false;
-        for _ in 0..60 {
-            if gateway_b
-                .read()
-                .get_user_data(&"sess-1".to_string())
-                .is_empty()
-            {
-                cleared = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(cleared, "peer gateway must drop the removed user data");
-    }
 }

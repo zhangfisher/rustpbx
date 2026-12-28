@@ -853,6 +853,7 @@ async fn test_originate_routes_when_enabled_and_reject_aborts() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = false;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "reject-9".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -919,6 +920,7 @@ async fn test_originate_explicit_trunk_skips_route() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "reject-9".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -995,6 +997,7 @@ async fn test_originate_route_table_stamps_trunk_correlation_header() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "outbound-g".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -1262,6 +1265,7 @@ async fn test_originate_agent_click_to_call_emits_agent_attributed_call_events()
     let mut tap = gateway.read().subscribe_events();
 
     let inject = E2eTestServerInject {
+            realtime_presets: None,
             queue_enricher: None,
         session_hook: Some(hook),
         agent_registry: Some(adapter),
@@ -1727,7 +1731,8 @@ async fn test_bridge_emits_event_to_gateway() {
         let identity = rustpbx::rwi::auth::RwiIdentity {
             token: "t".into(),
             scopes: vec![],
-        };
+            description: None,
+            };
         let session = gw.create_session(identity);
         let sid = session.read().id.clone();
         gw.set_session_event_sender(&sid, event_tx);
@@ -1883,7 +1888,8 @@ async fn test_unbridge_emits_call_unbridged_event_to_gateway() {
         let identity = rustpbx::rwi::auth::RwiIdentity {
             token: "t2".into(),
             scopes: vec![],
-        };
+            description: None,
+            };
         let session = gw.create_session(identity);
         let sid = session.read().id.clone();
         gw.set_session_event_sender(&sid, event_tx);
@@ -3474,6 +3480,7 @@ async fn test_rwi_app_chain_conference_joins_mixer_and_exchanges_audio() {
 
     let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
     let inject = E2eTestServerInject {
+            realtime_presets: None,
         rwi_gateway: Some(gateway.clone()),
         ..Default::default()
     };
@@ -3672,6 +3679,7 @@ async fn test_rwi_supervisor_listen_cross_session_preserves_call_audio_and_mutes
 
     let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
     let inject = E2eTestServerInject {
+            realtime_presets: None,
         rwi_gateway: Some(gateway.clone()),
         ..Default::default()
     };

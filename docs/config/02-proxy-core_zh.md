@@ -151,11 +151,6 @@ audio_codecs = ["opus", "pcmu", "pcma", "g729"]
 # are stripped automatically. Defaults to ["H264"] when not set.
 # video_codecs = ["H264"]
 
-# Codec selection strategy for WebRTC endpoints.
-# "performance" (default): avoid transcoding, keep only caller-offered codecs.
-# "quality": prefer Opus > G729 > G722 > G711 (may require transcoding).
-codec_strategy = "performance"
-
 # Enable NAT media latching (helps with RTP behind NAT, default: true)
 enable_latching = true
 
@@ -294,6 +289,14 @@ passthrough_failure = true
 # Use SIP REFER for blind transfers (default: false, uses re-INVITE)
 # blind_transfer_use_refer = false
 
+# Direct calls to an extension whose presence is "dnd" (set by the phone via
+# SIP PUBLISH, e.g. a PIDF note "Do Not Disturb", or by the CC addon):
+#   "ignore" (default) - DND is informational only, the phone rings.
+#   "busy"             - fail with 486 Busy Here without ringing, so
+#                        call-forward-on-busy and the voicemail fallback apply.
+# Queues skip DND agents either way. Hot-reloadable.
+# dnd_action = "ignore"
+
 # Direct extension-to-extension (P2P) calls: when a callee has multiple
 # registered devices, ring ALL of them in parallel and connect the first that
 # answers (the remaining forks are cancelled). Default: true.
@@ -305,9 +308,6 @@ passthrough_failure = true
 # the call rings until answered or the caller cancels. Per-trunk and per-route
 # `max_ring_time` override this global value. Hot-reloadable (new calls only).
 # max_ring_time = 60
-
-# Maximum items for SIP flow storage (per dialog)
-sip_flow_max_items = 1000
 ```
 
 ## 对话内认证缓存
@@ -333,7 +333,7 @@ dialog_auth_cache = { enabled = false }
 
 ## 通道容量
 
-控制内部异步通道的容量，这些通道用于传递会话和媒体命令/事件。增大容量可能改善高并发表现，但会消耗更多内存；减小容量可能降低背压延迟。
+控制内部异步通道的容量，这些通道用于传递会话命令和状态变化。增大容量可能改善高并发表现，但会消耗更多内存；减小容量可能降低背压延迟。
 
 ```toml
 [proxy]
@@ -341,16 +341,10 @@ dialog_auth_cache = { enabled = false }
 session_cmd_channel_capacity = 256
 # Session state change channel capacity (default: 256)
 session_state_channel_capacity = 256
-# Media engine command channel capacity (default: 512)
-media_cmd_channel_capacity = 512
-# Media engine event channel capacity (default: 1024)
-media_event_channel_capacity = 1024
 ```
 
 - **`session_cmd_channel_capacity`**：每个 SIP 会话最多待处理命令数（例如挂断、转接、播放）。默认 `256`。
 - **`session_state_channel_capacity`**：每个会话最多待处理状态变化通知数。默认 `256`。
-- **`media_cmd_channel_capacity`**：每个媒体引擎实例最多待处理命令数（例如播放、停止、录音）。默认 `512`。
-- **`media_event_channel_capacity`**：每个引擎实例最多待处理媒体事件数（例如 DTMF、播放完成）。默认 `1024`。
 
 ## DoS 防护
 
@@ -460,8 +454,14 @@ uri_reject_malformed = false
 [proxy.emergency]
 enabled = true
 numbers = ["110", "119", "120", "122", "911", "999"]
-emergency_trunk = "pstn-trunk"
+emergency_trunk = "sip:emergency@sbc.example.com"
 ```
+
+- 只有完整的被叫号码在 `numbers` 中才匹配。`0110` 或分机 `6120` 之类的号码不匹配。
+- `numbers` 优先于分机：号码在列表中的分机无法再被拨打。
+- 只检查来自分机的呼叫。来自中继、拨打这些号码的呼叫按正常路由处理，不会被送回中继。
+- `emergency_trunk` 是 SIP URI，不是中继名称。所有匹配的呼叫都会送往该 URI，不会附加所拨号码。
+- 如果拨外线需要前缀，请同时列出带前缀的号码，例如 `"0110"`。如需保留所拨号码或去掉前缀，请改用[路由](04-routing_zh.md)。
 
 ## 身份与隐私
 
@@ -546,3 +546,23 @@ SipServerBuilder::new(config)
 呼叫方未转人工时合法地为 0 条）时，会打 warning 日志并递增
 `rwi_session_connected_without_answered_total` 计数器。该计数非零即说明存在缺少
 session 级发射点的通话形态，需要排查。
+
+### BLF (dialog 事件包)
+
+话机的 BLF 键以 `SUBSCRIBE` + `Event: dialog`（RFC 4235）订阅一个用户的呼叫，收到
+`application/dialog-info+xml` 的 NOTIFY（trying、early、confirmed、held、terminated）。
+该包默认关闭：
+
+```toml
+[proxy]
+modules = ["acl", "auth", "presence", "registrar", "call"]
+dialog_events = true
+```
+
+- 需要 `presence` 模块（由它处理 SUBSCRIBE）。
+- 关闭时，呼叫会话跳过全部 dialog 事件的记账（每条腿转移一次原子检查），
+  `Event: dialog` 的 SUBSCRIBE 会收到 `489 Bad Event`。
+- 运行时关闭（配置重载）会以 `Subscription-State: terminated;reason=rejected`
+  结束全部 dialog 订阅。
+- NOTIFY 携带用户呼叫的 call-id 与 tag。RFC 4235 §6 指出这可能被用于经
+  `Replaces` 抢占呼叫，因此应限制可订阅者。

@@ -9,7 +9,56 @@ use rsipstack::dialog::dialog_layer::DialogLayer;
 /// Matches the client-side REFER dial timeout family.
 pub(super) const RELAYED_REFER_TIMEOUT_SECS: u64 = 35;
 
+/// How long an outbound REFER waits for the peer's initial SIP response
+/// (`202`/`200`/`4xx`/`5xx`) before giving up and dropping the client
+/// transaction so Timer E retransmissions stop instead of stalling the
+/// session loop for the full 32 s Timer F window.
+pub(super) const REFER_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+pub(super) struct FrozenAttendedPairing {
+    pub main_session_id: String,
+    pub consult_session_id: String,
+    pub source_agent_id: String,
+    /// Call-ID of the replaced dialog this pairing was confirmed for.
+    pub replaced_dialog: String,
+}
+
+
 impl SipSession {
+    /// Send an outbound in-dialog `REFER` bounded by [`REFER_RESPONSE_TIMEOUT`]
+    /// and [`Self::cancel_token`] so an unresponsive peer cannot freeze the
+    /// session loop for the full 32 s RFC 3261 Timer F window.
+    ///
+    /// Returns a boxed future directly (rather than an `async fn` wrapper) so
+    /// the inner `select!` + `timeout` + `InviteDialog::refer` state machine is
+    /// not inlined into `SipSession`'s large transfer futures in debug builds.
+    pub(super) fn send_dialog_refer_bounded(
+        &self,
+        invite: &rsipstack::dialog::invite_dialog::InviteDialog,
+        refer_to: impl Into<rsipstack::sip::ReferTo>,
+        headers: Vec<rsipstack::sip::Header>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<rsipstack::sip::Response>>> + Send>,
+    > {
+        let cancel = self.cancel_token.clone();
+        let invite = invite.clone();
+        let refer_to = refer_to.into();
+        Box::pin(async move {
+            let refer_fut = invite.refer(refer_to, Some(headers), None);
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(None),
+                result = tokio::time::timeout(REFER_RESPONSE_TIMEOUT, refer_fut) => {
+                    match result {
+                        Ok(Ok(resp)) => Ok(resp),
+                        Ok(Err(e)) => Err(anyhow!("REFER failed: {e}")),
+                        Err(_) => Ok(None),
+                    }
+                }
+            }
+        })
+    }
+
     /// Resolve and execute the raw REFER delivered to this session.
     pub(super) async fn handle_received_refer(
         &mut self,
@@ -32,8 +81,7 @@ impl SipSession {
             transaction.reply(StatusCode::BadRequest).await?;
             return Ok(());
         }
-        let refer_to = targets[0].trim().trim_start_matches('<').trim_end_matches('>').to_string();
-        let mut refer_to = refer_to;
+        let mut refer_to = Self::refer_to_uri(&targets[0]).to_string();
         if !dialog.state().is_confirmed() || self.leg_id_for_dialog(&dialog_id.to_string()).is_none() {
             transaction.reply(StatusCode::CallTransactionDoesNotExist).await?;
             return Ok(());
@@ -55,7 +103,35 @@ impl SipSession {
         transaction.reply(StatusCode::Accepted).await?;
         info!(session_id = %self.id, %dialog_id, %refer_to, "Inbound REFER received by session");
         let t_refer = std::time::Instant::now();
-        let (target_uri, replaces_header) = Self::parse_refer_to(&refer_to);
+        let (target_uri, mut replaces_header) = Self::parse_refer_to(&refer_to);
+        // Semi-attended transfer: the transferor completes the transfer while
+        // the consultation still rings. Replaces cannot take over a dialog
+        // that was never answered, so end the consultation and transfer the
+        // call blind to the same target.
+        if let Some(consult) = replaces_header
+            .as_deref()
+            .and_then(|replaces| self.ringing_consultation(replaces))
+        {
+            info!(
+                session_id = %self.id,
+                consult_session = %consult.session_id(),
+                target = %target_uri,
+                "Semi-attended transfer: consultation still ringing; cancelling it and transferring blind"
+            );
+            let hangup = crate::call::domain::HangupCommand::local(
+                "semi_attended_transfer",
+                Some(crate::callrecord::CallRecordHangupReason::BySystem),
+                Some(487),
+            );
+            if let Err(error) = consult
+                .send_command_async(crate::call::domain::CallCommand::Hangup(hangup))
+                .await
+            {
+                warn!(session_id = %self.id, %error, "Failed to cancel the ringing consultation");
+            }
+            refer_to = target_uri.clone();
+            replaces_header = None;
+        }
         let conference_target = self.server.conference_server.list_conferences_detail().await.into_iter()
             .any(|room| room.focus_uri.as_deref() == Some(target_uri.as_str()));
         if conference_target && replaces_header.is_some() {
@@ -144,22 +220,13 @@ impl SipSession {
                         ).await;
                     }
                 }
+            } else if let Some(party) =
+                Self::replaced_consult_answered_party(&self.server, replaces).await
+            {
+                refer_to = Self::retarget_refer_to_user(&refer_to, &party.endpoint_user);
             }
-            // The REFERer's User-Agent identifies the transferee's engine: a
-            // restsend-family UA natively executes Refer-To with Replaces
-            // (RFC 5589 transfer target, auto mode), so the REFER-Replaces
-            // chain applies without a trunk.
-            let transferee_ua = request.headers.iter().find_map(|header| match header {
-                rsipstack::sip::Header::UserAgent(value) => Some(value.value().to_string()),
-                rsipstack::sip::Header::Other(name, value)
-                    if name.eq_ignore_ascii_case("User-Agent") =>
-                {
-                    Some(value.clone())
-                }
-                _ => None,
-            });
             return self
-                .handle_refer_replaces(&dialog_id, replaces, &refer_to, transferee_ua.as_deref())
+                .handle_refer_replaces(&dialog_id, replaces, &refer_to)
                 .await;
         }
         let in_session = replaces_header.is_none()
@@ -259,7 +326,44 @@ impl SipSession {
     /// natively). Registered UAs (the restsend clients) do not implement the
     /// transferee role yet — they fall back to the transfer room until the
     /// client transferee batch ships.
-    fn relay_transfer_refer_supported(&self, transferee_ua: Option<&str>) -> bool {
+    fn transferee_user_agent(&self, peer_leg: &LegId) -> Option<String> {
+        let peer_dialog = if peer_leg == &LegId::from("caller") {
+            self.caller_dialog.clone()
+        } else {
+            self.legs.get_dialog(peer_leg).and_then(|dialog| match dialog {
+                Dialog::Invite(invite) => Some(invite.clone()),
+                _ => None,
+            })
+        }?;
+        let extract = |headers: &rsipstack::sip::Headers| {
+            headers.iter().find_map(|header| match header {
+                rsipstack::sip::Header::UserAgent(value) => Some(value.value().to_string()),
+                rsipstack::sip::Header::Other(name, value)
+                    if name.eq_ignore_ascii_case("User-Agent") =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+        };
+        match peer_dialog.role() {
+            rsipstack::transaction::key::TransactionRole::Server => {
+                extract(&peer_dialog.initial_request().headers)
+            }
+            rsipstack::transaction::key::TransactionRole::Client => match peer_dialog.state() {
+                rsipstack::dialog::dialog::DialogState::Confirmed(_, response) => {
+                    extract(&response.headers)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn relay_transfer_refer_supported(
+        &self,
+        peer_leg: &LegId,
+        transferee_ua: Option<&str>,
+    ) -> bool {
         // A restsend-family engine natively executes the transferee role
         // (Refer-To with Replaces, RFC 5589 auto mode) — relay regardless of
         // trunk membership.
@@ -267,6 +371,18 @@ impl SipSession {
             if ua.to_ascii_lowercase().contains("restsend") {
                 return true;
             }
+        }
+        // CallerPeerContext is the A-leg (caller) peer address; it only
+        // identifies an inbound trunk when the transferee IS the caller leg
+        // and the caller did not authenticate as a local SIP user.
+        if peer_leg != &LegId::from("caller")
+            || self
+                .context
+                .cookie
+                .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
+                .is_some()
+        {
+            return false;
         }
         // Otherwise resolve the transferee's trunk from the A-leg peer
         // address (the cookie TrunkContext only exists when the ACL
@@ -408,17 +524,20 @@ impl SipSession {
         }
         let response = match peer_dialog {
             Dialog::Invite(invite) => {
-                invite
-                    .refer(refer_to.clone(), Some(relay_headers), None)
+                // The URI carries `?Replaces=`: RFC 8217 requires brackets.
+                self.send_dialog_refer_bounded(&invite, format!("<{refer_to}>"), relay_headers)
                     .await
                     .map_err(|e| anyhow!("REFER relay failed: {e}"))?
             }
             _ => return Err(anyhow!("Transferee dialog does not support REFER")),
         };
-        let code = response
-            .as_ref()
-            .map(|r| u16::from(r.status_code().clone()))
-            .unwrap_or(202);
+        let Some(response) = response else {
+            return Err(anyhow!(
+                "Transferee dialog ended or did not respond to REFER within {}s",
+                REFER_RESPONSE_TIMEOUT.as_secs()
+            ));
+        };
+        let code = u16::from(response.status_code().clone());
         if !(200..300).contains(&code) {
             return Err(anyhow!("Transferee rejected the REFER with {code}"));
         }
@@ -434,12 +553,11 @@ impl SipSession {
 
     /// Resolve session ownership by bare Call-ID, then validate the SIP dialog
     /// with Replaces tags. The registry key convention is unchanged.
-    async fn handle_refer_replaces(
+    pub(super) async fn handle_refer_replaces(
         &mut self,
         source_dialog: &DialogId,
         replaces: &str,
         refer_to_raw: &str,
-        transferee_ua: Option<&str>,
     ) -> Result<()> {
         let result: Result<(), (u16, String)> = async {
             let mut fields = replaces.split(';');
@@ -458,6 +576,11 @@ impl SipSession {
             let (Some(local_tag), Some(remote_tag)) = (to_tag, from_tag) else {
                 return Err((400, "Replaces requires both dialog tags".into()));
             };
+            // Confirm the pairing while the replaced dialog is still alive
+            // on its home node. Nothing here decides the transfer: a miss,
+            // a timeout or an unprovable relationship only leaves the
+            // completion without its pairing object (fail-closed).
+            self.freeze_attended_pairing(source_dialog, call_id).await;
             // Cross-node: the consult dialog may be homed on a PEER node — the
             // consulting agent REGISTERs through its own node, so the dialog
             // lives there while this REFER arrives on the transferee's home
@@ -512,13 +635,27 @@ impl SipSession {
             // Observability for the relay gate (production 2026-11-14: the
             // decision silently fell to the transfer room and the falling
             // input was invisible in the logs).
+            // The transferee = the PEER of the REFER's dialog (the REFER
+            // arrives on the transferor's customer-side dialog; the peer
+            // is the customer's leg).
+            let peer_leg = if self
+                .caller_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.id() == *source_dialog)
+            {
+                self.resolve_transfer_leg()
+            } else {
+                LegId::from("caller")
+            };
+            let transferee_ua = self.transferee_user_agent(&peer_leg);
             let relay_enabled = self.server.proxy_config.load().refer_replaces_relay;
-            let trunk_relay = self.relay_transfer_refer_supported(transferee_ua);
+            let trunk_relay =
+                self.relay_transfer_refer_supported(&peer_leg, transferee_ua.as_deref());
             info!(
                 session_id = %self.id,
                 relay_enabled,
                 cross_node,
-                transferee_ua = transferee_ua.unwrap_or("<none>"),
+                transferee_ua = transferee_ua.as_deref().unwrap_or("<none>"),
                 trunk_relay,
                 "REFER-Replaces relay decision"
             );
@@ -559,18 +696,6 @@ impl SipSession {
                 ));
             }
             if relay_enabled && (cross_node || trunk_relay) {
-                // The transferee = the PEER of the REFER's dialog (the REFER
-                // arrives on the transferor's customer-side dialog; the peer
-                // is the customer's leg).
-                let peer_leg = if self
-                    .caller_dialog
-                    .as_ref()
-                    .is_some_and(|dialog| dialog.id() == *source_dialog)
-                {
-                    self.resolve_transfer_leg()
-                } else {
-                    LegId::from("caller")
-                };
                 self.meta.transfer_in_progress = true;
                 self.sync_rtp_timeout_pause();
                 match self.relay_transfer_refer(&peer_leg, refer_to_raw).await {
@@ -605,8 +730,7 @@ impl SipSession {
                         {
                             let replaced_call_id = replaces.split(';').next().unwrap_or_default().trim().to_string();
                             if !replaced_call_id.is_empty() {
-                                let mut awaited =
-                                    self.server.relayed_refer_replacements.lock();
+                                let awaited = &self.server.relayed_refer_replacements;
                                 // Hygiene: drop entries from relays that
                                 // already terminated without consuming.
                                 awaited.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(60));
@@ -633,6 +757,23 @@ impl SipSession {
                     Err(error) => {
                         self.meta.transfer_in_progress = false;
                         self.sync_rtp_timeout_pause();
+                        if self.cancel_token.is_cancelled()
+                            || self
+                                .legs
+                                .get_dialog(&peer_leg)
+                                .is_none_or(|dialog| dialog.state().is_terminated())
+                        {
+                            tracing::info!(
+                                session_id = %self.context.session_id,
+                                %peer_leg,
+                                %error,
+                                "Transferee dialog terminated during REFER relay — skipping transfer room fallback"
+                            );
+                            return Err((
+                                487,
+                                "transferee dialog terminated during REFER relay".into(),
+                            ));
+                        }
                         tracing::warn!(
                             session_id = %self.context.session_id,
                             %error,
@@ -660,6 +801,111 @@ impl SipSession {
     /// the transfer source, mark the session transferred and publish
     /// `call_transferred`; the transferor's release reason follows the
     /// committed outcome.
+    pub(super) async fn freeze_attended_pairing(
+        &mut self,
+        source_dialog: &DialogId,
+        replaces_call_id: &str,
+    ) -> Option<FrozenAttendedPairing> {
+        self.extensions
+            .write()
+            .remove::<FrozenAttendedPairing>();
+        let transferor_leg = self.leg_id_for_dialog(&source_dialog.to_string())?;
+        let source = self.transfer_source_snapshot(&transferor_leg).await;
+        let agent_id = source
+            .as_ref()?
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        let (main_session_id, consult_session_id) =
+            self.resolve_attended_roles(replaces_call_id).await?;
+        let frozen = FrozenAttendedPairing {
+            main_session_id,
+            consult_session_id,
+            source_agent_id: agent_id,
+            replaced_dialog: replaces_call_id.to_string(),
+        };
+        self.extensions.write().insert(frozen.clone());
+        Some(frozen)
+    }
+
+
+    async fn resolve_attended_roles(
+        &self,
+        replaces_call_id: &str,
+    ) -> Option<(String, String)> {
+        let self_logical = self.logical_root_of_session(&self.context.session_id);
+        let recorded_parent = self.meta.consult_parent_session_id.as_deref();
+        let consult_side = recorded_parent
+            .is_some_and(|parent| parent != self.context.session_id.as_str());
+        // The replaced dialog's session and the consult parent it recorded.
+        // A dialog not homed here is read from the shared registry — ONE
+        // bounded primary-key read, and never from another node. Which row
+        // answers depends on the side: the consult link the consult's node
+        // published for its caller dialog (main-side), or the main dialog's
+        // own row (consult-side — a main call publishes no link).
+        let lookup_key = if consult_side {
+            replaces_call_id.to_string()
+        } else {
+            crate::call::runtime::SessionInfo::consult_link_key(replaces_call_id)
+        };
+        let (replaced_session, replaced_parent) = match self
+            .server
+            .active_call_registry
+            .get_handle_by_dialog(replaces_call_id)
+            .map(|handle| handle.session_id().to_string())
+        {
+            Some(session_id) => {
+                let parent = self
+                    .server
+                    .rwi_gateway
+                    .as_ref()
+                    .and_then(|gateway| gateway.read().meta_store.get_sync(&session_id))
+                    .and_then(|meta| meta.consult_parent_session_id);
+                (session_id, parent)
+            }
+            None => {
+                let lookup = self.server.session_registry.lookup_checked(&lookup_key);
+                match tokio::time::timeout(Self::SHARED_REGISTRY_LOOKUP_BUDGET, lookup).await {
+                    Ok(Ok(Some(info))) => (
+                        info.canonical_session_id().to_string(),
+                        info.consult_parent().map(str::to_string),
+                    ),
+                    _ => return None,
+                }
+            }
+        };
+        if consult_side {
+            // The shared row names the main's session id — the value the
+            // consult side recorded whenever the main is a root or an
+            // adopted leg; anything else does not match and stays unpaired.
+            let main = self.logical_root_of_session(&replaced_session);
+            return (recorded_parent == Some(main.as_str()))
+                .then_some((main, self.context.session_id.clone()));
+        }
+        (replaced_parent.as_deref() == Some(self_logical.as_str()))
+            .then_some((self_logical, replaced_session))
+    }
+
+
+
+    fn take_frozen_pairing(&mut self, refer_to: &str) -> Option<FrozenAttendedPairing> {
+        let (_, replaces) = Self::parse_refer_to(refer_to);
+        let replaces_call_id = replaces?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let frozen = self
+            .extensions
+            .write()
+            .remove::<FrozenAttendedPairing>()?;
+        (frozen.replaced_dialog == replaces_call_id).then_some(frozen)
+    }
+
+
     pub(super) async fn finish_attended_refer(
         &mut self,
         source_dialog: &DialogId,
@@ -683,6 +929,19 @@ impl SipSession {
             }
             self.stash_transfer_source(source.clone());
             self.mark_transferred_with(Some(serde_json::json!({"target": target_uri, "kind": "sip"})));
+            // Attended-transfer completion publishes the pairing confirmed at
+            // REFER acceptance (M, Q, A) — and only the one that belongs to
+            // THIS REFER: a value naming another replaced dialog is dropped.
+            // No pairing was confirmed → the plain callback, never a guess.
+            let attended_transfer = self.take_frozen_pairing(refer_to_raw).map(|frozen| {
+                crate::rwi::event::AttendedTransfer {
+                    operation_id: uuid::Uuid::new_v4(),
+                    main_session_id: frozen.main_session_id,
+                    consult_session_id: frozen.consult_session_id,
+                    source_agent_id: frozen.source_agent_id,
+                    committed_at: chrono::Utc::now(),
+                }
+            });
             let transfer = crate::rwi::CallTransferred {
                 call_id: self.context.session_id.clone(),
                 transfer_target: Some(target_uri),
@@ -705,6 +964,9 @@ impl SipSession {
                 {
                     event.payload["release_companion"] = serde_json::Value::Bool(true);
                 }
+                if let Some(attended_transfer) = attended_transfer {
+                    event.payload["attended_transfer"] = serde_json::json!(attended_transfer);
+                }
                 gateway.read().send_flat_to_owner(&event);
             }
         }
@@ -714,6 +976,7 @@ impl SipSession {
         // transferee reports the replacement outcome (handle_dialog_notify).
         if self.pending_relayed_refer.is_none()
             && let Some(Dialog::Invite(dialog)) = self.server.dialog_layer.get_dialog(source_dialog)
+            && !dialog.state().is_terminated()
         {
             if let Err(error) = SipSession::notify_refer_bounded(&dialog, StatusCode::from(status), "terminated;reason=noresource").await {
                 warn!(session_id = %self.id, %error, "Failed to send final attended REFER NOTIFY");
@@ -722,6 +985,7 @@ impl SipSession {
             }
         }
     }
+
 
     /// Execute the transfer-room fallback for an attended REFER: merge the
     /// customer (the source dialog's peer leg) and the consult target (the
@@ -782,7 +1046,7 @@ impl SipSession {
             owner.send_command(crate::call::domain::CallCommand::JoinConferencePeer {
                 conference_id: room.0.clone(), dialog_id: target_dialog, reply,
             })?;
-            let remote_leg = tokio::time::timeout(std::time::Duration::from_secs(10), completed)
+            let (remote_leg, remote_dialog_id) = tokio::time::timeout(std::time::Duration::from_secs(10), completed)
                 .await.map_err(|_| anyhow!("Consultation session did not complete the attachment"))??
                 .map_err(|error| anyhow!(error))?;
             if self.caller_dialog.as_ref().is_none_or(|dialog| dialog.state().is_terminated()) {
@@ -889,6 +1153,8 @@ impl SipSession {
             }
             info!(session_id = %self.id, peer_session = %owner.session_id(), %local_leg, %remote_leg,
                 room = %room.0, "Attended REFER connected existing participants across sessions");
+            self.announce_room_parties(&owner, &local_leg, &remote_leg, remote_dialog_id)
+                .await;
             Ok(())
         }.await;
         self.meta.transfer_in_progress = false;
@@ -1118,27 +1384,88 @@ impl SipSession {
         (!base.is_empty()).then(|| base.to_string())
     }
 
-    /// Parse Refer-To URI, extracting the base target and optional Replaces header.
+    /// The session of a consultation that `replaces` names and that is still
+    /// ringing: a local dialog not yet answered, owned by another session.
+    fn ringing_consultation(&self, replaces: &str) -> Option<super::SipSessionHandle> {
+        let mut fields = replaces.split(';');
+        let call_id = fields.next()?.trim();
+        let (mut to_tag, mut from_tag) = (None, None);
+        for (name, value) in fields.filter_map(|field| field.trim().split_once('=')) {
+            if name.eq_ignore_ascii_case("to-tag") {
+                to_tag = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("from-tag") {
+                from_tag = Some(value.to_string());
+            }
+        }
+        let target = DialogId {
+            call_id: call_id.into(),
+            local_tag: to_tag?,
+            remote_tag: from_tag?,
+        };
+        let state = self.server.dialog_layer.get_dialog(&target)?.state();
+        if !matches!(
+            state,
+            DialogState::Calling(_) | DialogState::Trying(_) | DialogState::Early(..)
+        ) {
+            return None;
+        }
+        self.server
+            .active_call_registry
+            .get_handle_by_dialog(call_id)
+            .filter(|owner| owner.session_id() != self.context.session_id)
+    }
+
+    /// The URI of a Refer-To header value: `"Anna" <sip:110@pbx>;x=y` yields
+    /// `sip:110@pbx`. Display name and header parameters are not part of it.
+    ///
+    /// A value without brackets is returned as is. RFC 8217 forbids `?`, `;`
+    /// and `,` there, but peers send `sip:110@pbx?Replaces=...` regardless.
+    fn refer_to_uri(value: &str) -> &str {
+        let value = value.trim();
+        // A quoted display name may itself contain `<`.
+        let (mut quoted, mut escaped) = (false, false);
+        let start = value.find(|c: char| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match c {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '<' => return !quoted,
+                _ => {}
+            }
+            false
+        });
+        let Some(start) = start else {
+            return value;
+        };
+        let uri = &value[start + 1..];
+        uri.split_once('>').map_or(uri, |(uri, _)| uri).trim()
+    }
+
+    /// Split a Refer-To URI into the target and its decoded Replaces header.
+    /// Other embedded headers (`&Require=replaces`) belong to neither.
     fn parse_refer_to(refer_to: &str) -> (String, Option<String>) {
-        if let Some(pos) = refer_to.find("?Replaces=") {
-            let base = &refer_to[..pos];
-            let encoded = &refer_to[pos + 10..];
-            let decoded = urlencoding::decode(encoded).unwrap_or_else(|_| encoded.into());
-            (base.to_string(), Some(decoded.into_owned()))
-        } else if let Some(pos) = refer_to.find("&Replaces=") {
-            let base = &refer_to[..pos];
-            let encoded = &refer_to[pos + 10..];
-            let decoded = urlencoding::decode(encoded).unwrap_or_else(|_| encoded.into());
-            (base.to_string(), Some(decoded.into_owned()))
-        } else {
-            (refer_to.to_string(), None)
+        let replaces = refer_to.split_once('?').and_then(|(target, headers)| {
+            headers.split('&').find_map(|header| {
+                let (name, value) = header.split_once('=')?;
+                name.eq_ignore_ascii_case("Replaces").then_some((target, value))
+            })
+        });
+        match replaces {
+            Some((target, value)) => {
+                let decoded = urlencoding::decode(value).unwrap_or_else(|_| value.into());
+                (target.to_string(), Some(decoded.into_owned()))
+            }
+            None => (refer_to.to_string(), None),
         }
     }
 
     /// Rewrites the host[:port] of the Refer-To target URI to `host_port`,
     /// preserving the user part and every `?…` parameter (the Replaces
-    /// identity) verbatim. Angle brackets are not re-added: the relayed
-    /// header form matches the bare-URI shape the REFER carries here.
+    /// identity) verbatim. Returns the bare URI; the sender adds the angle
+    /// brackets.
     fn rewrite_refer_to_host(refer_to: &str, host_port: &str) -> String {
         let trimmed = refer_to.trim().trim_start_matches('<').trim_end_matches('>');
         let (target, params) = match trimmed.split_once('?') {
@@ -1485,11 +1812,287 @@ impl SipSession {
         }
     }
 
+    /// The INVITE dialog behind one of this session's legs.
+    pub(super) fn leg_invite_dialog(&self, leg: &LegId) -> Option<InviteDialog> {
+        if *leg == LegId::from("caller") {
+            return self.caller_dialog.clone();
+        }
+        if let Some(Dialog::Invite(dialog)) = self.legs.get_dialog(leg) {
+            return Some(dialog.clone());
+        }
+        if *leg == LegId::from("callee") {
+            return self.callee_dialogs.iter().find_map(|entry| {
+                match self.server.dialog_layer.get_dialog(entry.key()) {
+                    Some(Dialog::Invite(dialog))
+                        if matches!(dialog.state(), DialogState::Confirmed(..)) =>
+                    {
+                        Some(dialog)
+                    }
+                    _ => None,
+                }
+            });
+        }
+        None
+    }
+
+    /// Who is at the far end of `dialog`, as a `P-Asserted-Identity` value.
+    /// A local user gets the configured display name and the PBX's own
+    /// address as host, whichever way the call was set up; any other party
+    /// keeps the name and URI it sent.
+    pub(super) async fn party_identity(&self, dialog: &InviteDialog) -> Option<String> {
+        let snapshot = dialog.snapshot();
+        let (name, uri) = if snapshot.role == rsipstack::transaction::key::TransactionRole::Client {
+            (snapshot.to.display_name, snapshot.to.uri)
+        } else {
+            (snapshot.from.display_name, snapshot.from.uri)
+        };
+        let user = uri.user()?.to_string();
+        let host = uri.host().to_string();
+        let backend = &self.server.user_backend;
+        let local = match backend.get_user(&user, Some(&host), None).await {
+            Ok(Some(found)) => Some(found),
+            _ => backend.get_user(&user, None, None).await.ok().flatten(),
+        };
+        let Some(local) = local else {
+            return Some(connected_identity(name.as_deref(), &user, &host));
+        };
+        // A UAC leg's To carries the phone's own contact address; a call
+        // back to that would bypass the PBX. Name the PBX instead: its
+        // realm, else the contact it gave the phone in this dialog.
+        let realm = self.server.proxy_config.load().first_realm();
+        let pbx_host = if routable_realm(&realm) {
+            realm
+        } else if let Some(contact) = snapshot.local_contact.as_ref() {
+            contact.host_with_port.to_string()
+        } else {
+            host
+        };
+        Some(connected_identity(
+            local.display_name.or(name).as_deref(),
+            &user,
+            &pbx_host,
+        ))
+    }
+
+    /// Send an in-dialog SIP UPDATE request to the dialog identified by
+    /// `leg_id` in the background. A party that does not accept the UPDATE
+    /// keeps its call unaffected.
+    pub(super) fn handle_send_update(
+        &self,
+        leg_id: LegId,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) {
+        let Some(dialog) = self.leg_invite_dialog(&leg_id) else {
+            debug!(session_id = %self.id, leg_id = %leg_id.0, "SendUpdate: no INVITE dialog found for leg");
+            return;
+        };
+        crate::utils::spawn(send_dialog_update(self.id.to_string(), dialog, headers, body));
+    }
+
+    /// Tell the party on `dialog` who it now talks to: an in-dialog UPDATE
+    /// with `P-Asserted-Identity`, which phones use for the remote party on
+    /// their display (Yealink by default). Runs in the background; a party
+    /// that does not take the UPDATE keeps its display and its call.
+    pub(super) fn announce_connected_party(&self, dialog: InviteDialog, identity: String) {
+        crate::utils::spawn(send_dialog_update(
+            self.id.to_string(),
+            dialog,
+            vec![("P-Asserted-Identity".into(), identity)],
+            None,
+        ));
+    }
+
+    /// After a transfer inside this session: tell the transferee who it now
+    /// talks to, and the target who it got. `transferor` is the dialog the
+    /// REFER came in on; that party leaves the call.
+    pub(super) async fn announce_transfer_parties(
+        &self,
+        transferor: &DialogId,
+        target_leg: &LegId,
+    ) {
+        if !self.server.proxy_config.load().send_display_update {
+            return;
+        }
+        let Some(target) = self.leg_invite_dialog(target_leg) else {
+            return;
+        };
+        let mut transferees: Vec<InviteDialog> = Vec::new();
+        let mut legs = vec![LegId::from("caller"), LegId::from("callee")];
+        legs.extend(self.legs.keys().cloned());
+        for leg in legs.iter().filter(|leg| *leg != target_leg) {
+            let Some(dialog) = self.leg_invite_dialog(leg) else {
+                continue;
+            };
+            let id = dialog.id();
+            if id == *transferor
+                || id == target.id()
+                || !matches!(dialog.state(), DialogState::Confirmed(..))
+                || transferees.iter().any(|known| known.id() == id)
+            {
+                continue;
+            }
+            transferees.push(dialog);
+        }
+        if let Some(identity) = self.party_identity(&target).await {
+            for transferee in &transferees {
+                self.announce_connected_party(transferee.clone(), identity.clone());
+            }
+        }
+        // With one transferee the target learns who it got; with several
+        // (a conference) there is no single party to show.
+        if let [transferee] = transferees.as_slice() {
+            if let Some(identity) = self.party_identity(transferee).await {
+                self.announce_connected_party(target, identity);
+            }
+        }
+    }
+
+    /// After an attended transfer joined our `local_leg` with `remote_leg` of
+    /// the `owner` session: each session tells its own party who is on the
+    /// other side via `SendUpdate`.
+    async fn announce_room_parties(
+        &self,
+        owner: &super::SipSessionHandle,
+        local_leg: &LegId,
+        remote_leg: &LegId,
+        remote_dialog_id: Option<DialogId>,
+    ) {
+        if !self.server.proxy_config.load().send_display_update {
+            return;
+        }
+        let local_dialog = self.leg_invite_dialog(local_leg);
+        if let Some(local_identity) = match &local_dialog {
+            Some(dialog) => self.party_identity(dialog).await,
+            None => None,
+        } {
+            if let Err(error) = owner.send_command(CallCommand::SendUpdate {
+                leg_id: remote_leg.clone(),
+                headers: vec![("P-Asserted-Identity".into(), local_identity)],
+                body: None,
+            }) {
+                warn!(
+                    session_id = %self.id,
+                    %error,
+                    "Cannot send connected-party UPDATE to transfer partner"
+                );
+            }
+        }
+        let Some(local_dialog) = local_dialog else {
+            return;
+        };
+        let remote_dialog = remote_dialog_id.and_then(|id| {
+            match self.server.dialog_layer.get_dialog(&id) {
+                Some(Dialog::Invite(dialog)) => Some(dialog),
+                _ => None,
+            }
+        });
+        if let Some(remote_dialog) = remote_dialog {
+            if let Some(remote_identity) = self.party_identity(&remote_dialog).await {
+                self.announce_connected_party(local_dialog, remote_identity);
+            }
+        }
+    }
+}
+
+async fn send_dialog_update(
+    session_id: String,
+    dialog: InviteDialog,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+) {
+    let sip_headers = headers
+        .into_iter()
+        .map(|(name, value)| rsipstack::sip::Header::Other(name, value))
+        .collect();
+    match dialog.update(Some(sip_headers), body).await {
+        Ok(Some(response)) => {
+            info!(%session_id, dialog = %dialog.id(),
+                status = %response.status_code, "Sent in-dialog UPDATE");
+        }
+        Ok(None) => {
+            debug!(%session_id, dialog = %dialog.id(),
+                "In-dialog UPDATE not sent: dialog not established");
+        }
+        Err(error) => {
+            warn!(%session_id, dialog = %dialog.id(), %error,
+                "Failed to send in-dialog UPDATE");
+        }
+    }
+}
+
+/// Whether a configured realm can stand in a URI that phones dial back:
+/// not empty, not a wildcard, not an unspecified or loopback address.
+pub(super) fn routable_realm(realm: &str) -> bool {
+    let realm = realm.trim();
+    if realm.is_empty() || realm == "*" || realm.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let host = realm
+        .strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or_else(|| match realm.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+            _ => realm,
+        });
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_unspecified() && !ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
+/// A `P-Asserted-Identity` value: `"Name" <sip:user@host>`, or
+/// `<sip:user@host>` without a name.
+pub(super) fn connected_identity(name: Option<&str>, user: &str, host: &str) -> String {
+    let uri = format!("sip:{user}@{host}");
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\" <{uri}>")
+        }
+        None => format!("<{uri}>"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routable_realm_rejects_addresses_phones_cannot_dial_back() {
+        for realm in [
+            "",
+            "*",
+            "localhost",
+            "0.0.0.0",
+            "0.0.0.0:5060",
+            "127.0.0.1",
+            "::",
+            "[::1]:5060",
+        ] {
+            assert!(!routable_realm(realm), "{realm:?} must not be routable");
+        }
+        for realm in [
+            "192.0.2.10",
+            "192.0.2.10:5060",
+            "pbx.example.com",
+            "[2001:db8::1]:5060",
+        ] {
+            assert!(routable_realm(realm), "{realm:?} must be routable");
+        }
+    }
+
+    #[test]
+    fn connected_identity_quotes_and_escapes_the_name() {
+        assert_eq!(
+            connected_identity(Some("Alice \"A\" Example"), "alice", "pbx.example.com"),
+            "\"Alice \\\"A\\\" Example\" <sip:alice@pbx.example.com>"
+        );
+        assert_eq!(
+            connected_identity(Some("  "), "alice", "192.0.2.10"),
+            "<sip:alice@192.0.2.10>"
+        );
+    }
 
     #[test]
     fn rewrite_refer_to_host_repoints_the_target_and_keeps_replaces() {
@@ -1585,6 +2188,47 @@ mod tests {
         let (base, replaces) = SipSession::parse_refer_to(refer_to);
         assert_eq!(base, "sip:charlie@example.com");
         assert_eq!(replaces, Some("call-id;to-tag=tt;from-tag=ft".to_string()));
+    }
+
+    #[test]
+    fn parse_refer_to_keeps_other_headers_out_of_replaces() {
+        for refer_to in [
+            "sip:charlie@example.com?Replaces=id%3Bto-tag%3Dtt%3Bfrom-tag%3Dft&Require=replaces",
+            "sip:charlie@example.com?Require=replaces&Replaces=id%3Bto-tag%3Dtt%3Bfrom-tag%3Dft",
+            "sip:charlie@example.com?replaces=id%3Bto-tag%3Dtt%3Bfrom-tag%3Dft",
+        ] {
+            let (base, replaces) = SipSession::parse_refer_to(refer_to);
+            assert_eq!(base, "sip:charlie@example.com", "{refer_to}");
+            assert_eq!(
+                replaces.as_deref(),
+                Some("id;to-tag=tt;from-tag=ft"),
+                "{refer_to}"
+            );
+        }
+    }
+
+    #[test]
+    fn refer_to_uri_drops_display_name_and_header_parameters() {
+        for (value, uri) in [
+            ("sip:110@pbx", "sip:110@pbx"),
+            ("<sip:110@pbx>", "sip:110@pbx"),
+            (" < sip:110@pbx > ", "sip:110@pbx"),
+            ("\"Anna\" <sip:110@pbx>", "sip:110@pbx"),
+            ("Anna <sip:110@pbx>;x=y", "sip:110@pbx"),
+            // URI parameters and embedded headers stay.
+            (
+                "<sip:110@pbx;transport=tcp?Replaces=a%3Bto-tag%3Db>;x=\"<y>\"",
+                "sip:110@pbx;transport=tcp?Replaces=a%3Bto-tag%3Db",
+            ),
+            // Brackets inside the quoted display name.
+            (r#""Anna <Lager>" <sip:110@pbx>"#, "sip:110@pbx"),
+            (r#""An\"na <x>" <sip:110@pbx>"#, "sip:110@pbx"),
+            // Not valid, accepted from peers that do it anyway.
+            ("sip:110@pbx?Replaces=a", "sip:110@pbx?Replaces=a"),
+            ("<sip:110@pbx", "sip:110@pbx"),
+        ] {
+            assert_eq!(SipSession::refer_to_uri(value), uri, "{value}");
+        }
     }
 
     #[test]

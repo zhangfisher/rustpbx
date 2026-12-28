@@ -829,6 +829,11 @@ pub struct QueuePlan {
     /// (`None` = not enabled — the overwhelming default; existing specs have
     /// no callback section at all).
     pub callback: Option<QueueCallbackConfig>,
+    /// Opening hours (`[schedule]` on the route queue). A call arriving
+    /// outside them is handled as "queue unavailable": the caller hears the
+    /// unavailable prompt and the queue's fallback runs at once. `None` =
+    /// always open.
+    pub schedule: Option<crate::call::app::schedule::Schedule>,
 }
 
 impl Default for QueuePlan {
@@ -857,6 +862,7 @@ impl Default for QueuePlan {
             queue_name: String::new(),
             priority: 0,
             callback: None,
+            schedule: None,
         }
     }
 }
@@ -1062,6 +1068,31 @@ impl Default for CallRecordingConfig {
     }
 }
 
+/// The recording policy in force for a call, and whether its full-call auto
+/// recorder is configured to run — both as resolved when the plan was built
+/// (server-wide or config-file policy, merged with the route's overrides,
+/// after the scope rules and selectors).
+///
+/// Carried on the plan and on the session so that an addon can decide its
+/// own recording scope for the call synchronously: at the moments addons
+/// decide (an agent connecting, a queue dispatching) the session's command
+/// loop may not be servicing requests, so asking it would time out.
+#[derive(Debug, Clone)]
+pub struct EffectiveRecordingPolicy {
+    pub policy: RecordingPolicy,
+    pub full_call_auto: bool,
+}
+
+impl EffectiveRecordingPolicy {
+    /// The operator's explicit answer for a scope, if any.
+    pub fn scope_decision(
+        &self,
+        scope: &crate::config::RecordingScope,
+    ) -> crate::config::RecordingScopeDecision {
+        self.policy.scope_decision(scope)
+    }
+}
+
 impl CallRecordingConfig {
     pub fn new() -> Self {
         Self {
@@ -1159,6 +1190,8 @@ pub struct MediaConfig {
     pub enable_latching: bool,
     pub probation_max_packets: Option<u8>,
     /// Video policy: pass-through or strip video from SDP
+    /// T.38 UDPTL relay (mode B) override from the trunk config.
+    pub t38_relay: Option<bool>,
     pub video_policy: Option<VideoPolicy>,
     /// Emit low-level comfort noise instead of digital silence when a leg's
     /// egress has no source (defaults to true). Disable to keep true digital
@@ -1226,6 +1259,7 @@ impl Default for MediaConfig {
 impl MediaConfig {
     pub fn new() -> Self {
         Self {
+            t38_relay: None,
             proxy_mode: MediaProxyMode::Auto,
             external_ip: None,
             bind_ip: None,
@@ -1507,6 +1541,17 @@ impl std::fmt::Debug for Dialplan {
 }
 
 impl Dialplan {
+    /// The call's recording shape. The plan's tagged shape as built; the
+    /// live three-way fact is session state (see
+    /// `SipSession::call_shape`), not something written back into the plan,
+    /// which is shared behind an `Arc`.
+    pub fn call_shape(&self) -> crate::config::CallShape {
+        self.extensions
+            .get::<crate::config::CallShape>()
+            .copied()
+            .unwrap_or_else(|| crate::config::CallShape::classify(&self.direction))
+    }
+
     /// Build runtime options for a new routed attempt. The routing service has
     /// already run; its owner and call-lifetime permits stay on the original
     /// plan/session. Policy holds are shared for the normal teardown path.

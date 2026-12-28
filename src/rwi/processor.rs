@@ -95,6 +95,13 @@ pub struct RwiCommandProcessor {
     // queue behind a pending writer).
     transfer_controller: Arc<RwLock<TransferController>>,
     command_dedup_cache: CommandDeduplicationCache,
+    /// Audit trail for operator actions taken through this processor
+    /// (supervisor listen/whisper/barge/takeover/stop). Disabled by default;
+    /// production entry points chain `with_audit`.
+    audit: crate::audit::AuditWriter,
+    /// The audited principal for this processor's actions (the RWI token's
+    /// configured description, when set).
+    audit_actor: Option<String>,
 }
 
 /// Removes a REFER NOTIFY subscription from the server-wide subscriber list
@@ -137,7 +144,17 @@ impl RwiCommandProcessor {
             conference_manager,
             transfer_controller,
             command_dedup_cache: CommandDeduplicationCache::with_default_ttl(),
+            audit: crate::audit::AuditWriter::disabled(),
+            audit_actor: None,
         }
+    }
+
+    /// Audit operator actions taken through this processor on behalf of
+    /// `actor` (e.g. the RWI token's description).
+    pub fn with_audit(mut self, audit: crate::audit::AuditWriter, actor: Option<String>) -> Self {
+        self.audit = audit;
+        self.audit_actor = actor;
+        self
     }
 
     pub fn with_sip_server(mut self, server: SipServerRef) -> Self {
@@ -218,6 +235,14 @@ impl RwiCommandProcessor {
         Some(TransferNotifyListener { server, tx, cancel })
     }
 
+    /// Try the unified session-runtime path (`rwi_to_call_command` adapter →
+    /// `CallCommand`) for the simple session-scoped subset.
+    ///
+    /// Returns `None` when the command is not session-dispatchable — the
+    /// processor's own handlers own everything else (orchestration over
+    /// several sessions, queue/conference/transfer state, event-emitting
+    /// wrappers like `call_hold`). See `call/adapters/rwi_adapter.rs` for the
+    /// layering contract; the split is intentional, not transitional.
     fn dispatch_unified_command(
         &self,
         call_id: &str,
@@ -619,13 +644,15 @@ impl RwiCommandProcessor {
                     crate::proxy::cluster_forward::UserdataOp::Set(serde_json::Value::Object(
                         data.clone(),
                     )),
-                );
+                )
+                .await
             }
             RwiCommandPayload::GetUserData { call_id } => {
                 return self.userdata_op_local(
                     call_id,
                     crate::proxy::cluster_forward::UserdataOp::Get,
-                );
+                )
+                .await
             }
             RwiCommandPayload::SipMessage {
                 call_id,
@@ -633,6 +660,25 @@ impl RwiCommandProcessor {
                 body,
             } => {
                 return self.sip_message(call_id, content_type, body).await;
+            }
+            RwiCommandPayload::SipMessagePager {
+                aor,
+                contact,
+                from,
+                content_type,
+                body,
+                timeout_ms,
+            } => {
+                return self
+                    .sip_message_pager(
+                        aor,
+                        contact.as_deref(),
+                        from.as_deref(),
+                        content_type,
+                        body,
+                        *timeout_ms,
+                    )
+                    .await;
             }
             RwiCommandPayload::SipNotify {
                 call_id,
@@ -1255,8 +1301,8 @@ impl RwiCommandProcessor {
         // `record` option required) and the slice is KEPT on answer as a
         // first-class `ringing` segment (own upload target + CDR entry).
         let record_ringing_enabled = {
-            let policy_guard = server.recording_policy.load();
-            originate_ringing_requested(record_on_media.is_some(), policy_guard.as_ref().as_ref())
+            let policy = server.base_recording_policy();
+            originate_ringing_requested(record_on_media.is_some(), policy.as_ref())
         };
         let record_channels = record_on_media
             .as_ref()
@@ -2382,13 +2428,14 @@ impl RwiCommandProcessor {
             .clone()
             .unwrap_or_else(|| crate::config::DEFAULT_AMI_PATH.to_string());
         match crate::proxy::cluster_forward::routed_op_on_owner(
-            &server.session_registry,
+            &server.forward_registry,
             &server.cluster_peers,
             self_node_id.as_deref(),
             &ami_path,
             &server.http_client,
             call_id,
             op,
+            crate::proxy::cluster_forward::CLUSTER_FORWARD_TIMEOUT,
         )
         .await
         {
@@ -2409,11 +2456,55 @@ impl RwiCommandProcessor {
     }
 
     /// Local (non-forwarded) userdata op — the previous inline behavior.
-    fn userdata_op_local(
+    ///
+    /// An ADOPTED leg hosting the root's id must NOT serve root-keyed
+    /// userdata from the leg's private snapshot (review: a GET must return
+    /// the MAIN call's object, not the agent-side view) — the op routes to
+    /// the owner like the REST handler does. Without a cluster route the
+    /// command fails closed with a clear error instead of answering
+    /// agent-side data. Commands other than userdata keep their local
+    /// semantics: for them the leg IS the live session.
+    async fn userdata_op_local(
         &self,
         call_id: &str,
         op: crate::proxy::cluster_forward::UserdataOp,
     ) -> Result<CommandResult, CommandError> {
+        // An ADOPTED leg hosting the root's id serves the leg's private
+        // snapshot through the resolution order — never the root's object.
+        // Route to the owner (whose registry row the §3 ownership fix keeps
+        // intact); fail closed when no cluster route exists.
+        if self
+            .gateway
+            .read()
+            .meta_store
+            .get_sync(call_id)
+            .is_some_and(|meta| meta.is_adopted_root_key(call_id))
+        {
+            match self.route_to_owner(call_id, &op).await? {
+                RoutedOutcome::Local => {
+                    return Err(CommandError::CommandFailed(format!(
+                        "call '{call_id}' resolves to this node only through an adopted leg; \
+                         its userdata lives on the owner node"
+                    )));
+                }
+                RoutedOutcome::Forwarded(status, body) => {
+                    return match status {
+                        reqwest::StatusCode::OK => Ok(CommandResult::UserData {
+                            user_data: body
+                                .get("data")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Object(Default::default())),
+                        }),
+                        reqwest::StatusCode::NOT_FOUND => {
+                            Err(CommandError::CallNotFound(call_id.to_string()))
+                        }
+                        other => Err(CommandError::CommandFailed(format!(
+                            "owner returned {other}"
+                        ))),
+                    };
+                }
+            }
+        }
         match op {
             crate::proxy::cluster_forward::UserdataOp::Set(data) => {
                 let Some(map) = data.as_object().cloned() else {
@@ -2435,7 +2526,8 @@ impl RwiCommandProcessor {
                         crate::rwi::SetUserDataError::SessionNotFound => {
                             CommandError::CallNotFound(call_id.to_string())
                         }
-                        crate::rwi::SetUserDataError::TooLarge { .. } => {
+                        crate::rwi::SetUserDataError::TooLarge { .. }
+                        | crate::rwi::SetUserDataError::AdoptedLegKey => {
                             CommandError::CommandFailed(e.to_string())
                         }
                     }
@@ -3261,6 +3353,58 @@ impl RwiCommandProcessor {
         }
     }
 
+    async fn sip_message_pager(
+        &self,
+        aor: &str,
+        contact: Option<&str>,
+        from: Option<&str>,
+        content_type: &str,
+        body: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<CommandResult, CommandError> {
+        const DEFAULT_PAGER_TIMEOUT_MS: u64 = 5_000;
+        const MAX_PAGER_TIMEOUT_MS: u64 = 30_000;
+
+        let Some(server) = self.sip_server.as_ref() else {
+            return Err(CommandError::CommandFailed(
+                "SIP server not available".to_string(),
+            ));
+        };
+        let timeout_ms = match timeout_ms {
+            Some(0) => {
+                return Err(CommandError::CommandFailed(
+                    "timeout_ms must be greater than 0".to_string(),
+                ));
+            }
+            Some(ms) => ms.min(MAX_PAGER_TIMEOUT_MS),
+            None => DEFAULT_PAGER_TIMEOUT_MS,
+        };
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        match crate::call::sip::send_pager_message_to_aor(
+            server,
+            aor,
+            from,
+            contact,
+            content_type,
+            body.as_bytes(),
+            timeout,
+        )
+        .await
+        {
+            Ok(outcome) => Ok(CommandResult::PagerMessageSent {
+                contact: outcome.contact,
+                sip_status: outcome.sip_status,
+            }),
+            Err(crate::call::sip::PagerSendError::NotRegistered(msg)) => {
+                Err(CommandError::NotRegistered(msg))
+            }
+            Err(crate::call::sip::PagerSendError::Timeout(msg)) => Err(CommandError::Timeout(msg)),
+            Err(crate::call::sip::PagerSendError::Failed(msg)) => {
+                Err(CommandError::CommandFailed(msg))
+            }
+        }
+    }
+
     async fn sip_notify(
         &self,
         call_id: &str,
@@ -3790,6 +3934,21 @@ impl RwiCommandProcessor {
             result = "success",
             "Supervisor {} mode started", action
         );
+        self.audit.submit(crate::audit::AuditEvent {
+            actor: self.audit_actor.clone(),
+            action: format!("supervisor.{}", action),
+            resource: "call".into(),
+            resource_id: Some(target_call_id.to_string()),
+            method: None,
+            path: None,
+            status: None,
+            source_ip: None,
+            before: None,
+            after: Some(serde_json::json!({
+                "supervisor_call_id": supervisor_call_id,
+                "agent_leg": agent_leg,
+            })),
+        });
 
         self.gateway
             .read()
@@ -3923,6 +4082,20 @@ impl RwiCommandProcessor {
             result = "success",
             "Supervisor mode stopped"
         );
+        self.audit.submit(crate::audit::AuditEvent {
+            actor: self.audit_actor.clone(),
+            action: "supervisor.stop".into(),
+            resource: "call".into(),
+            resource_id: Some(target_call_id.to_string()),
+            method: None,
+            path: None,
+            status: None,
+            source_ip: None,
+            before: None,
+            after: Some(serde_json::json!({
+                "supervisor_call_id": supervisor_call_id,
+            })),
+        });
 
         let event = crate::rwi::SupervisorModeStopped {
             supervisor_call_id: supervisor_call_id.to_string(),
@@ -4001,6 +4174,10 @@ pub enum CommandResult {
     UserData {
         user_data: serde_json::Value,
     },
+    PagerMessageSent {
+        contact: String,
+        sip_status: u16,
+    },
 }
 
 /// Default recorder file for an originated call's `record` option:
@@ -4012,9 +4189,8 @@ fn default_originate_recorder_path(
     call_id: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> String {
-    let policy_guard = server.recording_policy.load();
-    let dir = policy_guard
-        .as_ref()
+    let policy = server.base_recording_policy();
+    let dir = policy
         .as_ref()
         .map(|policy| policy.recording_output_dir(at))
         .unwrap_or_else(|| std::path::PathBuf::from(crate::config::default_config_recorder_path()));
@@ -4105,6 +4281,20 @@ pub async fn execute_session_op_local(
 pub enum CommandError {
     CallNotFound(String),
     CommandFailed(String),
+    NotRegistered(String),
+    Timeout(String),
+    Forbidden(String),
+}
+
+impl CommandError {
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            CommandError::NotRegistered(_) => Some("not_registered"),
+            CommandError::Timeout(_) => Some("timeout"),
+            CommandError::Forbidden(_) => Some("forbidden"),
+            CommandError::CallNotFound(_) | CommandError::CommandFailed(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for CommandError {
@@ -4112,6 +4302,9 @@ impl std::fmt::Display for CommandError {
         match self {
             CommandError::CallNotFound(id) => write!(f, "Call not found: {}", id),
             CommandError::CommandFailed(msg) => write!(f, "Command failed: {}", msg),
+            CommandError::NotRegistered(msg) => write!(f, "not_registered: {}", msg),
+            CommandError::Timeout(msg) => write!(f, "timeout: {}", msg),
+            CommandError::Forbidden(msg) => write!(f, "forbidden: {}", msg),
         }
     }
 }
@@ -4258,6 +4451,55 @@ mod tests {
     use super::*;
     use crate::call::domain::{ReferNotifyEvent, ReferNotifyEventType};
     use crate::proxy::tests::common::create_test_server;
+    use crate::rwi::RwiGateway;
+
+    /// §RWI GET: an ADOPTED leg hosting the root's id must NOT serve
+    /// root-keyed userdata from the leg's private snapshot — a
+    /// `call.get_userdata` for the root id on the agent node must not
+    /// return the agent-side view (review: reads must return the MAIN
+    /// call's object). Without a cluster server the route cannot forward,
+    /// so the command fails closed with a clear error; a cluster node
+    /// forwards to the owner instead.
+    #[tokio::test]
+    async fn rwi_get_userdata_on_an_adopted_leg_node_does_not_return_the_leg_snapshot() {
+        let gateway: RwiGatewayRef = Arc::new(parking_lot::RwLock::new(RwiGateway::new()));
+        let processor = RwiCommandProcessor::new(
+            Arc::new(ActiveProxyCallRegistry::new()),
+            gateway.clone(),
+            Arc::new(ConferenceManager::new()),
+        );
+        let root = "adopted-get-call";
+        gateway.write().meta_store.insert(
+            root.to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some(root.to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        // The leg's dispatched snapshot (installed by the carry, then
+        // shadowed by a late replica of the root's object — the exact
+        // shared-key state the snapshot fix exists to prevent serving).
+        gateway.write().apply_remote_user_data(
+            &root.to_string(),
+            Some(serde_json::json!({"agent_side": true})),
+        );
+
+        let result = processor
+            .userdata_op_local(root, crate::proxy::cluster_forward::UserdataOp::Get)
+            .await;
+
+        match result {
+            Ok(CommandResult::UserData { user_data }) => panic!(
+                "the adopted leg's snapshot must not be served as the root's userdata: {user_data}"
+            ),
+            Ok(other) => panic!("expected the command to fail closed, got {other:?}"),
+            Err(_) => {
+                // Fail-closed: without a cluster route this node cannot
+                // produce the main call's object.
+            }
+        }
+    }
 
     #[tokio::test]
     async fn transfer_listener_drop_removes_own_sender_and_preserves_other_listeners() {

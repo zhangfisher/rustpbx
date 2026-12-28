@@ -203,6 +203,7 @@ async fn start_harness(capture: &WebhookCapture, ivr_file: &Path) -> Result<E2eT
     proxy_config.ensure_user = Some(false);
     proxy_config.enable_latching = false;
     proxy_config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_inband_dtmf_ivr".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -231,6 +232,7 @@ async fn start_harness(capture: &WebhookCapture, ivr_file: &Path) -> Result<E2eT
     E2eTestServer::start_with_inject(
         proxy_config,
         E2eTestServerInject {
+            realtime_presets: None,
             users,
             rwi_gateway: Some(gateway),
             // `inband_dtmf` defaults to `off` (2c2aa574); this scenario needs

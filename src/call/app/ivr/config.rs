@@ -44,6 +44,55 @@ fn default_timezone() -> String {
     "UTC".to_string()
 }
 
+impl BusinessHours {
+    /// Whether `now` (UTC) falls inside the business hours.
+    ///
+    /// Evaluated by the shared weekly [`Schedule`](crate::call::app::schedule)
+    /// — the same model the contact-center ACD uses. A definition without
+    /// any `schedules` is always open: the IVR editor stores weekday
+    /// windows in `work_days` / `work_start` / `work_end` and converts them
+    /// into `schedules` when it builds the project. An unparsable timezone
+    /// falls back to UTC and an unparsable window is skipped, both with a
+    /// warning naming `ivr_name` — neither fails the call.
+    pub fn is_open_at(&self, now: chrono::DateTime<chrono::Utc>, ivr_name: &str) -> bool {
+        use crate::call::app::schedule::{Schedule, WindowSpec};
+
+        if self.schedules.is_empty() {
+            return true;
+        }
+        let (mut schedule, tz_ok) = Schedule::in_timezone(&self.timezone);
+        if !tz_ok {
+            tracing::warn!(
+                ivr = ivr_name,
+                timezone = %self.timezone,
+                "Invalid timezone, defaulting to UTC"
+            );
+        }
+        for window in &self.schedules {
+            if let Err(error) = schedule.push_window(WindowSpec {
+                days: &window.days,
+                start: &window.start,
+                end: &window.end,
+            }) {
+                tracing::warn!(
+                    ivr = ivr_name,
+                    days = ?error.days,
+                    start = %error.start,
+                    end = %error.end,
+                    reason = error.reason,
+                    "Business-hours window ignored"
+                );
+            }
+        }
+        schedule.contains_utc(now)
+    }
+
+    /// [`Self::is_open_at`] at the current instant.
+    pub fn is_open_now(&self, ivr_name: &str) -> bool {
+        self.is_open_at(chrono::Utc::now(), ivr_name)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct IvrDefinition {
     pub name: String,
@@ -210,6 +259,73 @@ pub struct MenuEntry {
     pub action: EntryAction,
 }
 
+/// Effective digit-length policy for `collect_extension` actions.
+///
+/// Derived from the optional `min_digits`/`max_digits` fields:
+/// - both set and equal (`Min(N) && Max(N)`) → exact `N` digits;
+/// - both set, `min < max` (`Min(a) && Max(N)`) → accept `a..=N` digits
+///   (terminator / inter-digit timeout commits once `>= a` digits arrived);
+/// - only `max_digits` (`Max(N)`) → accept `1..=N` digits;
+/// - only `min_digits` (`Min(N)`) → exact `N` digits;
+/// - neither set → legacy default `3..=4`.
+///
+/// Termination is uniform: reaching `max` ends collection immediately,
+/// `end_key` or inter-digit timeout ends it too, and the collected digits are
+/// accepted iff `min <= len <= max` (invalid otherwise). When `min == max`
+/// this naturally requires the full length because collection ends on reaching
+/// `max` and a shorter result falls below `min`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DigitCountPolicy {
+    pub min: usize,
+    pub max: usize,
+}
+
+/// Upper bound for `collect_extension` digit counts.
+pub const MAX_EXTENSION_DIGITS: usize = 16;
+
+impl DigitCountPolicy {
+    /// Derive the effective policy from the optional config fields.
+    pub fn from_fields(
+        min_digits: Option<usize>,
+        max_digits: Option<usize>,
+    ) -> Result<Self, String> {
+        let (min, max) = match (min_digits, max_digits) {
+            (None, None) => (default_min_digits(), default_max_digits()),
+            (Some(min), None) => (min, min),
+            (None, Some(max)) => (1, max),
+            (Some(min), Some(max)) => (min, max),
+        };
+        Self::new(min, max)
+    }
+
+    /// Validate explicit bounds (`min >= 1`, `min <= max <= 16`).
+    pub fn new(min: usize, max: usize) -> Result<Self, String> {
+        if min == 0 {
+            return Err("collect_extension min_digits must be >= 1".to_string());
+        }
+        if max < min {
+            return Err(format!(
+                "collect_extension max_digits ({max}) must be >= min_digits ({min})"
+            ));
+        }
+        if max > MAX_EXTENSION_DIGITS {
+            return Err(format!(
+                "collect_extension max_digits ({max}) must be <= {MAX_EXTENSION_DIGITS}"
+            ));
+        }
+        Ok(Self { min, max })
+    }
+
+    pub fn is_exact(&self) -> bool {
+        self.min == self.max
+    }
+
+    /// Whether `len` collected digits are an acceptable extension.
+    pub fn accepts(&self, len: usize) -> bool {
+        len >= self.min && len <= self.max
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EntryAction {
@@ -280,10 +396,32 @@ pub enum EntryAction {
         prompt_text: Option<String>,
         #[serde(default)]
         prompt_voice: Option<String>,
-        #[serde(default = "default_min_digits")]
-        min_digits: usize,
-        #[serde(default = "default_max_digits")]
-        max_digits: usize,
+        /// Minimum digits to accept. See [`DigitCountPolicy`] for how
+        /// `min_digits`/`max_digits` combine into a length policy:
+        /// `min == max` means an exact length, `min < max` means a range
+        /// (`min..=max`, so an inter-digit timeout / terminator commits once
+        /// at least `min` digits arrived), only `max_digits` means `1..=max`,
+        /// and neither falls back to the legacy `3..=4` default.
+        #[serde(default)]
+        min_digits: Option<usize>,
+        #[serde(default)]
+        max_digits: Option<usize>,
+        /// Digit that ends collection immediately and submits the digits
+        /// collected so far. Omitted = `#`; empty string disables it.
+        #[serde(default)]
+        end_key: Option<String>,
+        /// Prompt played after an incomplete digit collection before a retry
+        /// (only used when `max_attempts > 1`).
+        #[serde(default)]
+        invalid_prompt: Option<String>,
+        #[serde(default)]
+        invalid_text: Option<String>,
+        #[serde(default)]
+        invalid_voice: Option<String>,
+        /// Total collection attempts including the first one (default 1:
+        /// incomplete input returns to the current menu).
+        #[serde(default)]
+        max_attempts: Option<u32>,
         #[serde(default = "default_inter_digit_timeout_ms")]
         inter_digit_timeout_ms: u64,
     },
@@ -724,8 +862,15 @@ impl WebhookResponse {
                 prompt,
                 prompt_text: None,
                 prompt_voice: None,
-                min_digits: min_digits.unwrap_or_else(default_min_digits),
-                max_digits: max_digits.unwrap_or_else(default_max_digits),
+                // Preserve the pre-existing webhook contract: missing
+                // min/max fall back to the legacy 3/4 defaults individually.
+                min_digits: Some(min_digits.unwrap_or_else(default_min_digits)),
+                max_digits: Some(max_digits.unwrap_or_else(default_max_digits)),
+                end_key: None,
+                invalid_prompt: None,
+                invalid_text: None,
+                invalid_voice: None,
+                max_attempts: None,
                 inter_digit_timeout_ms: inter_digit_timeout_ms
                     .unwrap_or_else(default_inter_digit_timeout_ms),
             },
@@ -813,6 +958,10 @@ impl IvrDefinition {
             ));
         }
         for entry in &menu.entries {
+            Self::validate_action(
+                &entry.action,
+                &format!("menu '{}' entry key '{}'", menu_key, entry.key),
+            )?;
             if let EntryAction::Menu { menu: ref target } = entry.action
                 && target != "root"
                 && !menus.contains_key(target)
@@ -822,6 +971,15 @@ impl IvrDefinition {
                     menu_key, entry.key, target
                 ));
             }
+        }
+        if let Some(action) = &menu.timeout_action {
+            Self::validate_action(action, &format!("menu '{}' timeout_action", menu_key))?;
+        }
+        if let Some(action) = &menu.max_retries_action {
+            Self::validate_action(action, &format!("menu '{}' max_retries_action", menu_key))?;
+        }
+        if let Some(action) = &menu.unknown_key_action {
+            Self::validate_action(action, &format!("menu '{}' unknown_key_action", menu_key))?;
         }
         if let Some(EntryAction::Menu { menu: ref target }) = menu.timeout_action
             && target != "root"
@@ -837,6 +995,29 @@ impl IvrDefinition {
                 return Err(format!(
                     "menu '{}' max_retries_action references unknown menu '{}'",
                     menu_key, target
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate action-level configuration (currently `collect_extension`
+    /// digit-count policy and retry bounds).
+    fn validate_action(action: &EntryAction, location: &str) -> Result<(), String> {
+        if let EntryAction::CollectExtension {
+            min_digits,
+            max_digits,
+            max_attempts,
+            ..
+        } = action
+        {
+            DigitCountPolicy::from_fields(*min_digits, *max_digits)
+                .map_err(|err| format!("{location}: {err}"))?;
+            if let Some(attempts) = max_attempts
+                && *attempts == 0
+            {
+                return Err(format!(
+                    "{location}: collect_extension max_attempts must be >= 1"
                 ));
             }
         }
@@ -1209,7 +1390,7 @@ entries = []
                 "type": "transfer",
                 "target": "2001",
                 "headers": {
-                    "X-Route-Metadata": "workflow=example"
+                    "Vendor-Route-Metadata": "workflow=example"
                 }
             }
         });
@@ -1231,7 +1412,7 @@ entries = []
                 target, headers, ..
             } => {
                 assert_eq!(target, "2001");
-                assert_eq!(headers["X-Route-Metadata"], "workflow=example");
+                assert_eq!(headers["Vendor-Route-Metadata"], "workflow=example");
             }
             _ => panic!("expected Transfer"),
         }
@@ -1673,5 +1854,237 @@ action = { type = "prompt", file = "hello.wav" }
             return_target: None,
         };
         assert_eq!(transfer.delay_after_ms(), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod business_hours_tests {
+    use super::{BusinessHours, BusinessHoursSchedule};
+    use chrono::{DateTime, Datelike, TimeZone, Utc};
+
+    fn window(days: &[&str], start: &str, end: &str) -> BusinessHoursSchedule {
+        BusinessHoursSchedule {
+            days: days.iter().map(|d| d.to_string()).collect(),
+            start: start.to_string(),
+            end: end.to_string(),
+        }
+    }
+
+    fn hours(tz: &str, schedules: Vec<BusinessHoursSchedule>) -> BusinessHours {
+        BusinessHours {
+            timezone: tz.to_string(),
+            schedules,
+            ..Default::default()
+        }
+    }
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+    }
+
+    #[test]
+    fn no_schedules_is_always_open() {
+        let bh = hours("UTC", Vec::new());
+        // A definition that only carries the editor's work_days form (no
+        // schedules yet) stays open around the clock.
+        for (d, h) in [(16, 3), (17, 12), (21, 23)] {
+            assert!(bh.is_open_at(utc(2030, 6, d, h, 0, 0), "ivr-test"));
+        }
+    }
+
+    #[test]
+    fn weekday_windows_are_inclusive_and_evaluated_in_the_configured_timezone() {
+        // Mon–Fri 09:00–18:00 in Shanghai.
+        let bh = hours("Asia/Shanghai", vec![window(&["mon", "fri"], "09:00", "18:00")]);
+        // 2030-06-17 is a Monday.
+        // 01:30 UTC = 09:30 Shanghai → open. 01:00 UTC = 09:00 → open (inclusive).
+        assert!(bh.is_open_at(utc(2030, 6, 17, 1, 30, 0), "ivr-test"));
+        assert!(bh.is_open_at(utc(2030, 6, 17, 1, 0, 0), "ivr-test"));
+        // 10:00 UTC = 18:00 Shanghai → the end instant is inside; 10:00:01 outside.
+        assert!(bh.is_open_at(utc(2030, 6, 17, 10, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 10, 0, 1), "ivr-test"));
+        // 00:30 UTC = 08:30 Shanghai → closed. Saturday → closed.
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 0, 30, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 22, 4, 0, 0), "ivr-test"), "2030-06-22 is a Saturday");
+        // The same wall-clock time is open in Shanghai and closed in UTC.
+        let utc_bh = hours("UTC", vec![window(&["mon", "fri"], "09:00", "18:00")]);
+        assert!(!utc_bh.is_open_at(utc(2030, 6, 17, 1, 30, 0), "ivr-test"));
+    }
+
+    #[test]
+    fn several_windows_union_and_bad_entries_are_skipped_with_a_warning() {
+        // Morning and afternoon windows with a lunch gap, plus one broken entry.
+        let bh = hours(
+            "UTC",
+            vec![
+                window(&["mon"], "09:00", "12:00"),
+                window(&["mon"], "13:00", "17:00"),
+                window(&["mon"], "nine", "10:00"), // unparsable start → ignored
+                window(&["mon"], "10:00", "5pm"),  // unparsable end → ignored
+            ],
+        );
+        assert!(bh.is_open_at(utc(2030, 6, 17, 10, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 12, 30, 0), "ivr-test"), "lunch gap");
+        assert!(bh.is_open_at(utc(2030, 6, 17, 15, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 17, 0, 1), "ivr-test"));
+    }
+
+    #[test]
+    fn invalid_timezone_falls_back_to_utc_and_unknown_day_never_matches() {
+        let bh = hours("Mars/Olympus", vec![window(&["mon"], "09:00", "17:00")]);
+        // Evaluated as UTC.
+        assert!(bh.is_open_at(utc(2030, 6, 17, 12, 0, 0), "ivr-test"));
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 20, 0, 0), "ivr-test"));
+        // A window whose day list is unknown matches no day.
+        let bh = hours("UTC", vec![window(&["funday"], "00:00", "23:59")]);
+        assert!(!bh.is_open_at(utc(2030, 6, 17, 12, 0, 0), "ivr-test"));
+    }
+
+    #[test]
+    fn full_day_names_now_match_where_they_never_did_before() {
+        // The IVR editor only ever writes the three-letter form; a hand-written
+        // project using "Monday" used to be silently always closed.
+        let bh = hours("UTC", vec![window(&["Monday", "SUNDAY"], "00:00", "23:59")]);
+        assert!(bh.is_open_at(utc(2030, 6, 17, 12, 0, 0), "ivr-test"), "Monday");
+        assert!(bh.is_open_at(utc(2030, 6, 23, 12, 0, 0), "ivr-test"), "Sunday");
+        assert!(!bh.is_open_at(utc(2030, 6, 18, 12, 0, 0), "ivr-test"), "Tuesday");
+        assert_eq!(utc(2030, 6, 17, 0, 0, 0).weekday(), chrono::Weekday::Mon);
+    }
+}
+
+#[cfg(test)]
+mod collect_extension_config_tests {
+    use super::{
+        DigitCountPolicy, EntryAction, IvrFileConfig, MAX_EXTENSION_DIGITS, WebhookResponse,
+    };
+
+    #[test]
+    fn collect_extension_digit_policy_combinations() {
+        // Neither set: legacy 3..=4 default.
+        assert_eq!(
+            DigitCountPolicy::from_fields(None, None).unwrap(),
+            DigitCountPolicy { min: 3, max: 4 }
+        );
+        // Min(4) alone → exact 4.
+        assert_eq!(
+            DigitCountPolicy::from_fields(Some(4), None).unwrap(),
+            DigitCountPolicy { min: 4, max: 4 }
+        );
+        // Max(4) alone → 1..=4.
+        assert_eq!(
+            DigitCountPolicy::from_fields(None, Some(4)).unwrap(),
+            DigitCountPolicy { min: 1, max: 4 }
+        );
+        // Min(2) && Max(4) → range.
+        let range = DigitCountPolicy::from_fields(Some(2), Some(4)).unwrap();
+        assert_eq!(range, DigitCountPolicy { min: 2, max: 4 });
+        assert!(!range.is_exact());
+        assert!(!range.accepts(1));
+        assert!(range.accepts(2));
+        assert!(range.accepts(4));
+        assert!(!range.accepts(5));
+        // Min(4) && Max(4) → exact.
+        let exact = DigitCountPolicy::from_fields(Some(4), Some(4)).unwrap();
+        assert!(exact.is_exact());
+        assert!(!exact.accepts(3));
+        assert!(exact.accepts(4));
+        // Invalid bounds.
+        assert!(DigitCountPolicy::from_fields(Some(0), Some(4)).is_err());
+        assert!(DigitCountPolicy::from_fields(Some(5), Some(4)).is_err());
+        assert!(
+            DigitCountPolicy::from_fields(None, Some(MAX_EXTENSION_DIGITS + 1)).is_err()
+        );
+    }
+
+    #[test]
+    fn collect_extension_config_parses_and_validates() {
+        let toml_str = r#"
+[ivr]
+name = "direct-dial-test"
+
+[ivr.root]
+greeting = "sounds/welcome.wav"
+timeout_ms = 5000
+
+[ivr.root.unknown_key_action]
+type = "collect_extension"
+prompt = "sounds/enter-extension.wav"
+min_digits = 2
+max_digits = 4
+end_key = "*"
+invalid_prompt = "sounds/invalid-extension.wav"
+max_attempts = 3
+inter_digit_timeout_ms = 2500
+"#;
+        let config: IvrFileConfig = toml::from_str(toml_str).unwrap();
+        assert!(config.ivr.validate().is_ok());
+        let root = config.ivr.root.as_ref().unwrap();
+        match root.unknown_key_action.as_ref().unwrap() {
+            EntryAction::CollectExtension {
+                min_digits,
+                max_digits,
+                end_key,
+                invalid_prompt,
+                max_attempts,
+                inter_digit_timeout_ms,
+                ..
+            } => {
+                assert_eq!(*min_digits, Some(2));
+                assert_eq!(*max_digits, Some(4));
+                assert_eq!(end_key.as_deref(), Some("*"));
+                assert_eq!(
+                    invalid_prompt.as_deref(),
+                    Some("sounds/invalid-extension.wav")
+                );
+                assert_eq!(*max_attempts, Some(3));
+                assert_eq!(*inter_digit_timeout_ms, 2500);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_extension_invalid_policy_is_rejected_by_validate() {
+        let toml_str = r#"
+[ivr]
+name = "bad-policy"
+
+[ivr.root]
+greeting = "sounds/welcome.wav"
+timeout_ms = 5000
+
+[ivr.root.unknown_key_action]
+type = "collect_extension"
+prompt = "sounds/enter-extension.wav"
+min_digits = 5
+max_digits = 2
+"#;
+        let config: IvrFileConfig = toml::from_str(toml_str).unwrap();
+        let err = config.ivr.validate().unwrap_err();
+        assert!(err.contains("min_digits"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn webhook_collect_extension_keeps_legacy_defaults_for_missing_fields() {
+        let response = WebhookResponse::CollectExtension {
+            prompt: "sounds/enter-extension.wav".to_string(),
+            min_digits: None,
+            max_digits: None,
+            inter_digit_timeout_ms: None,
+        };
+        match response.into_entry_action() {
+            EntryAction::CollectExtension {
+                min_digits,
+                max_digits,
+                inter_digit_timeout_ms,
+                ..
+            } => {
+                assert_eq!(min_digits, Some(3));
+                assert_eq!(max_digits, Some(4));
+                assert_eq!(inter_digit_timeout_ms, 3000);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

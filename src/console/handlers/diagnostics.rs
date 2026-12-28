@@ -1,6 +1,6 @@
 use crate::{
     call::{DialDirection, Location, RoutingState},
-    config::{Config, ProxyConfig, RecordingPolicy, RouteResult, UserBackendConfig},
+    config::{Config, ProxyConfig, RouteResult, UserBackendConfig},
     console::{
         ConsoleState,
         handlers::{bad_request, normalize_optional_string},
@@ -8,7 +8,7 @@ use crate::{
     },
     models::sip_trunk,
     proxy::{
-        data::load_routes_from_db,
+        data::{load_routes_from_db, recording_policy_from_metadata},
         routing::{
             self, SourceTrunk, TrunkDirection, build_source_trunk,
             matcher::{RouteResourceLookup, RouteTrace, match_invite_with_trace},
@@ -653,7 +653,7 @@ async fn decrypt_trunk_credentials_for_diagnostics(
 ) {
     for slot in [&mut model.auth_username, &mut model.auth_password] {
         if let Some(value) = slot.as_deref() {
-            if rustpbx_crypto::is_envelope_for(value, rustpbx_crypto::CipherScope::Credential) {
+            if cipher.is_encoded(value) {
                 let decoded = cipher.decode(value).await.unwrap_or_else(|_| value.to_string());
                 *slot = Some(decoded);
             }
@@ -703,6 +703,7 @@ fn trunk_config_from_model(model: &sip_trunk::Model) -> Option<routing::TrunkCon
     Some(routing::TrunkConfig {
         refer_replaces: true,
         dest,
+        t38_relay: None,
         outbound_proxy: backup_dest.clone(),
         backup_dest,
         username: model.register_username.clone().filter(|user| !user.trim().is_empty())
@@ -815,12 +816,6 @@ fn push_unique_string(list: &mut Vec<String>, value: String) {
     }
 }
 
-fn recording_policy_from_metadata(value: &JsonValue) -> Option<RecordingPolicy> {
-    value
-        .get("recording")
-        .and_then(|entry| serde_json::from_value::<RecordingPolicy>(entry.clone()).ok())
-}
-
 pub async fn list_dialogs(
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(_): AuthRequired,
@@ -847,8 +842,8 @@ pub async fn list_dialogs(
     let mut items = Vec::new();
     let mut has_more = false;
 
-    for id in dialog_layer.all_dialog_ids() {
-        if let Some(dialog) = dialog_layer.get_dialog_with(&id)
+    for id in dialog_layer.dialog_ids() {
+        if let Some(dialog) = dialog_layer.get_dialog(&id)
             && let Some(summary) = summarize_dialog(&dialog)
         {
             if let Some(ref call_id) = call_id_filter

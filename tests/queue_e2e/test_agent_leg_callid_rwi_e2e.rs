@@ -101,6 +101,7 @@ fn queue_contract_proxy_config() -> ProxyConfig {
     config.queues.insert(QUEUE_NAME.to_string(), queue_config);
 
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_callid_contract_queue".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -223,6 +224,7 @@ async fn start_harness(capture: &WebhookCapture) -> Result<ContractHarness> {
     let server = E2eTestServer::start_with_inject(
         proxy_config,
         E2eTestServerInject {
+            realtime_presets: None,
             queue_enricher: None,
             users,
             session_hook: None,

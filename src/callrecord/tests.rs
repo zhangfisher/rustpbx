@@ -40,13 +40,13 @@ fn make_record() -> CallRecord {
     }
 }
 
-async fn in_memory_db() -> DatabaseConnection {
+pub(crate) async fn in_memory_db() -> DatabaseConnection {
     crate::models::connect_db("sqlite::memory:", None)
         .await
         .unwrap()
 }
 
-async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
+pub(crate) async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
     use sea_orm::{ConnectionTrait, Statement};
     let backend = db.get_database_backend();
     let result = db
@@ -828,6 +828,8 @@ async fn test_database_saver_without_url_needs_main_db() {
             channel_capacity: 2048,
             batch_size: 64,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: None,
@@ -877,6 +879,8 @@ async fn test_local_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -905,6 +909,8 @@ async fn test_builder_uses_configured_channel_and_batch_settings() {
             channel_capacity: 17,
             batch_size: 3,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local {
                 root: tmp.path().to_string_lossy().into_owned(),
@@ -927,6 +933,8 @@ async fn test_http_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Http {
                 url: "http://127.0.0.1:1/cdr".to_string(),
@@ -963,6 +971,8 @@ async fn test_s3_config_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::S3 {
                 vendor: crate::config::S3Vendor::Minio,
@@ -994,6 +1004,8 @@ async fn test_database_with_url_without_main_db_ok() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Database {
                 database_url: Some("sqlite::memory:".to_string()),
@@ -1029,6 +1041,8 @@ async fn test_local_saver_does_not_write_to_db() {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::Local { root: root.clone() },
         })
@@ -1224,52 +1238,7 @@ async fn test_save_with_http_with_media() {
 async fn test_save_with_http_with_custom_headers() {
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
-    headers.insert("X-Custom-Header".to_string(), "test_value".to_string());
-
-    let record = CallRecord {
-        call_id: "test_call_headers_789".to_string(),
-        start_time: Utc::now(),
-        end_time: Utc::now(),
-        caller: "+1234567890".to_string(),
-        callee: "+0987654321".to_string(),
-        status_code: 200,
-        hangup_reason: Some(CallRecordHangupReason::ByCaller),
-        ..Default::default()
-    };
-
-    let url = "http://httpbin.org/post".to_string();
-
-    let result = HttpCallRecordSaver {
-        storage: crate::storage::Storage::from_http(crate::storage::HttpUploadConfig {
-            url,
-            headers: Some(headers),
-            body_field: Some("calllog.json".to_string()),
-            ..Default::default()
-        })
-        .unwrap(),
-        cipher: std::sync::Arc::new(rustpbx_crypto::IdentityCipher),
-    }
-    .save(std::slice::from_ref(&record))
-    .await;
-
-    if result.is_ok() {
-        println!(
-            "HTTP upload with headers test passed: {:?}",
-            result.unwrap()
-        );
-    } else {
-        println!(
-            "HTTP upload with headers test failed (expected if no internet): {:?}",
-            result.err()
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_save_with_s3_like_with_custom_headers() {
-    let mut headers = HashMap::new();
-    headers.insert("Authorization".to_string(), "Bearer test_token".to_string());
-    headers.insert("X-Custom-Header".to_string(), "test_value".to_string());
+    headers.insert("Vendor-Custom-Header".to_string(), "test_value".to_string());
 
     let record = CallRecord {
         call_id: "test_call_headers_789".to_string(),
@@ -2145,7 +2114,7 @@ async fn test_cluster_sipflow_fragments_survive_cdr_upsert() {
 #[tokio::test]
 async fn test_cluster_postcall_metadata_updates_are_atomic() {
     use rustpbx_models::call_record::{
-        Column, Entity, append_call_trace, update_sipflow_fragment, update_sipflow_jsonl,
+        Column, Entity, update_sipflow_fragment, update_sipflow_jsonl,
     };
     use sea_orm::EntityTrait;
 
@@ -2162,15 +2131,17 @@ async fn test_cluster_postcall_metadata_updates_are_atomic() {
         .await
         .unwrap();
     let (trace_a, trace_b, upload) = tokio::join!(
-        append_call_trace(
+        crate::callrecord::database::append_call_trace(
             &db,
             &record.call_id,
-            vec![serde_json::json!({"event": "upload-a"})]
+            vec![serde_json::json!({"event": "upload-a"})],
+            None,
         ),
-        append_call_trace(
+        crate::callrecord::database::append_call_trace(
             &db,
             &record.call_id,
-            vec![serde_json::json!({"event": "upload-b"})]
+            vec![serde_json::json!({"event": "upload-b"})],
+            None,
         ),
         update_sipflow_jsonl(&db, &record.call_id, "https://example.com/latest.jsonl"),
     );
@@ -2209,10 +2180,11 @@ async fn test_cluster_postcall_metadata_updates_are_atomic() {
             "peer-b",
             "https://example.com/b.jsonl"
         ),
-        append_call_trace(
+        crate::callrecord::database::append_call_trace(
             &db,
             &record.call_id,
-            vec![serde_json::json!({"event": "late-upload"})]
+            vec![serde_json::json!({"event": "late-upload"})],
+            None,
         ),
     );
     upload_a.unwrap();
@@ -3173,6 +3145,10 @@ pub(crate) struct RoundTripCipher;
 
 #[async_trait::async_trait]
 impl rustpbx_crypto::FieldCipher for RoundTripCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
     async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         Ok(values
             .iter()
@@ -3203,6 +3179,10 @@ pub(crate) struct FailingCipher;
 
 #[async_trait::async_trait]
 impl rustpbx_crypto::FieldCipher for FailingCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
     async fn encode_many(&self, _values: &[&str]) -> anyhow::Result<Vec<String>> {
         anyhow::bail!("cipher service unavailable")
     }
@@ -3215,8 +3195,63 @@ impl rustpbx_crypto::FieldCipher for FailingCipher {
 /// Cipher whose envelopes exceed any realistic column width.
 pub(crate) struct WideCipher;
 
+/// Opaque-envelope cipher for storage-shape assertions: the payload goes
+/// into the envelope REVERSED, so a row that leaks plaintext anywhere fails
+/// a `contains(plaintext)` check even though the envelope is well-formed
+/// (an `e1.cdr.<plaintext>` fake would self-match, see the 2026-12-15
+/// self-review list). Counts decode batches.
+pub(crate) struct OpaqueCdrCipher {
+    pub decode_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl OpaqueCdrCipher {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            decode_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn seal(&self, value: &str) -> String {
+        let reversed: String = value.chars().rev().collect();
+        format!("e1.cdr.{reversed}")
+    }
+
+    fn open<'a>(&self, value: &'a str) -> &'a str {
+        value
+            .strip_prefix("e1.cdr.")
+            .map(|payload| payload)
+            .unwrap_or(value)
+    }
+}
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for OpaqueCdrCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| self.seal(v)).collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        use std::sync::atomic::Ordering;
+        self.decode_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(values
+            .iter()
+            .map(|v| {
+                let payload = self.open(v);
+                payload.chars().rev().collect::<String>()
+            })
+            .collect())
+    }
+}
 #[async_trait::async_trait]
 impl rustpbx_crypto::FieldCipher for WideCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
     async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
         Ok(values
             .iter()
@@ -3234,6 +3269,371 @@ impl rustpbx_crypto::FieldCipher for WideCipher {
             })
             .collect())
     }
+}
+
+/// Review 2026-12-16 #2: `metadata.user_data` and the whole `leg_timeline`
+/// column are enveloped at rest (they carried the customer number in
+/// plaintext next to the encrypted columns) and restore RAW on read —
+/// masking stays on the number columns only.
+#[tokio::test]
+async fn user_data_and_leg_timeline_are_enveloped_at_rest_and_restore_on_read() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut record = make_record();
+    record.call_id = "nested-env-1".into();
+    record.details.metadata = Some(HashMap::from([
+        (
+            "user_data".to_string(),
+            serde_json::json!({
+                "kz_ani": "13812348000",
+                "kz_GVPID": "s_1",
+            }),
+        ),
+        (
+            "trace".to_string(),
+            serde_json::json!([
+                {"kind": "Answer", "message": "Call answered", "detail": {"callee": "13812348000"}}
+            ]),
+        ),
+        (
+            "connected_callee".to_string(),
+            serde_json::json!("13812348000"),
+        ),
+    ]));
+    record.leg_timeline.add_event(
+        "leg-1".to_string(),
+        crate::callrecord::LegTimelineEventType::Added,
+        None,
+        Some(serde_json::json!({"uri": "sip:13812348000@host"})),
+    );
+
+    let cipher = OpaqueCdrCipher::new();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        cipher.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    // At rest: all nested bags are opaque envelopes; no plaintext anywhere.
+    let row = CallRecordEntity::find().one(&db).await.unwrap().expect("row");
+    let stored_metadata = row.metadata.as_ref().unwrap();
+    let stored_user_data = stored_metadata
+        .get("user_data")
+        .unwrap()
+        .as_str()
+        .expect("user_data stored as an envelope string");
+    assert!(stored_user_data.starts_with("e1.cdr."));
+    assert!(
+        !stored_user_data.contains("13812348000"),
+        "plaintext leaked: {stored_user_data}"
+    );
+    let stored_trace = stored_metadata
+        .get("trace")
+        .unwrap()
+        .as_str()
+        .expect("trace stored as one envelope string");
+    assert!(stored_trace.starts_with("e1.cdr."));
+    assert!(
+        !stored_trace.contains("13812348000"),
+        "plaintext leaked: {stored_trace}"
+    );
+    let stored_connected = stored_metadata
+        .get("connected_callee")
+        .unwrap()
+        .as_str()
+        .expect("connected_callee stored as an envelope string");
+    assert!(stored_connected.starts_with("e1.cdr."));
+    assert!(
+        !stored_connected.contains("13812348000"),
+        "plaintext leaked: {stored_connected}"
+    );
+    let stored_timeline = row
+        .leg_timeline
+        .as_ref()
+        .unwrap()
+        .as_str()
+        .expect("leg_timeline stored as an envelope string");
+    assert!(stored_timeline.starts_with("e1.cdr."));
+    assert!(
+        !stored_timeline.contains("13812348000"),
+        "plaintext leaked: {stored_timeline}"
+    );
+
+    // Read: ONE decode batch restores both bags; masking covers the
+    // restored leaves.
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    crate::callrecord::mask_call_record_models(&mut models, &rustpbx_crypto::masking::DefaultMasker);
+    assert_eq!(
+        cipher.decode_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one decode batch for the whole row"
+    );
+    let model = &models[0];
+    let user_data = model.metadata.as_ref().unwrap().get("user_data").unwrap();
+    assert_eq!(user_data["kz_ani"], "13812348000", "user_data restored raw");
+    assert_eq!(user_data["kz_GVPID"], "s_1");
+    let trace = model.metadata.as_ref().unwrap().get("trace").unwrap();
+    assert!(
+        trace.is_array() && trace[0]["detail"]["callee"] == "13812348000",
+        "trace restored as the raw array: {trace}"
+    );
+    let connected = model
+        .metadata
+        .as_ref()
+        .unwrap()
+        .get("connected_callee")
+        .unwrap();
+    assert_eq!(
+        connected,
+        &serde_json::json!("13812348000"),
+        "connected_callee restored raw"
+    );
+    let timeline = model.leg_timeline.as_ref().unwrap();
+    assert_eq!(
+        timeline["events"][0]["details"]["uri"],
+        "sip:13812348000@host",
+        "timeline restored raw"
+    );
+}
+
+/// A cipher outage (every `encode_many` fails) exercises the nested-bag
+/// degrade for each `on_encode_error` write policy: `plaintext` keeps the
+/// original JSON value, `mask` keeps the JSON structure with only the digit
+/// runs in string leaves masked (numeric timestamps and SIP uris keep their
+/// shape), `fail_closed` refuses the row.
+#[tokio::test]
+async fn nested_bag_degrade_follows_the_write_policy() {
+    let number = "13812348000";
+    let sample_metadata = || {
+        HashMap::from([
+            (
+                "user_data".to_string(),
+                serde_json::json!({
+                    "kz_ani": number,
+                    "ring_ts": 1730000000i64,
+                }),
+            ),
+            (
+                "trace".to_string(),
+                serde_json::json!([
+                    {"kind": "Answer", "message": "Call answered", "detail": {"callee": number}}
+                ]),
+            ),
+        ])
+    };
+
+    for (policy, expects_original) in [("plaintext", true), ("mask", false)] {
+        let db = in_memory_db().await;
+        create_call_record_table(&db, "rustpbx_call_records")
+            .await
+            .unwrap();
+        let cipher = rustpbx_crypto::WritePolicyCipher::new(
+            Arc::new(FailingCipher),
+            match policy {
+                "mask" => rustpbx_crypto::OnEncodeError::Mask,
+                _ => rustpbx_crypto::OnEncodeError::Plaintext,
+            },
+        );
+        let mut record = make_record();
+        record.call_id = format!("nested-degrade-{policy}");
+        record.details.metadata = Some(sample_metadata());
+        record.leg_timeline.add_event(
+            "leg-1".to_string(),
+            crate::callrecord::LegTimelineEventType::Added,
+            None,
+            Some(serde_json::json!({"uri": "sip:13812348000@host"})),
+        );
+        crate::callrecord::database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&record),
+            &cipher,
+        )
+        .await
+        .unwrap();
+
+        let row = CallRecordEntity::find().one(&db).await.unwrap().expect("row");
+        let metadata = row.metadata.as_ref().unwrap();
+        let user_data = metadata.get("user_data").unwrap();
+        let trace = metadata.get("trace").unwrap();
+        let timeline_text = serde_json::to_string(row.leg_timeline.as_ref().unwrap()).unwrap();
+        assert!(
+            user_data.is_object(),
+            "degrade must keep the JSON object, not an envelope string: policy={policy}"
+        );
+        assert!(
+            trace.is_array(),
+            "degrade must keep the JSON array, not an envelope string: policy={policy}"
+        );
+        if expects_original {
+            assert_eq!(
+                user_data["kz_ani"], number,
+                "plaintext policy keeps the original value"
+            );
+            assert_eq!(trace[0]["detail"]["callee"], number);
+            assert!(timeline_text.contains(number));
+        } else {
+            let user_data_text = serde_json::to_string(user_data).unwrap();
+            let trace_text = serde_json::to_string(trace).unwrap();
+            assert!(
+                !user_data_text.contains(number),
+                "mask policy must not store the original number: {user_data_text}"
+            );
+            assert!(
+                !trace_text.contains(number),
+                "mask policy must not store the trace number: {trace_text}"
+            );
+            assert!(
+                !timeline_text.contains(number),
+                "timeline leaves masked: {timeline_text}"
+            );
+            assert!(
+                user_data["ring_ts"] == 1730000000i64,
+                "numeric leaves untouched: {user_data}"
+            );
+            assert!(
+                trace[0]["kind"] == "Answer" && trace[0]["detail"].is_object(),
+                "trace structure intact under mask: {trace}"
+            );
+            assert!(
+                timeline_text.contains("sip:"),
+                "masked uris keep their scheme: {timeline_text}"
+            );
+        }
+    }
+
+    // fail_closed: the row is refused entirely.
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let cipher = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::FailClosed,
+    );
+    let mut record = make_record();
+    record.call_id = "nested-degrade-closed".into();
+    record.details.metadata = Some(HashMap::from([(
+        "user_data".to_string(),
+        serde_json::json!({"kz_ani": "13812348000"}),
+    )]));
+    assert!(
+        crate::callrecord::database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&record),
+            &cipher,
+        )
+        .await
+        .is_err(),
+        "fail_closed refuses to persist a row with unprotectable nested bags"
+    );
+    assert!(
+        CallRecordEntity::find().one(&db).await.unwrap().is_none(),
+        "no row survives the fail_closed refusal"
+    );
+}
+
+/// Legacy rows written before the envelopes (user_data as a plain object,
+/// leg_timeline as plain JSON — today's at-rest shape under IdentityCipher)
+/// pass through decipher untouched and raw: masking stays on the number
+/// columns only.
+#[tokio::test]
+async fn legacy_nested_bags_stay_objects_and_restore_raw() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let mut record = make_record();
+    record.call_id = "nested-legacy-1".into();
+    record.details.metadata = Some(HashMap::from([
+        (
+            "user_data".to_string(),
+            serde_json::json!({"kz_ani": "13812348000"}),
+        ),
+        (
+            "connected_callee".to_string(),
+            serde_json::json!("13812348000"),
+        ),
+        (
+            "trace".to_string(),
+            serde_json::json!([
+                {"kind": "Answer", "message": "Call answered", "detail": {"callee": "13812348000"}}
+            ]),
+        ),
+    ]));
+    record.leg_timeline.add_event(
+        "leg-1".to_string(),
+        crate::callrecord::LegTimelineEventType::Added,
+        None,
+        Some(serde_json::json!({"uri": "sip:13812348000@host"})),
+    );
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .unwrap();
+
+    // At rest (IdentityCipher): exactly today's shape — objects, no
+    // envelopes.
+    let row = CallRecordEntity::find().one(&db).await.unwrap().expect("row");
+    let stored_metadata = row.metadata.as_ref().unwrap();
+    assert!(
+        stored_metadata.get("user_data").unwrap().is_object()
+    );
+    assert!(
+        stored_metadata.get("connected_callee").unwrap().is_string(),
+        "connected_callee passthrough keeps its raw string"
+    );
+    assert!(
+        stored_metadata.get("trace").unwrap().is_array(),
+        "trace passthrough keeps the raw array"
+    );
+    assert!(row.leg_timeline.as_ref().unwrap().is_object());
+
+    let cipher = OpaqueCdrCipher::new();
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    crate::callrecord::mask_call_record_models(&mut models, &rustpbx_crypto::masking::DefaultMasker);
+    assert_eq!(
+        cipher.decode_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "legacy plaintext costs no cipher round-trip"
+    );
+    let model = &models[0];
+    let user_data = model.metadata.as_ref().unwrap().get("user_data").unwrap();
+    assert!(
+        user_data.is_object(),
+        "legacy object stays an object: {user_data}"
+    );
+    assert_eq!(user_data["kz_ani"], "13812348000", "user_data stays raw");
+    let connected = model
+        .metadata
+        .as_ref()
+        .unwrap()
+        .get("connected_callee")
+        .unwrap();
+    assert_eq!(
+        connected,
+        &serde_json::json!("13812348000"),
+        "connected_callee stays raw"
+    );
+    let trace = model.metadata.as_ref().unwrap().get("trace").unwrap();
+    assert!(
+        trace.is_array() && trace[0]["detail"]["callee"] == "13812348000",
+        "trace stays a raw array: {trace}"
+    );
+    let timeline = model.leg_timeline.as_ref().unwrap();
+    assert_eq!(
+        timeline["events"][0]["details"]["uri"],
+        "sip:13812348000@host",
+        "timeline restored raw"
+    );
 }
 
 #[tokio::test]
@@ -3290,10 +3690,17 @@ async fn cipher_persist_survives_an_outage_as_plaintext() {
     let mut record = make_record();
     record.call_id = "cipher-outage-1".into();
 
+    // The default policy (`[cipher] on_encode_error = "plaintext"`) is what
+    // the app attaches around the raw cipher: a bare cipher error now
+    // refuses the write (see `fail_closed_policy_refuses_the_cdr_row`).
+    let default_policy = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Plaintext,
+    );
     crate::callrecord::database::persist_call_records_with_cipher(
         &db,
         std::slice::from_ref(&record),
-        &FailingCipher,
+        &default_policy,
     )
     .await
     .unwrap();
@@ -3496,7 +3903,7 @@ async fn enabled_cipher_end_to_end_normal_flow() {
 }
 
 #[tokio::test]
-async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() {
+async fn test_save_failure_routes_batch_to_overflow_and_completed_hooks_still_run() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3550,6 +3957,7 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
             enriched: enriched.clone(),
             completed: completed.clone(),
         })],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
     };
 
     let mut r1 = make_record();
@@ -3585,8 +3993,8 @@ async fn test_save_failure_routes_batch_to_overflow_and_skips_completed_hooks() 
     assert_eq!(enriched.load(Ordering::SeqCst), 2);
     assert_eq!(
         completed.load(Ordering::SeqCst),
-        0,
-        "on_record_completed must not run for records that failed to save"
+        2,
+        "completed hooks still run for save-failed records: the recording chain must stay intact; their row write-backs are gated off by DatabaseSaveFailed"
     );
 
     let captured = overflow.0.lock().unwrap();
@@ -3669,4 +4077,694 @@ async fn test_manager_shutdown_exits_immediately_when_external_senders_dropped()
         started.elapsed() < Duration::from_millis(250),
         "shutdown drain should exit immediately instead of waiting 5s"
     );
+}
+
+/// `[cipher] on_encode_error = "mask"`: an encryption outage or an over-wide
+/// ciphertext stores the display-masked value — the CDR row survives and
+/// the original number never reaches the database.
+#[tokio::test]
+async fn mask_policy_never_stores_the_original_number() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+
+    let outage = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let mut record = make_record();
+    record.call_id = "policy-mask-outage".into();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &outage,
+    )
+    .await
+    .unwrap();
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq("policy-mask-outage"))
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("row survives the outage");
+    assert_eq!(row.from_number.as_deref(), Some("123*****90"));
+    assert_eq!(row.to_number.as_deref(), Some("098*****21"));
+    assert_eq!(row.caller_uri.as_deref(), Some("123*****90"));
+
+    let overflow = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(WideCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let mut wide = make_record();
+    wide.call_id = "policy-mask-overflow".into();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&wide),
+        &overflow,
+    )
+    .await
+    .unwrap();
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq("policy-mask-overflow"))
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("row survives the overflow");
+    // VARCHAR(64) could not hold the ciphertext: masked, not plaintext.
+    assert_eq!(row.from_number.as_deref(), Some("123*****90"));
+    // TEXT columns hold the envelope.
+    assert!(row.caller_uri.as_deref().unwrap().starts_with("e1.cdr."));
+
+    // No stored column carries the original number.
+    assert!(row.to_number.as_deref().is_none_or(|v| !v.contains("0987654321")));
+}
+
+/// `[cipher] on_encode_error = "fail_closed"`: an encryption outage or an
+/// over-wide ciphertext refuses the write; nothing is stored.
+#[tokio::test]
+async fn fail_closed_policy_refuses_the_cdr_row() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+
+    let outage = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::FailClosed,
+    );
+    let mut record = make_record();
+    record.call_id = "policy-fail-outage".into();
+    assert!(
+        crate::callrecord::database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&record),
+            &outage,
+        )
+        .await
+        .is_err()
+    );
+
+    let overflow = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(WideCipher),
+        rustpbx_crypto::OnEncodeError::FailClosed,
+    );
+    let mut wide = make_record();
+    wide.call_id = "policy-fail-overflow".into();
+    assert!(
+        crate::callrecord::database::persist_call_records_with_cipher(
+            &db,
+            std::slice::from_ref(&wide),
+            &overflow,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(count_rows(&db, "rustpbx_call_records").await, 0);
+}
+
+/// The CDR JSON file follows the same write policy as the row.
+#[tokio::test]
+async fn cdr_file_follows_the_write_policy() {
+    let record = make_record();
+
+    let fail = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::FailClosed,
+    );
+    assert!(crate::callrecord::format_call_record_ciphered(&record, &fail)
+        .await
+        .is_err());
+
+    let mask = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let content = crate::callrecord::format_call_record_ciphered(&record, &mask)
+        .await
+        .unwrap();
+    assert!(content.contains("123*****90"), "{content}");
+    assert!(!content.contains("+1234567890"), "original number leaked: {content}");
+}
+
+/// A CDR that carries a metadata bag — the shape production writes on
+/// every call (agent_id, hangup_by, ...).
+fn make_record_with_metadata() -> CallRecord {
+    let mut record = make_record();
+    record.details.metadata = Some(HashMap::from([
+        ("agent_id".to_string(), serde_json::json!("agent-1001")),
+        ("callback".to_string(), serde_json::json!("13812348000")),
+    ]));
+    record
+}
+
+/// Disabled posture (no `[cipher.http]`): the CDR file writer must leave
+/// the document exactly as the legacy writer does. The metadata bag used
+/// to be stringified with nothing to encrypt, and the file then no longer
+/// parsed as a `CallRecord` (review 2026-12-14 #4).
+#[tokio::test]
+async fn disabled_cipher_keeps_the_cdr_file_metadata_an_object() {
+    let record = make_record_with_metadata();
+    let content = crate::callrecord::format_call_record_ciphered(
+        &record,
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        content,
+        crate::callrecord::format_call_record(&record).unwrap()
+    );
+    let parsed = crate::callrecord::parse_call_record_ciphered(
+        &content,
+        &rustpbx_crypto::IdentityCipher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parsed.details.metadata, record.details.metadata);
+}
+
+/// Degraded writes (`on_encode_error` plaintext / mask during a cipher
+/// outage) must leave a file that still parses as a `CallRecord`: the
+/// metadata bag stays an object, and the mask policy also masks the
+/// number-shaped strings inside it (review 2026-12-14 #4).
+#[tokio::test]
+async fn degraded_cdr_file_keeps_metadata_parseable() {
+    let record = make_record_with_metadata();
+
+    let plaintext = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Plaintext,
+    );
+    let content = crate::callrecord::format_call_record_ciphered(&record, &plaintext)
+        .await
+        .unwrap();
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, &plaintext)
+        .await
+        .unwrap();
+    assert_eq!(parsed.details.metadata, record.details.metadata);
+    assert_eq!(parsed.caller, record.caller);
+
+    let mask = rustpbx_crypto::WritePolicyCipher::new(
+        Arc::new(FailingCipher),
+        rustpbx_crypto::OnEncodeError::Mask,
+    );
+    let content = crate::callrecord::format_call_record_ciphered(&record, &mask)
+        .await
+        .unwrap();
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, &mask)
+        .await
+        .unwrap();
+    let metadata = parsed.details.metadata.expect("metadata stays an object");
+    assert_eq!(
+        metadata.get("agent_id"),
+        Some(&serde_json::json!("agent-1001"))
+    );
+    assert_eq!(
+        metadata.get("callback"),
+        Some(&serde_json::json!("138****8000"))
+    );
+    assert!(
+        !content.contains("13812348000"),
+        "original number leaked into the file: {content}"
+    );
+}
+
+/// Contract-violating cipher: every batch comes back one item short.
+struct ShortCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for ShortCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .take(values.len().saturating_sub(1))
+            .map(|v| format!("e1.cdr.{v}"))
+            .collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values
+            .iter()
+            .take(values.len().saturating_sub(1))
+            .map(|v| v.strip_prefix("e1.cdr.").unwrap_or(v).to_string())
+            .collect())
+    }
+}
+
+/// `values[i]` maps to `results[i]` is a contract. A short batch is refused
+/// on every CDR path instead of storing the unencoded tail or blanking a
+/// column (review 2026-12-14 #10).
+#[tokio::test]
+async fn short_cipher_batches_are_refused_on_the_cdr_paths() {
+    let record = make_record();
+    // File encode: the tail used to stay plaintext in the file.
+    assert!(
+        crate::callrecord::format_call_record_ciphered(&record, &ShortCipher)
+            .await
+            .is_err()
+    );
+    // File decode: the tail used to stay enveloped while the call succeeded.
+    let enveloped = crate::callrecord::format_call_record_ciphered(&record, &RoundTripCipher)
+        .await
+        .unwrap();
+    assert!(
+        crate::callrecord::parse_call_record_ciphered(&enveloped, &ShortCipher)
+            .await
+            .is_err()
+    );
+
+    // Row view: the last column used to be blanked by a short batch.
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    crate::callrecord::database::persist_call_records_with_cipher(
+        &db,
+        std::slice::from_ref(&record),
+        &RoundTripCipher,
+    )
+    .await
+    .unwrap();
+    let mut rows = CallRecordEntity::find().all(&db).await.unwrap();
+    let stored = rows[0].clone();
+    crate::callrecord::decipher_call_record_models(&mut rows, &ShortCipher).await;
+    assert_eq!(rows[0], stored, "rows are returned exactly as stored");
+}
+
+
+/// Review contract-2 (final-review list 三.2): the row-locked Rust composition
+/// must hold on real MySQL — concurrent persist + fragment registration +
+/// trace append must not lose fragments, must keep the nested envelopes
+/// intact, and must not deadlock. Gated on `RUSTPBX_CDR_TEST_MYSQL_URL`
+/// (e.g. `mysql://root:***@127.0.0.1:13306/rustpbx_cipher_it`); skipped
+/// silently otherwise.
+#[tokio::test]
+async fn mysql_composes_concurrent_postcall_metadata_updates() {
+    let Ok(url) = std::env::var("RUSTPBX_CDR_TEST_MYSQL_URL") else {
+        eprintln!("skipped: RUSTPBX_CDR_TEST_MYSQL_URL not set");
+        return;
+    };
+    let db = rustpbx_models::create_db(&url, None).await.unwrap();
+    use sea_orm_migration::MigratorTrait;
+    crate::models::migration::Migrator::up(&db, None).await.unwrap();
+
+    let cipher = OpaqueCdrCipher::new();
+    let mut record = make_record();
+    record.call_id = "mysql-compose-1".into();
+    record.details.metadata = Some(HashMap::from([
+        (
+            "user_data".to_string(),
+            serde_json::json!({"kz_ani": "13812348000", "kz_GVPID": "s_1"}),
+        ),
+        (
+            "trace".to_string(),
+            serde_json::json!([
+                {"kind": "Answer", "message": "Call answered", "detail": {"callee": "13812348000"}}
+            ]),
+        ),
+    ]));
+
+    let persist_db = db.clone();
+    let persist_cipher = cipher.clone();
+    let persist = {
+        let record = record.clone();
+        async move {
+            crate::callrecord::database::persist_call_records_with_cipher(
+                &persist_db,
+                std::slice::from_ref(&record),
+                persist_cipher.as_ref(),
+            )
+            .await
+        }
+    };
+    let frag_db = db.clone();
+    let fragment = async {
+        rustpbx_models::call_record::update_sipflow_fragment(
+            &frag_db,
+            "mysql-compose-1",
+            "node-b",
+            "https://example.invalid/node-b.jsonl",
+        )
+        .await
+    };
+    let trace_db = db.clone();
+    let trace_append = crate::callrecord::database::append_call_trace(
+        &trace_db,
+        "mysql-compose-1",
+        vec![serde_json::json!({"kind": "Recording", "message": "late upload", "detail": {"callee": "13812348000"}})],
+        Some(cipher.as_ref()),
+    );
+    let (persist, fragment, trace_append) = tokio::join!(persist, fragment, trace_append);
+    persist.unwrap();
+    fragment.unwrap();
+    trace_append.unwrap();
+
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq("mysql-compose-1"))
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("row");
+    let metadata = row.metadata.as_ref().unwrap();
+    // Fragments survive the concurrent composition.
+    assert_eq!(
+        metadata["sipflow_fragments"]["node-b"],
+        "https://example.invalid/node-b.jsonl"
+    );
+    // The nested bags stay envelopes with no plaintext.
+    let user_data = metadata["user_data"].as_str().expect("user_data envelope");
+    assert!(user_data.starts_with("e1.cdr.") && !user_data.contains("13812348000"));
+    let trace = metadata["trace"].as_str().expect("trace envelope");
+    assert!(trace.starts_with("e1.cdr.") && !trace.contains("13812348000"));
+
+    // Read path restores everything on one page.
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    let model = &models[0];
+    let restored_user_data = model.metadata.as_ref().unwrap().get("user_data").unwrap();
+    assert_eq!(restored_user_data["kz_ani"], "13812348000");
+    let restored_trace = model.metadata.as_ref().unwrap().get("trace").unwrap();
+    assert!(restored_trace.as_array().unwrap().len() >= 2);
+}
+
+// ── Trace append × cipher cross shapes (case 096, 2026-12-17) ───────────
+//
+// The saver seals the whole `metadata.trace` array as one envelope; the
+// recording upload hook appends to that row afterwards and may run without
+// the cipher or against a decode it cannot open. The history must survive
+// every cross shape: a cipherless caller degrades to a no-op, an
+// undecodable trace is never rebuilt over, and the happy path appends and
+// re-seals.
+
+/// Decode returns the stored text verbatim while encode still seals: the
+/// row's trace cannot be opened, which must not turn into a rebuild from
+/// an empty array.
+struct GarbageDecodeCipher;
+
+#[async_trait::async_trait]
+impl rustpbx_crypto::FieldCipher for GarbageDecodeCipher {
+    fn is_encoded(&self, value: &str) -> bool {
+        value.starts_with("e1.cdr.")
+    }
+
+    async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| format!("e1.cdr.{v}")).collect())
+    }
+
+    async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+        Ok(values.iter().map(|v| v.to_string()).collect())
+    }
+}
+
+/// Persist a row whose trace the saver has sealed, and return the sealed
+/// string exactly as stored.
+async fn sealed_trace_row(db: &DatabaseConnection, call_id: &str) -> String {
+    let mut record = make_record();
+    record.call_id = call_id.to_string();
+    record.details.metadata = Some(HashMap::from([(
+        "trace".to_string(),
+        serde_json::json!([
+            {"kind": "dialplan", "ts": 0},
+            {"kind": "answer", "ts": 15},
+            {"kind": "end", "ts": 27000},
+        ]),
+    )]));
+    crate::callrecord::database::persist_call_records_with_cipher(
+        db,
+        std::slice::from_ref(&record),
+        OpaqueCdrCipher::new().as_ref(),
+    )
+    .await
+    .unwrap();
+    let row = CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(call_id))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("row persisted");
+    row.metadata.expect("metadata present")["trace"]
+        .as_str()
+        .expect("trace sealed as one envelope string")
+        .to_string()
+}
+
+async fn stored_trace_value(db: &DatabaseConnection, call_id: &str) -> serde_json::Value {
+    CallRecordEntity::find()
+        .filter(crate::models::call_record::Column::CallId.eq(call_id))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("row persisted")
+        .metadata
+        .expect("metadata present")["trace"]
+        .clone()
+}
+
+/// Case 096: the recording upload hook ran without the field cipher while
+/// the saver had sealed the trace — the append treated the envelope string
+/// as "no trace yet" and wrote a fresh one-event array over 19 events.
+/// A cipherless caller must degrade to a no-op, never clobber.
+#[tokio::test]
+async fn append_call_trace_without_a_cipher_keeps_a_sealed_trace() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let call_id = "trace-append-nocipher";
+    let sealed = sealed_trace_row(&db, call_id).await;
+
+    crate::callrecord::database::append_call_trace(
+        &db,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay a sealed string, not a plain array")
+        .to_string();
+    assert_eq!(
+        stored, sealed,
+        "a cipherless append must not clobber the sealed history"
+    );
+}
+
+/// An envelope the cipher cannot open (decode passes the envelope through,
+/// the parsed restore fails) must not become an empty-array rebuild either.
+#[tokio::test]
+async fn append_call_trace_undecodable_trace_keeps_the_row_untouched() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let call_id = "trace-append-undecodable";
+    let sealed = sealed_trace_row(&db, call_id).await;
+
+    crate::callrecord::database::append_call_trace(
+        &db,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        Some(&GarbageDecodeCipher),
+    )
+    .await
+    .unwrap();
+
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay a sealed string")
+        .to_string();
+    assert_eq!(
+        stored, sealed,
+        "an undecodable trace must not be rebuilt from an empty array"
+    );
+}
+
+/// Happy path sentinel: with the cipher the append decodes, extends and
+/// re-seals; one read restores the full history including the new event.
+#[tokio::test]
+async fn append_call_trace_with_a_cipher_appends_and_reseals() {
+    let db = in_memory_db().await;
+    create_call_record_table(&db, "rustpbx_call_records")
+        .await
+        .unwrap();
+    let call_id = "trace-append-reseal";
+    let sealed_before = sealed_trace_row(&db, call_id).await;
+    let cipher = OpaqueCdrCipher::new();
+
+    crate::callrecord::database::append_call_trace(
+        &db,
+        call_id,
+        vec![serde_json::json!({"kind": "recording", "ts": 27645})],
+        Some(cipher.as_ref()),
+    )
+    .await
+    .unwrap();
+
+    let trace = stored_trace_value(&db, call_id).await;
+    let stored = trace
+        .as_str()
+        .expect("trace must stay sealed after the append")
+        .to_string();
+    assert_ne!(
+        stored, sealed_before,
+        "the recording event must be appended into the envelope"
+    );
+    let mut models = CallRecordEntity::find().all(&db).await.unwrap();
+    crate::callrecord::decipher_call_record_models(&mut models, cipher.as_ref()).await;
+    let restored = models[0]
+        .metadata
+        .as_ref()
+        .unwrap()
+        .get("trace")
+        .unwrap()
+        .as_array()
+        .expect("trace restored as the raw array");
+    assert_eq!(restored.len(), 4, "history plus the recording event");
+    assert_eq!(restored[0]["kind"], "dialplan");
+    assert_eq!(restored[3]["kind"], "recording");
+}
+
+/// Review 2026-12-17 P1-3: the file CDR must seal `legTimeline` the way the
+/// database row seals the column — its events carry raw SIP URIs — and the
+/// authorized read must restore the event structure.
+#[tokio::test]
+async fn cdr_json_file_seals_leg_timeline_and_restores_it() {
+    let mut record = make_record();
+    record.call_id = "cipher-file-legtl".into();
+    record.leg_timeline.add_event(
+        "leg-1".to_string(),
+        crate::callrecord::LegTimelineEventType::Added,
+        None,
+        Some(serde_json::json!({"uri": "sip:13812340000@host"})),
+    );
+
+    // Opaque envelopes only: a `e1.cdr.<plaintext>` fake would self-match
+    // the leak assertion (the 2026-12-15 self-review list).
+    let cipher = OpaqueCdrCipher::new();
+    let content = crate::callrecord::format_call_record_ciphered(&record, cipher.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        !content.contains("sip:13812340000"),
+        "legTimeline leaked plaintext into the file"
+    );
+    assert!(
+        content.contains("\"legTimeline\":\"e1.cdr."),
+        "the timeline must travel as one envelope blob"
+    );
+
+    let parsed = crate::callrecord::parse_call_record_ciphered(&content, cipher.as_ref())
+        .await
+        .unwrap();
+    let event = parsed
+        .leg_timeline
+        .events
+        .iter()
+        .find(|event| {
+            event
+                .details
+                .as_ref()
+                .is_some_and(|details| details.get("uri").is_some())
+        })
+        .expect("the timeline event must be restored");
+    assert_eq!(event.details.as_ref().unwrap()["uri"], "sip:13812340000@host");
+    assert_eq!(event.leg_id, "leg-1");
+
+    // Legacy plaintext files parse unchanged through the same entry point.
+    let plain = crate::callrecord::format_call_record(&record).unwrap();
+    let parsed_plain = crate::callrecord::parse_call_record_ciphered(&plain, &RoundTripCipher)
+        .await
+        .unwrap();
+    assert_eq!(parsed_plain.leg_timeline.events.len(), 1);
+}
+
+
+
+/// The serve loop must publish its queue/processing state so the post-drain
+/// artifact flush can tell "settled" from "mid-upload": a slow saver shows
+/// up as `batch_active=true`, and after the last batch the state returns to
+/// `pending == 0 && !batch_active` (the window `flush_artifacts` waits on).
+#[tokio::test]
+async fn test_serve_publishes_flush_state() {
+    struct SlowSaver;
+    #[async_trait::async_trait]
+    impl CallRecordSaver for SlowSaver {
+        async fn save(&self, _records: &[CallRecord]) -> Result<Vec<String>> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(vec![String::new()])
+        }
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let manager = CallRecordManager {
+        batch_size: 4,
+        sender: sender.clone(),
+        overflow: None,
+        stats: Arc::new(CallRecordStats::new()),
+        channel_capacity: 8,
+        track_queue_latency: false,
+        cancel_token: CancellationToken::new(),
+        receiver,
+        saver: Box::new(SlowSaver),
+        hooks: vec![],
+        flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
+    };
+    let flush_rx = manager.flush_state();
+    let serve_handle = tokio::spawn(manager.serve());
+
+    sender.send(make_record()).await.unwrap();
+    drop(sender);
+
+    // While the (slow) batch is in flight the state must read busy.
+    let mut saw_batch_active = false;
+    for _ in 0..50 {
+        if flush_rx.borrow().batch_active {
+            saw_batch_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_batch_active,
+        "slow batch must publish batch_active=true"
+    );
+
+    // After the batch completes the state must settle to idle
+    // (`pending == 0 && !batch_active` — the window flush_artifacts waits on).
+    let mut settled = false;
+    for _ in 0..50 {
+        let s = *flush_rx.borrow();
+        if s.pending == 0 && !s.batch_active {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(settled, "after the last batch the state must settle idle");
+
+    // Terminal publish: once serve() exits (receiver closed), the final
+    // state must be idle AND the sender dropped — a flush observer that
+    // samples after exit settles instead of waiting on a frozen snapshot.
+    let _ = serve_handle.await;
+    let s = *flush_rx.borrow();
+    assert!(
+        s.pending == 0 && !s.batch_active,
+        "terminal state must be idle: {s:?}"
+    );
+    assert!(
+        flush_rx.has_changed().is_err(),
+        "serve exit must drop the flush sender"
+    );
+
+
 }

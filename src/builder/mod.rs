@@ -22,58 +22,14 @@ use std::sync::atomic::Ordering;
 use tokio::time::{Duration, sleep};
 use tracing::{debug, info};
 use tracing_subscriber::{
-    EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
+    fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
-
-/// Signal-triggered graceful shutdown: enter drain mode (new calls and
-/// registrations rejected with 503, OPTIONS/health report 500 — the
-/// in-front load balancer stops routing here within one probe), wait
-/// for active calls to finish, then cancel the runtime token.
-///
-/// Same behaviour as AMI `POST /shutdown`: `docker stop` /
-/// `systemctl stop` and the HTTP endpoint are interchangeable. The
-/// drain timeout comes from `[graceful_shutdown].drain_timeout_secs`
-/// (default 3600s, 0 = wait forever).
-
-pub async fn drain_and_stop(state: &crate::app::AppState) {
-    let first = crate::shutdown::initiate();
-    let timeout = state.config().graceful_shutdown_timeout();
-    let sip = state.sip_server();
-    if first {
-        let active_calls = sip.inner.active_call_registry.count();
-        info!(
-            ?timeout,
-            active_calls,
-            "draining: rejecting new calls/registrations, waiting for active calls to end"
-        );
-    } else {
-        // Already draining (AMI /shutdown raced the signal): join the
-        // same wait instead of cancelling now — an immediate cancel
-        // would cut active calls the drain is protecting. Cancelling
-        // the token afterwards is idempotent.
-        info!("already draining; joining the drain wait");
-    }
-    let outcome = crate::shutdown::wait_until_drained(
-        || {
-            sip.inner.active_call_registry.count() == 0
-                && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
-                    matches!(
-                        sip.inner.dialog_layer.get_dialog_with(id),
-                        Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-                    )
-                })
-        },
-        timeout,
-    )
-    .await;
-    crate::shutdown::log_drain_outcome(outcome);
-    state.token().cancel();
-}
 
 /// Full process entry for downstream app binaries: installs the crypto and
 /// database drivers, parses the CLI, and runs the server with the given
 /// extra addons. A downstream `main` reduces to constructing the addon list.
 pub fn main_with_addons(extra_addons: Vec<Arc<dyn Addon>>) -> Result<()> {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
@@ -164,8 +120,6 @@ impl AppBuilder {
             rt.block_on(dump_ddl(&url, &extra_addons))?;
             return Ok(());
         }
-
-        crate::utils::init_instance_identity(&config);
 
         println!("Start at {}", Utc::now());
         println!("{}", version::get_version_info());
@@ -297,39 +251,17 @@ impl AppBuilder {
                 return Ok(());
             }
 
-            let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                let mut env_filter = if let Some(level) = config.log_level.as_deref() {
-                    EnvFilter::new(level)
-                } else {
-                    EnvFilter::new("info")
-                };
-
-                // Suppress noisy third-party crates to warn level by default when
-                // the user did not provide an explicit RUST_LOG override. rustrtc is
-                // pinned to info (not warn) so its media milestone INFO logs — first
-                // inbound RTP/RTCP, both-directions confirmed — still surface while
-                // its per-connection DEBUG lifecycle noise is silenced. Targets the
-                // user already named in `log_level` are left untouched: a later
-                // directive would override the user's explicit per-target level.
-                let configured = config.log_level.as_deref().unwrap_or_default();
-                let mut noisy = vec!["hyper_util", "rustls", "sqlx", "rsipstack", "reqwest"];
-                noisy.retain(|t| !configured.contains(t));
-                for target in &noisy {
-                    if let Ok(d) = format!("{}=warn", target).parse() {
-                        env_filter = env_filter.add_directive(d);
-                    }
-                }
-                if !configured.contains("rustrtc") && let Ok(d) = "rustrtc=info".parse() {
-                    env_filter = env_filter.add_directive(d);
-                }
-
-                env_filter
-            });
-
+            // One builder for the start-up filter and for every later change
+            // (console, reload, temporary diagnostic level): `RUST_LOG` when it
+            // is set and valid, else `log_level` from the configuration, else
+            // "info" — and, for a configured level, the default suppression of
+            // noisy third-party crates the directives did not name.
+            let (startup_level, env_filter) = log_reload::startup_filter(config.log_level.as_deref());
             // Wrap EnvFilter in a reloadable layer so the log level can be changed
             // at runtime without restarting the service.
             let (filter_layer, filter_handle) = log_reload::ReloadableFilterLayer::new(env_filter);
             log_reload::set_log_filter_handle(filter_handle);
+            log_reload::init_level_state(startup_level, config.log_level.as_deref());
 
             let tokio_console_enabled = cli.tokio_console.is_some();
             let mut console_layer = None;
@@ -441,9 +373,11 @@ impl AppBuilder {
             let mut retry_count = 0;
             let max_retries = 10;
             let retry_interval = Duration::from_secs(5);
+            let mut first_boot = true;
+            let mut active_cipher_section: Option<rustpbx_crypto::http::CipherHttpConfig> = None;
 
             loop {
-                let config = if let Some(cfg) = cached_config.take() {
+                let mut config = if let Some(cfg) = cached_config.take() {
                     cfg
                 } else if let Some(ref path) = next_config_path {
                     match Config::load_async(path).await {
@@ -473,6 +407,42 @@ impl AppBuilder {
                 } else {
                     Config::default()
                 };
+
+                // Cipher reload policy: every boot (including a reload boot)
+                // rebuilds the app with a fresh cipher runtime. Enabling or
+                // retargeting `[cipher.http]` is adopted; disabling an active
+                // cipher via reload is refused because switching to
+                // IdentityCipher would orphan stored envelopes (restart to
+                // disable).
+                let new_cipher_section = config.cipher.as_ref().and_then(|c| c.http.clone());
+                if rustpbx_crypto::reload::reload_decision(
+                    active_cipher_section.as_ref(),
+                    new_cipher_section.as_ref(),
+                ) == rustpbx_crypto::reload::ReloadDecision::Retain
+                {
+                    tracing::error!(
+                        "[cipher.http] cannot be disabled via reload; \
+                         keeping the previous cipher (restart required to disable)"
+                    );
+                    config.cipher = crate::config::CipherConfig::retaining_active_http(
+                        active_cipher_section.as_ref(),
+                        config.cipher.take(),
+                    );
+                } else {
+                    active_cipher_section = new_cipher_section;
+                }
+
+                if !first_boot {
+                    crate::handler::middleware::clientaddr::set_trust_forwarded_headers(
+                        config.trust_forward_headers,
+                    );
+                    if let Err(err) =
+                        log_reload::sync_configured_log_level(config.log_level.as_deref())
+                    {
+                        tracing::warn!(error = %err, "Failed to sync log_level on app reload");
+                    }
+                }
+                first_boot = false;
 
                 let mut state_builder = AppStateBuilder::new()
                     .with_config(config.clone())
@@ -577,7 +547,7 @@ impl AppBuilder {
                         crate::shutdown::initiate();
                         info!(
                             "booting in drain mode ([graceful_shutdown].enabled_at_startup = true): \
-                             new calls/registrations rejected until restart"
+                             WS upgrades refused, OPTIONS report 500 until restart"
                         );
                     }
 
@@ -622,7 +592,10 @@ impl AppBuilder {
                                 // practice by docker's SIGKILL).
                                 let drainer = {
                                     let state = state.clone();
-                                    tokio::spawn(async move { drain_and_stop(&state).await })
+                                    tokio::spawn(async move {
+                                        let timeout = state.config().graceful_shutdown_timeout();
+                                        crate::shutdown::drain_and_stop(&state, timeout).await;
+                                    })
                                 };
                                 let _ = (&mut app_future).await;
                                 let _ = drainer.await;
@@ -654,7 +627,11 @@ impl AppBuilder {
                                     info!("received SIGTERM, initiating graceful drain");
                                     let drainer = {
                                         let state = state.clone();
-                                        tokio::spawn(async move { drain_and_stop(&state).await })
+                                        tokio::spawn(async move {
+                                            let timeout =
+                                                state.config().graceful_shutdown_timeout();
+                                            crate::shutdown::drain_and_stop(&state, timeout).await;
+                                        })
                                     };
                                     let _ = (&mut app_future).await;
                                     let _ = drainer.await;
@@ -677,7 +654,10 @@ impl AppBuilder {
                                 info!("received CTRL+C, initiating graceful drain");
                                 let drainer = {
                                     let state = state.clone();
-                                    tokio::spawn(async move { drain_and_stop(&state).await })
+                                    tokio::spawn(async move {
+                                        let timeout = state.config().graceful_shutdown_timeout();
+                                        crate::shutdown::drain_and_stop(&state, timeout).await;
+                                    })
                                 };
                                 let _ = (&mut app_future).await;
                                 let _ = drainer.await;

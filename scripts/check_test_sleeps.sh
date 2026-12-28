@@ -27,6 +27,7 @@ TEST_SLEEP_BASELINE=(
   "src/addons/cc/tests/helpers/e2e_test_server.rs"
   "src/addons/cc/tests/helpers/test_ua.rs"
   "tests/ivr_e2e/test_inband_dtmf_e2e.rs"
+  "tests/ivr_e2e/test_ivr_bridge_is_not_a_transfer_e2e.rs"
   "tests/proxy_flow/test_amd_e2e.rs"
   "src/call/app/ivr_test.rs"
   "src/call/app/queue_test.rs"
@@ -34,6 +35,8 @@ TEST_SLEEP_BASELINE=(
   "src/proxy/tests/cdr_capture.rs"
   "src/proxy/tests/e2e_test_server.rs"
   "src/proxy/tests/test_auth.rs"
+  "src/proxy/tests/test_drain_eviction.rs"
+  "tests/proxy_e2e/test_field_cipher_cdr_shapes_e2e.rs"
   "src/proxy/tests/test_presence_subscription_leak.rs"
   "src/proxy/tests/test_proxy.rs"
   "src/proxy/tests/test_sip_session_regressions.rs"
@@ -122,6 +125,13 @@ TEST_SLEEP_BASELINE=(
   # not event waits. Convert to wait_until when the handover harness grows
   # event hooks.
   "tests/rolling_handover.rs"
+  # Absorbed from 0.5.1 (dispatched-leg user_data attribution across nodes):
+  # cluster replication settle pacing in a real two-node flow. Convert to
+  # wait_until when that harness grows event hooks.
+  "tests/proxy_e2e/test_cluster_routing_user_data_e2e.rs"
+  # Absorbed from 0.5.1 (attended pairing confirmed at REFER acceptance):
+  # shared-registry settle pacing in a real two-node flow.
+  "tests/proxy_e2e/test_cluster_attended_pairing_e2e.rs"
 )
 
 violations=0

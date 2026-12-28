@@ -44,7 +44,7 @@ fn hash_reset_token(token: &str) -> String {
 }
 
 /// Constant-time byte slice comparison to avoid timing oracles on HMAC checks.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -59,6 +59,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct RegistrationPolicy {
     pub allowed: bool,
     pub first_user: bool,
+}
+
+/// `rustpbx_users.mfa_secret` column width (MySQL `char(64)`).
+const MFA_SECRET_COLUMN_LEN: usize = 64;
+
+/// Wire form of a stored raw MFA key: `raw:` + standard base64 of the key
+/// bytes. The tag makes the dual-read unambiguous (Base32 text has no `:`).
+fn encode_mfa_raw_wire(raw: &[u8]) -> String {
+    use base64::Engine as _;
+    format!("raw:{}", base64::engine::general_purpose::STANDARD.encode(raw))
+}
+
+/// Key bytes of a stored (already decrypted, if it was encrypted) MFA
+/// secret: the `raw:<base64>` wire form, or legacy plaintext Base32.
+fn mfa_secret_bytes(stored: &str) -> Option<Vec<u8>> {
+    if let Some(b64) = stored.strip_prefix("raw:") {
+        use base64::Engine as _;
+        return base64::engine::general_purpose::STANDARD.decode(b64).ok();
+    }
+    totp_rs::Secret::Encoded(stored.to_string()).to_bytes().ok()
 }
 
 impl ConsoleState {
@@ -401,19 +421,15 @@ impl ConsoleState {
                 ..Default::default()
             };
             let claim_result = config_entry::Entity::insert(claim)
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::columns([
-                        config_entry::Column::Category,
-                        config_entry::Column::EntryName,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
+                .on_conflict_do_nothing_on([
+                    config_entry::Column::Category,
+                    config_entry::Column::EntryName,
+                ])
                 .exec(&tx)
                 .await;
             match claim_result {
-                Ok(_) => is_first_user = true,
-                Err(sea_orm::DbErr::RecordNotInserted) => {
+                Ok(sea_orm::TryInsertResult::Inserted(_)) => is_first_user = true,
+                Ok(sea_orm::TryInsertResult::Conflicted | sea_orm::TryInsertResult::Empty) => {
                     // A stale claim from an earlier installation. Fail safe:
                     // create a regular (unprivileged) account and let the
                     // operator restore admin access via the CLI super-user
@@ -547,11 +563,27 @@ impl ConsoleState {
             return Ok(secret.to_string());
         };
         let cipher = app.core.cipher.credential.as_ref();
-        let enciphered = cipher.encode(secret).await?;
-        if rustpbx_crypto::is_envelope_for(
-            &enciphered,
-            rustpbx_crypto::CipherScope::Credential,
-        ) {
+        // Disabled posture: store the secret as-is (legacy Base32 form).
+        if !cipher.is_enabled() {
+            return Ok(secret.to_string());
+        }
+        // Store the RAW key, not its Base32 text: 20 bytes -> 28 base64
+        // chars on the wire, so the service envelope fits the char(64)
+        // column where the 32-char Base32 form could not (zero-DDL).
+        let raw = totp_rs::Secret::Encoded(secret.to_string())
+            .to_bytes()
+            .map_err(|e| anyhow::anyhow!("invalid MFA secret: {e}"))?;
+        let wire = encode_mfa_raw_wire(&raw);
+        let enciphered = cipher.encode(&wire).await?;
+        if cipher.is_encoded(&enciphered) {
+            if enciphered.chars().count() > MFA_SECRET_COLUMN_LEN {
+                anyhow::bail!(
+                    "encrypted MFA secret is {} chars; the column holds {} \
+                     (the cipher service must use a compact envelope for this field)",
+                    enciphered.chars().count(),
+                    MFA_SECRET_COLUMN_LEN
+                );
+            }
             Ok(enciphered)
         } else {
             Err(anyhow::anyhow!(
@@ -623,11 +655,7 @@ impl ConsoleState {
     }
 
     pub fn mfa_is_locked(&self, user_id: i64) -> bool {
-        let mut attempts = match self.mfa_attempts.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-        if let Some(record) = attempts.get_mut(&user_id)
+        if let Some(mut record) = self.mfa_attempts.get_mut(&user_id)
             && let Some(until) = record.locked_until
         {
             if Instant::now() < until {
@@ -640,11 +668,7 @@ impl ConsoleState {
     }
 
     pub fn mfa_record_failure(&self, user_id: i64) -> bool {
-        let mut attempts = match self.mfa_attempts.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-        let record = attempts.entry(user_id).or_default();
+        let mut record = self.mfa_attempts.entry(user_id).or_default();
         record.failures += 1;
         if record.failures >= crate::console::MFA_MAX_ATTEMPTS {
             record.locked_until =
@@ -656,14 +680,11 @@ impl ConsoleState {
     }
 
     pub fn mfa_clear_failures(&self, user_id: i64) {
-        if let Ok(mut attempts) = self.mfa_attempts.lock() {
-            attempts.remove(&user_id);
-        }
+        self.mfa_attempts.remove(&user_id);
     }
 
     pub fn mfa_lockout_remaining_secs(&self, user_id: i64) -> Option<u64> {
-        let attempts = self.mfa_attempts.lock().ok()?;
-        let record = attempts.get(&user_id)?;
+        let record = self.mfa_attempts.get(&user_id)?;
         let until = record.locked_until?;
         let now = Instant::now();
         if now < until {
@@ -683,12 +704,8 @@ impl ConsoleState {
     pub fn login_is_locked(&self, ip: &str, identifier: &str) -> bool {
         let ip_key = format!("ip:{}", ip);
         let id_key = format!("id:{}", identifier.to_lowercase());
-        let mut attempts = match self.login_attempts.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
         for key in [ip_key, id_key] {
-            if let Some(record) = attempts.get_mut(&key)
+            if let Some(mut record) = self.login_attempts.get_mut(&key)
                 && let Some(until) = record.locked_until
             {
                 if Instant::now() < until {
@@ -706,16 +723,14 @@ impl ConsoleState {
         let ip_key = format!("ip:{}", ip);
         let id_key = format!("id:{}", identifier.to_lowercase());
         let mut triggered = false;
-        if let Ok(mut attempts) = self.login_attempts.lock() {
-            for key in [ip_key, id_key] {
-                let record = attempts.entry(key).or_default();
-                record.failures += 1;
-                if record.failures >= LOGIN_MAX_FAILURES {
-                    record.locked_until =
-                        Some(Instant::now() + Duration::from_secs(LOGIN_LOCKOUT_SECS));
-                    record.failures = 0;
-                    triggered = true;
-                }
+        for key in [ip_key, id_key] {
+            let mut record = self.login_attempts.entry(key).or_default();
+            record.failures += 1;
+            if record.failures >= LOGIN_MAX_FAILURES {
+                record.locked_until =
+                    Some(Instant::now() + Duration::from_secs(LOGIN_LOCKOUT_SECS));
+                record.failures = 0;
+                triggered = true;
             }
         }
         triggered
@@ -724,10 +739,8 @@ impl ConsoleState {
     pub fn login_clear_failures(&self, ip: &str, identifier: &str) {
         let ip_key = format!("ip:{}", ip);
         let id_key = format!("id:{}", identifier.to_lowercase());
-        if let Ok(mut attempts) = self.login_attempts.lock() {
-            attempts.remove(&ip_key);
-            attempts.remove(&id_key);
-        }
+        self.login_attempts.remove(&ip_key);
+        self.login_attempts.remove(&id_key);
     }
 
     pub(super) fn report_mfa_attempt(
@@ -751,16 +764,16 @@ impl ConsoleState {
 
     /// Verify an MFA code for a user
     pub fn verify_mfa_code(user: &UserModel, code: &str) -> bool {
-        use totp_rs::{Algorithm, Secret, TOTP};
+        use totp_rs::{Algorithm, TOTP};
 
         let secret = match &user.mfa_secret {
             Some(s) => s,
             None => return false,
         };
 
-        let secret_bytes = match Secret::Encoded(secret.to_string()).to_bytes() {
-            Ok(s) => s,
-            Err(_) => return false,
+        let secret_bytes = match mfa_secret_bytes(secret) {
+            Some(bytes) => bytes,
+            None => return false,
         };
 
         let totp = match TOTP::new(
@@ -977,4 +990,96 @@ mod tests {
         state.mfa_clear_failures(7);
         assert!(!state.mfa_is_locked(7));
     }
+
+    // ── MFA secret at rest (review BUG-1 / BUG-2) ──────────────────────────
+
+    use crate::console::handlers::call_record::tests::{cipher_app, credential_handles};
+
+    /// A fresh TOTP key: its Base32 text (what enrollment receives) and the
+    /// raw key bytes.
+    fn new_base32_secret() -> (String, Vec<u8>) {
+        let secret = totp_rs::Secret::generate_secret();
+        let raw = secret.to_bytes().unwrap();
+        let base32 = match secret.to_encoded() {
+            totp_rs::Secret::Encoded(text) => text,
+            _ => unreachable!("to_encoded yields the Encoded form"),
+        };
+        (base32, raw)
+    }
+
+    async fn state_with(
+        handles: rustpbx_crypto::CipherHandles,
+    ) -> (Arc<ConsoleState>, tempfile::TempDir) {
+        let (app, dir) = cipher_app(handles).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            crate::config::ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        (state, dir)
+    }
+
+    /// Review BUG-1: enabling MFA with encryption DISABLED but a real
+    /// AppState attached must keep the Base32 secret unchanged.
+    #[tokio::test]
+    async fn identity_cipher_keeps_the_base32_mfa_secret() {
+        let (state, _dir) = state_with(rustpbx_crypto::CipherHandles::identity()).await;
+        let (base32, raw) = new_base32_secret();
+        let stored = state
+            .encipher_mfa_secret_for_storage(&base32)
+            .await
+            .expect("disabled posture must keep the secret");
+        assert_eq!(stored, base32);
+        assert_eq!(mfa_secret_bytes(&stored).as_deref(), Some(raw.as_slice()));
+    }
+
+    /// Review BUG-2: the encrypted form stores the RAW key (not the 32-char
+    /// Base32 text), round-trips to the same key bytes, is checked against
+    /// the column width, and legacy plaintext Base32 still verifies.
+    #[tokio::test]
+    async fn encrypted_mfa_secret_round_trips_the_raw_key_and_reads_legacy() {
+        use crate::console::handlers::call_record::tests::FakeCipher;
+
+        let cipher = FakeCipher::new("e1.cred.");
+        let (state, _dir) = state_with(credential_handles(cipher)).await;
+        let (base32, raw) = new_base32_secret();
+
+        let stored = state
+            .encipher_mfa_secret_for_storage(&base32)
+            .await
+            .expect("encrypted storage");
+        assert!(stored.starts_with("e1.cred.raw:"), "raw-key wire form: {stored}");
+        assert!(stored.chars().count() <= MFA_SECRET_COLUMN_LEN);
+
+        // Column value -> decrypt -> key bytes identical to the Base32 secret.
+        let wire = stored.strip_prefix("e1.cred.").unwrap();
+        assert_eq!(mfa_secret_bytes(wire).as_deref(), Some(raw.as_slice()));
+        // Legacy plaintext Base32 dual-read.
+        assert_eq!(mfa_secret_bytes(&base32).as_deref(), Some(raw.as_slice()));
+        // And the stored wire form is NOT the Base32 text (32 chars): the
+        // raw-key form leaves room for the cipher's envelope overhead.
+        assert!(!wire.contains(&base32));
+    }
+
+    /// An envelope wider than the column is refused at enrollment with a
+    /// clear error instead of failing on the DB write (or overflowing).
+    #[tokio::test]
+    async fn oversized_mfa_envelope_is_refused_at_enrollment() {
+        use crate::console::handlers::call_record::tests::FakeCipher;
+
+        let prefix: &'static str =
+            Box::leak(format!("e1.cred.{}", "x".repeat(80)).into_boxed_str());
+        let cipher = FakeCipher::new(prefix);
+        let (state, _dir) = state_with(credential_handles(cipher)).await;
+        let (base32, _raw) = new_base32_secret();
+        let error = state
+            .encipher_mfa_secret_for_storage(&base32)
+            .await
+            .expect_err("must refuse an envelope that cannot fit the column");
+        assert!(error.to_string().contains("column"), "{error}");
+    }
+
 }

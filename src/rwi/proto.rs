@@ -156,6 +156,46 @@ pub struct CallMeta {
     /// payloads that carry the matching `leg_id`.
     pub leg_sections:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Proxy-internal: the main call awaits the retrieve that belongs to an
+    /// announced client-local merge (see [`MergeResumeMark`]). Never mapped
+    /// into [`EventCallContext`].
+    pub merge_resume_mark: Option<MergeResumeMark>,
+    /// The declared dial intent of a cluster child leg (`agent` / `consult`),
+    /// stamped at registration. With [`Self::session_id`] naming the key the
+    /// leg shares with the logical root, this marks an ADOPTED leg: it lives
+    /// under the root's session id on a node that does not host the root,
+    /// so root-keyed user-data operations belong to the root's home node,
+    /// never to this leg.
+    pub child_leg_role: Option<String>,
+    /// Key of the leg's OWN user-data snapshot: where an adopted leg stores
+    /// the object its dispatch carried. Set when the snapshot is installed;
+    /// the resolution order reads it FIRST, so neither a late-arriving
+    /// replica of the root's object nor any root-keyed write can change what
+    /// this leg reports. Never mapped into [`EventCallContext`].
+    pub dispatch_data_key: Option<String>,
+}
+
+impl CallMeta {
+    /// Whether the meta at `key` belongs to a leg that adopted the root's id
+    /// (a dispatching node that does not split its dial): it lives under the
+    /// root's session id on a foreign node, so root-keyed reads and writes
+    /// here are the AGENT leg's business, not the root's.
+    pub fn is_adopted_root_key(&self, key: &str) -> bool {
+        self.child_leg_role.is_some() && self.session_id.as_deref() == Some(key)
+    }
+}
+
+/// Left on the MAIN call when a device announces a client-local merge BEFORE
+/// resuming its held main leg: that resume's `call_unheld` is the merge's own
+/// retrieve and reports `unhold_reason`. Spent by the first `call_unheld` of
+/// the call; cleared by any `call_held` ahead of a later retrieve and when the
+/// announced room ends; expires on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeResumeMark {
+    /// The consult connection whose merge announced the retrieve.
+    pub consult_session_id: String,
+    /// Monotonic deadline: the announcing device's own resume budget.
+    pub expires_at: tokio::time::Instant,
 }
 
 impl From<CallMeta> for EventCallContext {

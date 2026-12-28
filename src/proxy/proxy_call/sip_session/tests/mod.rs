@@ -146,6 +146,9 @@ async fn attended_consultation_reports_the_initiating_agents_lifecycle() {
     }
 }
 
+mod seat_transfer_tests;
+
+
 #[tokio::test]
 async fn attended_partner_hangs_up_while_the_peer_update_is_pending() {
     use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
@@ -995,7 +998,7 @@ async fn attended_room_with_delayed_partner_binding(peer_leaves: bool) -> Result
         let conference_id = crate::call::runtime::ConferenceId::from(conference_id);
         manager.add_participant(&conference_id, participant.clone()).await.unwrap();
         manager.bind_participant_session(&conference_id, &participant, agent_handle.command_sender()).unwrap();
-        reply.send(Ok(retained)).unwrap();
+        reply.send(Ok((retained, None))).unwrap();
         let binding = commands.recv().await.expect("the committed room must send a binding");
         assert!(matches!(binding, CallCommand::BindTransferPartner { .. }));
         let room = manager.get_conference(&conference_id).await.unwrap();
@@ -1743,6 +1746,7 @@ async fn routed_attempts_keep_call_media_path_and_recording() {
 }
 
 mod child_event_tests;
+mod local_merge_resume_tests;
 mod outbound_failure_tests;
 mod session_id_tests;
 mod transfer_target_dialog_tests;
@@ -1980,6 +1984,7 @@ async fn ivr_exec_route_point_resolves_application_route_and_preserves_identity(
 
     let mut config = crate::config::ProxyConfig::default();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "routed-ivr".to_string(),
         priority: 2000,
         match_conditions: MatchConditions {
@@ -2077,6 +2082,7 @@ async fn ivr_exec_does_not_trust_inherited_route_dispatch_header() {
 
     let mut config = crate::config::ProxyConfig::default();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route-without-dispatch-header".to_string(),
         priority: 2000,
         match_conditions: MatchConditions {
@@ -5914,6 +5920,7 @@ async fn test_blind_transfer_bare_number_routes_to_queue() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -6051,6 +6058,7 @@ async fn test_customer_blind_transfer_route_to_queue() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -7091,6 +7099,7 @@ async fn test_customer_blind_transfer_dynamic_agent_leg_resolves_customer() {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -7271,6 +7280,7 @@ async fn assert_customer_blind_transfer_route(
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ivr-entry".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -8088,7 +8098,7 @@ a=rtcp:42001\r\n";
         &crate::media::negotiate::MediaNegotiator::extract_video_codecs(reinvite),
         &crate::config::default_video_codecs(),
     );
-    let draft = SipSession::prepare_local_answer(leg.pc(), reinvite, Some(&video_caps))
+    let draft = SipSession::prepare_local_answer(&leg, reinvite, Some(&video_caps))
         .await
         .expect("prepare video re-INVITE answer");
     let answer = leg.commit_local_answer(&draft, rustrtc::SdpType::Answer).await.unwrap();
@@ -9584,7 +9594,7 @@ async fn builtin_app_factory_creates_ivr_from_db_store() {
     .unwrap();
 
     // Write a valid IVR entry into the DB store
-    let store = crate::config_store::GeneratedConfigStore::Database { db: db.clone(), cipher: None };
+    let store = crate::config_store::GeneratedConfigStore::Database { db: db.clone(), cipher: None, value_markers: Vec::new() };
     let ivr_toml = r#"
 [ivr]
 name = "test-ivr"
@@ -10195,6 +10205,7 @@ fn test_forward_route_config() -> crate::config::ProxyConfig {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "outbound-gw".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -10228,15 +10239,16 @@ fn test_application_route_config() -> crate::config::ProxyConfig {
 
     let mut config = ProxyConfig::default();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "alfred-route-point".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
             request_uri_user: Some("39230".to_string()),
-            headers: HashMap::from([("header.X-Carried".to_string(), "original".to_string())]),
+            headers: HashMap::from([("header.Vendor-Carried".to_string(), "original".to_string())]),
             ..Default::default()
         },
         rewrite: Some(RewriteRules {
-            headers: HashMap::from([("header.X-Business-Type".to_string(), "34".to_string())]),
+            headers: HashMap::from([("header.Vendor-Business-Type".to_string(), "34".to_string())]),
             ..Default::default()
         }),
         action: RouteAction {
@@ -10266,7 +10278,7 @@ async fn route_leg_resolves_application_with_carried_and_rewritten_headers() {
         .unwrap();
     let contact = caller.clone();
     let carry_headers = vec![rsipstack::sip::Header::Other(
-        "X-Carried".to_string(),
+        "Vendor-Carried".to_string(),
         "original".to_string(),
     )];
 
@@ -10299,7 +10311,7 @@ async fn route_leg_resolves_application_with_carried_and_rewritten_headers() {
             assert!(auto_answer);
             assert!(option.headers.as_ref().is_some_and(|headers| {
                 headers.iter().any(|header| {
-                    header.name().eq_ignore_ascii_case("X-Business-Type") && header.value() == "34"
+                    header.name().eq_ignore_ascii_case("Vendor-Business-Type") && header.value() == "34"
                 })
             }));
         }
@@ -13391,6 +13403,7 @@ async fn rwi_manual_parallel_retry_and_leg_cleanup_body() {
             .create_session(crate::rwi::RwiIdentity {
                 token: "test".into(),
                 scopes: vec!["call.control".into()],
+                        description: None,
             })
             .read()
             .id
@@ -14360,6 +14373,7 @@ async fn rwi_route_app_waits_and_announces_to_configured_context() {
             let session = gw.create_session(crate::rwi::auth::RwiIdentity {
                 token: context.into(),
                 scopes: vec![],
+                        description: None,
             });
             let id = session.read().id.clone();
             gw.set_session_event_sender(&id, tx);
@@ -14845,6 +14859,15 @@ async fn caller_leg_not_agent_for_non_agent_extension() {
 
 #[tokio::test]
 async fn answered_agent_outbound_attributes_only_the_agent_leg() {
+    check_outbound_answer_attribution(true).await;
+}
+
+#[tokio::test]
+async fn unpinned_outbound_answer_resolves_registered_destination() {
+    check_outbound_answer_attribution(false).await;
+}
+
+async fn check_outbound_answer_attribution(pinned: bool) {
     use crate::call::app::agent_registry::{AgentRegistry, MemoryRegistry};
     use crate::call::{DialDirection, Dialplan, TransactionCookie};
     use crate::proxy::tests::common::{create_test_request, create_test_server_with_rwi_gateway};
@@ -14867,15 +14890,19 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
         )
         .await
         .unwrap();
-    Arc::get_mut(&mut server).unwrap().agent_registry = Some(registry);
+    Arc::get_mut(&mut server).unwrap().agent_registry = Some(registry.clone());
+    let (caller, target) = if pinned {
+        ("agent-1", "sip:external@trunk.example")
+    } else {
+        ("external", "sip:agent-1@rustpbx.com")
+    };
     let request = create_test_request(
         rsipstack::sip::Method::Invite,
-        "agent-1",
+        caller,
         None,
         "rustpbx.com",
         None,
     );
-    let target = "sip:external@trunk.example";
     let context = CallContext {
         session_id: "answered-agent-outbound".into(),
         dialplan: Arc::new(Dialplan::new(
@@ -14885,7 +14912,7 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
         )),
         cookie: TransactionCookie::default(),
         start_time: Instant::now(),
-        original_caller: "sip:agent-1@rustpbx.com".into(),
+        original_caller: format!("sip:{caller}@rustpbx.com"),
         original_callee: target.into(),
         max_forwards: 70,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -14893,7 +14920,11 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
     };
     let (mut session, _handle, _commands) =
         SipSession::new_uac(server, CancellationToken::new(), None, context, false);
-    SipSession::set_pinned_agent_id(&session.extensions, "agent-1");
+    if pinned {
+        SipSession::set_pinned_agent_id(&session.extensions, "agent-1");
+    } else {
+        assert!(session.pinned_agent_id().is_none());
+    }
     let callee = LegId::from("callee");
     session.legs.insert(callee.clone(), Leg::new(callee.clone()));
     let dialog = DialogId {
@@ -14905,6 +14936,20 @@ async fn answered_agent_outbound_attributes_only_the_agent_leg() {
     session.meta.connected_callee_dialog_id = Some(dialog);
 
     session.accept_call(Some(target.into()), None).await.unwrap();
+    if !pinned {
+        assert_eq!(session.pinned_agent_id().as_deref(), Some("agent-1"));
+        session.cleanup().await;
+        return;
+    }
+    assert!(
+        !registry
+            .lookups
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "external"),
+        "an attributed outbound answer must not wait for a customer registry lookup"
+    );
     session.update_leg_state(&callee, LegState::Connected);
     session.update_leg_state(&LegId::from("caller"), LegState::Connected);
     let mut agent_answers = Vec::new();
@@ -18123,6 +18168,9 @@ model = "test-model"
     assert!(factory.create_app("realtime", Some(serde_json::json!({"preset": "inworld"})), app_ctx).await.unwrap().is_some());
     assert!(factory.create_app("realtime", Some(serde_json::json!({"preset": "missing"})), app_ctx).await.is_err());
 
+    let _log_lock = crate::log_reload::test_lock();
+    let _trust_guard =
+        crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let mut updated = config.clone();
@@ -18697,6 +18745,7 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             ..Default::default()
         });
         proxy.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "two-networks".into(),
             source_trunks: vec!["inbound".into()],
             action: RouteAction {
@@ -18848,6 +18897,7 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             },
         );
         proxy.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "lan-to-itsp".into(),
             action: RouteAction {
                 dest: Some(DestConfig::Single("itsp".into())),
@@ -18980,6 +19030,7 @@ async fn inbound_media_network_survives_outbound_profiles_and_retry() {
             },
         );
         proxy.routes = Some(vec![RouteRule {
+            direction: Default::default(),
             name: "itsp-to-lan-ext".into(),
             source_trunks: vec!["itsp-in".into()],
             action: RouteAction {
@@ -19102,6 +19153,7 @@ async fn per_leg_network_profile_drives_both_sip_contact_and_rtp() {
         },
     );
     proxy.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "ims-to-lan".into(),
         source_trunks: vec!["ims-in".into()],
         action: RouteAction {
@@ -20802,4 +20854,116 @@ async fn local_proxy_inbound_a_leg_preserves_public_external_ip() -> anyhow::Res
     );
 
     Ok(())
+}
+
+/// Regression test for commit d971c4c6 dropping `filter_location_headers` in
+/// `initiate_sip_leg`: registered-extension `Location::headers` carry the
+/// phone's `REGISTER` headers (`Contact`, `Via`, `Call-ID`, `CSeq`, `Expires`).
+/// Without filtering, the outbound dynamic-leg INVITE emits duplicated
+/// `Contact` / `Call-ID` / `CSeq` / `Via` and stale `Expires` headers.
+#[tokio::test]
+async fn initiate_sip_leg_strips_register_headers_from_registered_location() {
+    use rsipstack::sip::{Method, SipMessage};
+    use rsipstack::transport::{SipAddr, channel::ChannelConnection, connection::TransportEvent};
+
+    let (mut session, _commands) = ivr_exec_test_session("strip-register-headers").await;
+    let endpoint = session.server.endpoint.inner.clone();
+    for addr in endpoint.transport_layer.get_addrs() {
+        endpoint.transport_layer.del_transport(&addr);
+    }
+    let mut local =
+        SipAddr::try_from(&"sip:127.0.0.1:5060".parse::<rsipstack::sip::Uri>().unwrap()).unwrap();
+    let mut target =
+        SipAddr::try_from(&"sip:127.0.0.1:5070".parse::<rsipstack::sip::Uri>().unwrap()).unwrap();
+    local.r#type = Some(rsipstack::sip::Transport::Udp);
+    target.r#type = Some(rsipstack::sip::Transport::Udp);
+    let (_incoming, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel();
+    let channel = ChannelConnection::create_connection(incoming_rx, outgoing, local, None)
+        .await
+        .unwrap();
+    endpoint.transport_layer.add_transport(channel.into());
+
+    let leg = LegId::from("registered-agent-leg");
+    session
+        .legs
+        .insert(leg.clone(), crate::call::domain::Leg::new(leg.clone()));
+    let location = crate::call::Location {
+        aor: "sip:8001@127.0.0.1:5070".parse().unwrap(),
+        registered_aor: Some("sip:8001@rustpbx.com".parse().unwrap()),
+        destination: Some(target),
+        headers: Some(vec![
+            rsipstack::sip::Header::Contact("<sip:8001@192.168.110.65:5060>".into()),
+            rsipstack::sip::Header::Expires("3600".into()),
+            rsipstack::sip::Header::CallId("register-call-id-123".into()),
+            rsipstack::sip::Header::Other("Call-Info".into(), "<urn:uuid:keep-me>".into()),
+        ]),
+        ..Default::default()
+    };
+
+    session
+        .initiate_sip_leg(
+            &leg,
+            location,
+            Some(crate::call::domain::LegPurpose::Agent),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let invite = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(TransportEvent::Incoming(SipMessage::Request(request), _, _)) =
+                outgoing_rx.recv().await
+            {
+                if request.method == Method::Invite {
+                    break request;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected outbound INVITE on wire");
+
+    let contacts: Vec<String> = invite
+        .headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("Contact"))
+        .map(|h| h.to_string())
+        .collect();
+    assert_eq!(
+        contacts.len(),
+        1,
+        "outbound INVITE must have exactly 1 Contact header (PBX's own), got: {contacts:?}"
+    );
+    assert!(
+        !contacts[0].contains("192.168.110.65"),
+        "REGISTER phone Contact must not leak into INVITE: {contacts:?}"
+    );
+
+    let call_ids: Vec<String> = invite
+        .headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("Call-ID"))
+        .map(|h| h.to_string())
+        .collect();
+    assert_eq!(
+        call_ids.len(),
+        1,
+        "outbound INVITE must have exactly 1 Call-ID header, got: {call_ids:?}"
+    );
+    assert!(
+        invite
+            .headers
+            .iter()
+            .all(|h| !h.name().eq_ignore_ascii_case("Expires")),
+        "REGISTER Expires header must be stripped from INVITE"
+    );
+    assert!(
+        invite
+            .headers
+            .iter()
+            .any(|h| h.name().eq_ignore_ascii_case("Call-Info")),
+        "non-blocked headers (Call-Info) must still be preserved"
+    );
 }

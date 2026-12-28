@@ -25,6 +25,9 @@ mod test_header_passthrough_e2e;
 #[path = "proxy_e2e/test_diversion_e2e.rs"]
 mod test_diversion_e2e;
 
+#[path = "proxy_e2e/test_emergency_e2e.rs"]
+mod test_emergency_e2e;
+
 #[path = "proxy_e2e/test_inbound_refer.rs"]
 mod test_inbound_refer;
 
@@ -79,6 +82,15 @@ mod test_cluster_session_registry;
 #[path = "proxy_e2e/test_network_conference.rs"]
 mod test_network_conference;
 
+#[path = "proxy_e2e/test_conference_recording_scope_e2e.rs"]
+mod test_conference_recording_scope_e2e;
+
+#[path = "proxy_e2e/test_semi_attended_transfer_e2e.rs"]
+mod test_semi_attended_transfer_e2e;
+
+#[path = "proxy_e2e/test_transfer_connected_line_e2e.rs"]
+mod test_transfer_connected_line_e2e;
+
 #[path = "proxy_e2e/test_security_bans_e2e.rs"]
 mod test_security_bans_e2e;
 
@@ -109,6 +121,9 @@ mod test_trunk_max_call_duration;
 #[path = "proxy_e2e/test_unmatched_bye.rs"]
 mod test_unmatched_bye;
 
+#[path = "proxy_e2e/test_cluster_attended_pairing_e2e.rs"]
+mod test_cluster_attended_pairing_e2e;
+
 #[path = "proxy_e2e/test_cluster_consult_state_relay_e2e.rs"]
 mod test_cluster_consult_state_relay_e2e;
 #[path = "proxy_e2e/quality_service_e2e.rs"]
@@ -117,5 +132,15 @@ mod quality_service_e2e;
 #[path = "proxy_e2e/test_siprouted_gateway_e2e.rs"]
 mod test_siprouted_gateway_e2e;
 
+#[path = "proxy_e2e/test_field_cipher_cdr_shapes_e2e.rs"]
+mod test_field_cipher_cdr_shapes_e2e;
+
 #[path = "proxy_e2e/test_cluster_routing_user_data_e2e.rs"]
 mod test_cluster_routing_user_data_e2e;
+
+#[path = "proxy_e2e/test_prefix_routing_e2e.rs"]
+mod test_prefix_routing_e2e;
+#[path = "proxy_e2e/test_fax_trunk_e2e.rs"]
+mod test_fax_trunk_e2e;
+#[path = "proxy_e2e/test_realtime_app_e2e.rs"]
+mod test_realtime_app_e2e;

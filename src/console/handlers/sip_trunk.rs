@@ -649,47 +649,77 @@ fn network_profiles_payload(state: &ConsoleState) -> Value {
 
 #[allow(clippy::result_large_err)]
 
-/// Encrypt `auth_username` / `auth_password` on an incoming trunk form
-/// before they reach the DB (credential scope, fail-closed: an encryption
-/// failure rejects the save instead of silently storing plaintext).
-/// Envelope-valued inputs (already encrypted) pass through unchanged.
-async fn encipher_trunk_form_credentials(
+/// Encrypt credential fields on an incoming form before they reach the DB
+/// (credential scope, fail-closed: an encryption failure rejects the save
+/// instead of storing plaintext). Disabled posture stores the values as
+/// they arrive; already-encoded inputs pass through unchanged. One batched
+/// cipher call for all fields.
+pub(crate) async fn encipher_credential_fields(
     state: &ConsoleState,
-    form: &mut SipTrunkForm,
+    fields: &mut [&mut Option<String>],
 ) -> Result<(), Response> {
     let Some(app) = state.app_state() else {
         return Ok(());
     };
     let cipher = app.core.cipher.credential.as_ref();
-    for slot in [&mut form.auth_username, &mut form.auth_password] {
-        if let Some(value) = slot.as_deref() {
-            if value.is_empty()
-                || rustpbx_crypto::is_envelope_for(value, rustpbx_crypto::CipherScope::Credential)
-            {
-                continue;
-            }
-            match cipher.encode(value).await {
-                Ok(enciphered) if rustpbx_crypto::is_envelope_for(
-                    &enciphered,
-                    rustpbx_crypto::CipherScope::Credential,
-                ) =>
-                {
-                    *slot = Some(enciphered);
-                }
-                Err(error) => {
-                    return Err(crate::console::config_helpers::bad_request(format!(
-                        "failed to encrypt trunk credentials: {error}"
-                    )));
-                }
-                Ok(_) => {
-                    return Err(crate::console::config_helpers::bad_request(
-                        "cipher service returned a value without the credential envelope",
-                    ));
-                }
-            }
+    if !cipher.is_enabled() {
+        return Ok(());
+    }
+    let plain: Vec<&str> = fields
+        .iter()
+        .filter_map(|field| field.as_deref())
+        .filter(|value| !value.is_empty() && !cipher.is_encoded(value))
+        .collect();
+    if plain.is_empty() {
+        return Ok(());
+    }
+    let encoded = match cipher.encode_many(&plain).await {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            return Err(bad_request(format!(
+                "failed to encrypt credentials: {error}"
+            )));
+        }
+    };
+    // `values[i]` maps to `results[i]`: a short batch must be refused, or
+    // the fields after its end would get no ciphertext.
+    if encoded.len() != plain.len() {
+        return Err(bad_request(format!(
+            "cipher service returned {} values for {} credentials",
+            encoded.len(),
+            plain.len()
+        )));
+    }
+    if encoded.iter().any(|value| !cipher.is_encoded(value)) {
+        return Err(bad_request(
+            "cipher service returned a value without the credential envelope",
+        ));
+    }
+    let mut encoded = encoded.into_iter();
+    for field in fields.iter_mut() {
+        // Values become ciphertext between the check and the assignment, so
+        // decide on the original text and consume the batch in order.
+        if let Some(value) = field.as_deref()
+            && !value.is_empty()
+            && !cipher.is_encoded(value)
+        {
+            **field = encoded.next();
         }
     }
+    debug_assert!(encoded.next().is_none(), "every plain field consumes one ciphertext");
     Ok(())
+}
+
+/// Trunk form variant of [`encipher_credential_fields`].
+async fn encipher_trunk_form_credentials(
+    state: &ConsoleState,
+    form: &mut SipTrunkForm,
+) -> Result<(), Response> {
+    encipher_credential_fields(
+        state,
+        &mut [&mut form.auth_username, &mut form.auth_password],
+    )
+    .await
 }
 
 fn apply_form_to_active_model(
@@ -997,7 +1027,6 @@ fn existing_metadata_value(value: &ActiveValue<Option<Value>>) -> Option<Value> 
 #[cfg(test)]
 mod tests {
     use crate::console::handlers::test_helpers::{setup_state, superuser, unprivileged_user};
-
     use super::*;
     use crate::console::middleware::AuthRequired;
     use crate::models::sip_trunk::Model as SipTrunkModel;
@@ -1151,4 +1180,113 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
     }
+
+    // ── Credential encryption at the trunk write path ─────────────────────
+
+    use crate::console::handlers::call_record::tests::{FakeCipher, cipher_app, credential_handles};
+
+    async fn console_with(
+        handles: rustpbx_crypto::CipherHandles,
+    ) -> (Arc<ConsoleState>, tempfile::TempDir) {
+        let (app, dir) = cipher_app(handles).await;
+        let state = ConsoleState::initialize(
+            app.db().clone(),
+            crate::config::ConsoleConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        state.set_app_state(Some(Arc::downgrade(&app)));
+        (state, dir)
+    }
+
+    /// Review BUG-1: with encryption DISABLED but a real AppState attached
+    /// (IdentityCipher), saving trunk credentials must succeed unchanged.
+    /// The original code validated the encode output against the `e1.`
+    /// envelope and rejected the plaintext (existing tests never reached it:
+    /// their `app_state()` was None).
+    #[tokio::test]
+    async fn identity_cipher_stores_trunk_credentials_unchanged() {
+        let (state, _dir) = console_with(rustpbx_crypto::CipherHandles::identity()).await;
+        let (mut user, mut pass) = (
+            Some("plain-user".to_string()),
+            Some("plain-secret".to_string()),
+        );
+        encipher_credential_fields(&state, &mut [&mut user, &mut pass])
+            .await
+            .expect("disabled posture must accept plaintext credentials");
+        assert_eq!(user.as_deref(), Some("plain-user"));
+        assert_eq!(pass.as_deref(), Some("plain-secret"));
+    }
+
+    #[tokio::test]
+    async fn enabled_cipher_envelopes_trunk_credentials_once() {
+        let cipher = FakeCipher::new("e1.cred.");
+        let (state, _dir) = console_with(credential_handles(cipher.clone())).await;
+        let (mut user, mut pass) = (
+            Some("plain-user".to_string()),
+            Some("plain-secret".to_string()),
+        );
+        encipher_credential_fields(&state, &mut [&mut user, &mut pass])
+            .await
+            .unwrap();
+        assert_eq!(user.as_deref(), Some("e1.cred.plain-user"));
+        assert_eq!(pass.as_deref(), Some("e1.cred.plain-secret"));
+        assert_eq!(cipher.calls().0, 1, "one batched call for both fields");
+
+        // Already-encoded values are left alone: no double encryption and no
+        // extra cipher call.
+        encipher_credential_fields(&state, &mut [&mut user, &mut pass])
+            .await
+            .unwrap();
+        assert_eq!(pass.as_deref(), Some("e1.cred.plain-secret"));
+        assert_eq!(cipher.calls().0, 1);
+    }
+
+    #[tokio::test]
+    async fn trunk_credentials_fail_closed_on_encode_error() {
+        let (state, _dir) =
+            console_with(credential_handles(FakeCipher::failing("e1.cred."))).await;
+        let (mut user, mut pass) = (
+            Some("plain-user".to_string()),
+            Some("plain-secret".to_string()),
+        );
+        let result = encipher_credential_fields(&state, &mut [&mut user, &mut pass]).await;
+        assert!(result.is_err(), "an encryption failure must reject the save");
+        // Nothing was replaced by a half-written value.
+        assert_eq!(pass.as_deref(), Some("plain-secret"));
+    }
+
+
+        /// A cipher that returns fewer items than it was given violates the
+        /// batch contract: the save must be refused — never a panic, never a
+        /// half-encoded credential (review 2026-12-14 #10).
+        #[tokio::test]
+        async fn trunk_credentials_reject_a_mismatched_cipher_batch() {
+            struct ShortCipher;
+            #[async_trait::async_trait]
+            impl rustpbx_crypto::FieldCipher for ShortCipher {
+                fn is_encoded(&self, value: &str) -> bool {
+                    value.starts_with("e1.cred.")
+                }
+
+                async fn encode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+                    Ok(values.iter().take(1).map(|v| format!("e1.cred.{v}")).collect())
+                }
+
+                async fn decode_many(&self, values: &[&str]) -> anyhow::Result<Vec<String>> {
+                    Ok(values.iter().map(|v| v.to_string()).collect())
+                }
+            }
+            let (state, _dir) = console_with(credential_handles(Arc::new(ShortCipher))).await;
+            let (mut user, mut pass) = (
+                Some("plain-user".to_string()),
+                Some("plain-secret".to_string()),
+            );
+            let result = encipher_credential_fields(&state, &mut [&mut user, &mut pass]).await;
+            assert!(result.is_err(), "a short batch must reject the save");
+            assert_eq!(user.as_deref(), Some("plain-user"));
+            assert_eq!(pass.as_deref(), Some("plain-secret"));
+        }
+
 }

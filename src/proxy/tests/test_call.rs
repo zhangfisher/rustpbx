@@ -445,7 +445,7 @@ impl RouteInvite for RoutePointApplicationRouteInvite {
             Some("39230")
         );
         option.headers = Some(vec![rsipstack::sip::Header::Other(
-            "X-Business-Key".into(),
+            "Vendor-Business-Key".into(),
             "driver-spring-festival".into(),
         )]);
         Ok(RouteResult::Application {
@@ -1600,6 +1600,7 @@ async fn recognized_trunk_resolves_inbound_regardless_of_uri_realms() {
         ..Default::default()
     });
     proxy_config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "trunk-to-trunk".to_string(),
         source_trunks: vec!["inbound-trunk".to_string()],
         action: RouteAction {
@@ -1630,6 +1631,8 @@ async fn recognized_trunk_resolves_inbound_regardless_of_uri_realms() {
         replace_to_header(&mut request, "sip:callee@other.example.com".parse().unwrap());
         let (mut tx, _endpoint) = crate::proxy::tests::common::create_transaction(request).await;
         let caller = SipUser::try_from(&tx).unwrap();
+        // The dial-direction table (a107d57f, reconciled) puts recognized
+        // trunk ingress BEFORE the realm arms: Inbound regardless of realms.
         let plan = module.build_dialplan(&mut tx, cookie.clone(), &caller).await
             .expect("recognized trunk must retain its source-scoped route");
 
@@ -1639,6 +1642,144 @@ async fn recognized_trunk_resolves_inbound_regardless_of_uri_realms() {
             plan.extensions.get::<crate::call::OutboundTrunkContext>().unwrap().name,
             "outbound-trunk",
         );
+    }
+}
+
+#[tokio::test]
+async fn dial_direction_requires_auth_for_local_user_and_keeps_trunk_inbound() {
+    use crate::proxy::routing::{DestConfig, RouteAction};
+    let mut proxy_config = ProxyConfig::default();
+    proxy_config.realms = Some(vec!["rustpbx.com".to_string()]);
+    proxy_config.trunks.insert(
+        "inbound-trunk".to_string(),
+        TrunkConfig {
+            dest: "sip:1.2.3.4:5060".to_string(),
+            ..Default::default()
+        },
+    );
+    proxy_config.trunks.insert(
+        "outbound-trunk".to_string(),
+        TrunkConfig {
+            dest: "sip:5.6.7.8:5060".to_string(),
+            ..Default::default()
+        },
+    );
+    proxy_config.routes = Some(vec![
+        RouteRule {
+            direction: Default::default(),
+            name: "trunk-inbound".to_string(),
+            source_trunks: vec!["inbound-trunk".to_string()],
+            action: RouteAction {
+                dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        RouteRule {
+            direction: Default::default(),
+            name: "outbound-default".to_string(),
+            action: RouteAction {
+                dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ]);
+
+    let (server, config) = create_test_server_with_config(proxy_config).await;
+    server
+        .user_backend
+        .create_user(SipUser {
+            id: 1001,
+            username: "1001".to_string(),
+            enabled: true,
+            realm: Some("rustpbx.com".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create local user 1001");
+    let module = CallModule::new(config, server);
+
+    // Layer 1: Trunk ingress whose From username collides with a local user stays Inbound.
+    {
+        let cookie = TransactionCookie::default();
+        cookie.insert_extension(TrunkContext {
+            id: None,
+            name: "inbound-trunk".to_string(),
+            did_numbers: vec![],
+        });
+        let mut request = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "carrier.example.com",
+            None,
+        );
+        let to_uri: rsipstack::sip::Uri = "sip:13800138000@rustpbx.com".parse().unwrap();
+        request.uri = to_uri.clone();
+        replace_to_header(&mut request, to_uri);
+        let (mut tx, _endpoint) =
+            crate::proxy::tests::common::create_transaction(request).await;
+        let caller = SipUser::try_from(&tx).unwrap();
+        let plan = module
+            .build_dialplan(&mut tx, cookie, &caller)
+            .await
+            .expect("trunk call should route inbound");
+        assert_eq!(plan.direction, DialDirection::Inbound);
+    }
+
+    // Layer 3: Unauthenticated external-to-external INVITE spoofing a local From user is rejected (403).
+    {
+        let cookie = TransactionCookie::default();
+        let mut request = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "attacker.example.com",
+            None,
+        );
+        let to_uri: rsipstack::sip::Uri = "sip:victim@external.example.com".parse().unwrap();
+        request.uri = to_uri.clone();
+        replace_to_header(&mut request, to_uri);
+        let (mut tx, _endpoint) =
+            crate::proxy::tests::common::create_transaction(request).await;
+        let caller = SipUser::try_from(&tx).unwrap();
+        let err = module
+            .build_dialplan(&mut tx, cookie, &caller)
+            .await
+            .expect_err("unauthenticated external-to-external spoof must be rejected");
+        assert_eq!(err.status, Some(rsipstack::sip::StatusCode::Forbidden));
+    }
+
+    // Layer 2: Authenticated local user with a non-matching From host dialing out is Outbound.
+    {
+        let cookie = TransactionCookie::default();
+        cookie.set_user(SipUser {
+            id: 1001,
+            username: "1001".to_string(),
+            enabled: true,
+            realm: Some("rustpbx.com".to_string()),
+            ..Default::default()
+        });
+        cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+        let mut request = crate::proxy::tests::common::create_test_request(
+            rsipstack::sip::Method::Invite,
+            "1001",
+            None,
+            "phone.lan",
+            None,
+        );
+        let to_uri: rsipstack::sip::Uri = "sip:13800138000@rustpbx.com".parse().unwrap();
+        request.uri = to_uri.clone();
+        replace_to_header(&mut request, to_uri);
+        let (mut tx, _endpoint) =
+            crate::proxy::tests::common::create_transaction(request).await;
+        let caller = SipUser::try_from(&tx).unwrap();
+        let plan = module
+            .build_dialplan(&mut tx, cookie, &caller)
+            .await
+            .expect("authenticated local user dialing out should succeed");
+        assert_eq!(plan.direction, DialDirection::Outbound);
     }
 }
 
@@ -1683,6 +1824,7 @@ async fn default_route_uses_acl_context_for_source_trunk() {
     );
     proxy_config.routes = Some(vec![
         RouteRule {
+            direction: Default::default(),
             name: "wrong-via-source".to_string(),
             priority: 0,
             source_trunks: vec!["via_source".to_string()],
@@ -1696,6 +1838,7 @@ async fn default_route_uses_acl_context_for_source_trunk() {
             ..Default::default()
         },
         RouteRule {
+            direction: Default::default(),
             name: "right-real-source".to_string(),
             priority: 10,
             source_trunks: vec!["real_source".to_string()],
@@ -2084,7 +2227,7 @@ async fn default_resolve_always_forwarding_route_point_uses_application_route_co
             .as_ref()
             .and_then(|headers| headers.iter().find_map(|header| match header {
                 rsipstack::sip::Header::Other(name, value)
-                    if name.eq_ignore_ascii_case("X-Business-Key") =>
+                    if name.eq_ignore_ascii_case("Vendor-Business-Key") =>
                 {
                     Some(value.as_str())
                 }
@@ -2262,7 +2405,7 @@ async fn default_resolve_application_carries_routed_headers() {
     };
 
     let expected_headers = Some(vec![
-        rsipstack::sip::Header::Other("X-Custom".to_string(), "custom-value".to_string()),
+        rsipstack::sip::Header::Other("Vendor-Custom".to_string(), "custom-value".to_string()),
         rsipstack::sip::Header::Other(
             "P-Asserted-Identity".to_string(),
             "<sip:routing@pbx.com>".to_string(),

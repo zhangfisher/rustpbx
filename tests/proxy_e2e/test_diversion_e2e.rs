@@ -63,6 +63,7 @@ async fn call_through_carrier(policy: Policy) -> Result<(Option<String>, Option<
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "to-carrier".to_string(),
         match_conditions: MatchConditions {
             to_user: Some("^913".to_string()),
@@ -234,6 +235,7 @@ async fn call_forward_on_busy_appends_diversion_hop() -> Result<()> {
         E2eTestServer::start_with_inject(
             config,
             E2eTestServerInject {
+            realtime_presets: None,
                 users: vec![
                     SipUser {
                         id: 1,
