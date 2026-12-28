@@ -107,12 +107,12 @@
 | 命令 | 关键 params | 说明 |
 |---|---|---|
 | `supervisor.listen` | `supervisor_call_id`、`target_call_id` | 静默监听（坐席与客户无感知） |
-| `supervisor.whisper` | 同上（+ 可选 `agent_leg`） | 耳语（只有坐席听到主管） |
+| `supervisor.whisper` | 同上（+ 可选 `agent_leg`：`"caller"`/`"callee"`） | 耳语（只有 `agent_leg` 指定的坐席听到主管） |
 | `supervisor.barge` | 同上（+ 可选 `agent_leg`） | 强插（三方都听到） |
 | `supervisor.takeover` | `supervisor_call_id`、`target_call_id` | 接管通话（顶替坐席，坐席腿被挂断） |
 | `supervisor.stop` | `supervisor_call_id`、`target_call_id` | 结束旁路会话 |
 
-`supervisor_call_id` 必须是主管已建立的活动呼叫。详见 [监听与督导](/development/monitoring)。
+`supervisor_call_id` 必须是主管已建立的活动呼叫。命令响应反映真实执行结果——媒体切换未落地时返回错误，不广播 `*_started` 事件。详见 [监听与督导](/development/monitoring)。
 
 ## 会议
 
