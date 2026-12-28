@@ -1,6 +1,29 @@
 //! RWI Command Adapter
 //!
 //! Converts `RwiCommandPayload` to unified `CallCommand`.
+//!
+//! ## Layering contract (C5 verdict: intentional, not transitional)
+//!
+//! This adapter handles the **simple session-scoped call control** subset —
+//! commands that map 1:1 onto a single session's `CallCommand` (Answer /
+//! Reject / Ring / Hangup / Bridge / Unbridge). Everything else returns
+//! `NotSupported` **by design**, and `rwi/processor.rs` falls back to its own
+//! handlers. The split is ownership, not duplication:
+//!
+//! - **processor-owned orchestration** needs more than one session or
+//!   processor state the session cannot see: originate, supervisor
+//!   listen/whisper/barge/takeover (two calls + media policy), transfer
+//!   lifecycle (transfer controller), conference rooms, queue state, and
+//!   processor-level bookkeeping (`ListCalls`, `AttachCall`);
+//! - **event-emitting wrappers** around the same `CallCommand`s the adapter
+//!   would produce: `call_hold`/`call_unhold`/`record_start` in the processor
+//!   send the identical `CallCommand::Hold` / `StartRecording` … plus the
+//!   RWI events (`MediaHoldStarted`, recording metadata) that the fire-and-
+//!   forget command channel cannot carry back.
+//!
+//! Adding a command: if it is single-session and needs no events back, add it
+//! here; otherwise handle it in the processor — do not force it through the
+//! adapter.
 
 use crate::call::domain::*;
 use crate::rwi::session::RwiCommandPayload;
@@ -275,11 +298,13 @@ pub fn rwi_to_call_command(
         RwiCommandPayload::SupervisorWhisper {
             supervisor_call_id,
             target_call_id,
-            agent_leg: _,
+            agent_leg,
         } => Ok(CallCommand::SupervisorWhisper {
             supervisor_leg: LegId::new(supervisor_call_id.clone()),
             target_leg: LegId::new(target_call_id),
             supervisor_session_id: Some(supervisor_call_id),
+            agent_leg: (!agent_leg.is_empty()).then_some(agent_leg),
+            reply: None,
         }),
 
         RwiCommandPayload::SupervisorBarge {
@@ -290,6 +315,7 @@ pub fn rwi_to_call_command(
             supervisor_leg: LegId::new(supervisor_call_id.clone()),
             target_leg: LegId::new(target_call_id),
             supervisor_session_id: Some(supervisor_call_id),
+            reply: None,
         }),
 
         RwiCommandPayload::SupervisorTakeover {
@@ -351,6 +377,11 @@ pub fn rwi_to_call_command(
         | RwiCommandPayload::ConferenceMerge { .. }
         | RwiCommandPayload::ConferenceSeatReplace { .. } => Err(AdapterError::NotSupported(
             "conference command requires processor-level handling".to_string(),
+        )
+        .into()),
+
+        RwiCommandPayload::SipMessagePager { .. } => Err(AdapterError::NotSupported(
+            "out-of-dialog pager MESSAGE requires processor-level handling".to_string(),
         )
         .into()),
     }

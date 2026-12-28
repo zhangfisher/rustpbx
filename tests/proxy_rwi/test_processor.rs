@@ -157,6 +157,14 @@ fn create_test_call_with_conference_manager(
                         file_path: None,
                     }));
                 }
+                // Barge/whisper carry an execution receipt; a live session
+                // replies after applying the mode change. The mock replies
+                // success immediately so the RWI flow completes in tests.
+                CallCommand::SupervisorBarge { reply, .. }
+                | CallCommand::SupervisorWhisper { reply, .. } => {
+                    let _ = reply
+                        .send(rustpbx::call::runtime::CommandResult::success());
+                }
                 CallCommand::StartRecording { .. } => {
                     recording_active = true;
                     recording_paused = false;
@@ -853,6 +861,7 @@ async fn test_originate_routes_when_enabled_and_reject_aborts() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = false;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "reject-9".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -919,6 +928,7 @@ async fn test_originate_explicit_trunk_skips_route() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "reject-9".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -995,6 +1005,7 @@ async fn test_originate_route_table_stamps_trunk_correlation_header() {
     let mut config = ProxyConfig::default();
     config.route_originated_calls = true;
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "outbound-g".to_string(),
         priority: 100,
         match_conditions: MatchConditions {
@@ -1262,6 +1273,7 @@ async fn test_originate_agent_click_to_call_emits_agent_attributed_call_events()
     let mut tap = gateway.read().subscribe_events();
 
     let inject = E2eTestServerInject {
+            realtime_presets: None,
             queue_enricher: None,
         session_hook: Some(hook),
         agent_registry: Some(adapter),
@@ -1727,7 +1739,8 @@ async fn test_bridge_emits_event_to_gateway() {
         let identity = rustpbx::rwi::auth::RwiIdentity {
             token: "t".into(),
             scopes: vec![],
-        };
+            description: None,
+            };
         let session = gw.create_session(identity);
         let sid = session.read().id.clone();
         gw.set_session_event_sender(&sid, event_tx);
@@ -1883,7 +1896,8 @@ async fn test_unbridge_emits_call_unbridged_event_to_gateway() {
         let identity = rustpbx::rwi::auth::RwiIdentity {
             token: "t2".into(),
             scopes: vec![],
-        };
+            description: None,
+            };
         let session = gw.create_session(identity);
         let sid = session.read().id.clone();
         gw.set_session_event_sender(&sid, event_tx);
@@ -2634,7 +2648,10 @@ async fn test_supervisor_whisper_success() {
         .process_command(RwiCommandPayload::SupervisorWhisper {
             supervisor_call_id: "supervisor-1".into(),
             target_call_id: "call-1".into(),
-            agent_leg: "call-1".into(),
+            // A leg NAME inside the target session — must not be validated
+            // against the call registry (the old path rejected it as
+            // CallNotFound before the command ever reached the session).
+            agent_leg: "callee".into(),
         })
         .await;
 
@@ -2668,6 +2685,68 @@ async fn test_supervisor_barge_success() {
     match &result {
         Ok(_) | Err(CommandError::CommandFailed(_)) => {}
         Err(e) => panic!("Unexpected error: {}", e),
+    }
+}
+
+/// A barge/whisper failure inside the target session (stale leg name, bridge
+/// setup error, ...) must surface as a failed command response — never as a
+/// "started" event with no media change.
+#[tokio::test]
+async fn test_supervisor_whisper_session_failure_surfaces() {
+    use rustpbx::call::domain::CallCommand;
+
+    let registry = Arc::new(ActiveProxyCallRegistry::new());
+    let _handle1 = create_test_call(
+        &registry,
+        "supervisor-1",
+        "1001",
+        "2000",
+        DialDirection::Inbound,
+    );
+    // Target session whose mock driver fails the whisper receipt, mirroring
+    // a session-level leg validation failure.
+    let (target_handle, mut target_rx) =
+        rustpbx::proxy::proxy_call::sip_session::SipSession::with_handle(
+            rustpbx::call::runtime::SessionId::from("call-1"),
+        );
+    rustpbx::utils::spawn(async move {
+        while let Some(cmd) = target_rx.recv().await {
+            if let CallCommand::SupervisorWhisper { reply, .. } = cmd {
+                let _ = reply.send(rustpbx::call::runtime::CommandResult::failure(
+                    "Leg not found: supervisor-1",
+                ));
+            }
+        }
+    });
+    let entry = rustpbx::proxy::active_call_registry::ActiveProxyCallEntry {
+        session_id: "call-1".to_string(),
+        caller: Some("1002".to_string()),
+        callee: Some("2001".to_string()),
+        direction: "inbound".to_string(),
+        started_at: chrono::Utc::now(),
+        answered_at: None,
+        status: rustpbx::proxy::active_call_registry::ActiveProxyCallStatus::Ringing,
+    };
+    registry.upsert(entry, target_handle);
+    let (processor, _cm) = create_test_processor_with_registry(registry);
+
+    let result = processor
+        .process_command(RwiCommandPayload::SupervisorWhisper {
+            supervisor_call_id: "supervisor-1".into(),
+            target_call_id: "call-1".into(),
+            agent_leg: "callee".into(),
+        })
+        .await;
+
+    let err = result.expect_err("session-level failure must surface");
+    match err {
+        CommandError::CommandFailed(message) => {
+            assert!(
+                message.contains("Leg not found"),
+                "failure message must carry the session error, got: {message}"
+            );
+        }
+        other => panic!("expected CommandFailed, got: {other}"),
     }
 }
 
@@ -3474,6 +3553,7 @@ async fn test_rwi_app_chain_conference_joins_mixer_and_exchanges_audio() {
 
     let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
     let inject = E2eTestServerInject {
+            realtime_presets: None,
         rwi_gateway: Some(gateway.clone()),
         ..Default::default()
     };
@@ -3672,6 +3752,7 @@ async fn test_rwi_supervisor_listen_cross_session_preserves_call_audio_and_mutes
 
     let gateway: Arc<RwLock<RwiGateway>> = Arc::new(RwLock::new(RwiGateway::new()));
     let inject = E2eTestServerInject {
+            realtime_presets: None,
         rwi_gateway: Some(gateway.clone()),
         ..Default::default()
     };

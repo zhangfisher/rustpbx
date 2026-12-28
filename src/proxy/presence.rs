@@ -5,6 +5,11 @@ use crate::config::ProxyConfig;
 use crate::models::presence;
 use crate::proxy::cluster_event::{EventSource, WebSocketPublishFlow, event_etags};
 use crate::proxy::cluster_sync::ClusterSync;
+use crate::proxy::dialog_event::{
+    allow_events_header, build_dialog_info_body, normalize_entity, DialogEventManager,
+    DialogNotify, DialogSubscriber as EventDialogSubscriber, DIALOG_EVENT_PACKAGE,
+    DIALOG_INFO_CONTENT_TYPE,
+};
 use crate::proxy::locator::{Locator, LocatorEvent, LocatorEventLock};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -79,6 +84,9 @@ struct RpidActivities {
     busy: Option<RpidEmpty>,
     #[serde(rename = "on-the-phone", default)]
     on_the_phone: Option<RpidEmpty>,
+    /// RFC 4480 `<rpid:other>` custom activity (e.g. Linphone sends `<rpid:other>dnd</rpid:other>`).
+    #[serde(rename = "other", default)]
+    other: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -423,6 +431,8 @@ pub struct PresenceManager {
     business_status_provider: Arc<RwLock<Option<Arc<dyn BusinessStatusProvider>>>>,
     /// Addon hooks receiving the raw PUBLISH body. See [`PresencePublishHook`].
     publish_hooks: Arc<RwLock<Vec<Arc<dyn PresencePublishHook>>>>,
+    /// RFC 4235 dialog event package state (`Event: dialog`).
+    dialog_events: Arc<DialogEventManager>,
 }
 
 impl PresenceManager {
@@ -433,6 +443,7 @@ impl PresenceManager {
             publication_locks: Arc::new(RwLock::new(HashMap::new())),
             subscribers: Arc::new(RwLock::new(HashMap::new())),
             mwi_subscribers: Arc::new(RwLock::new(HashMap::new())),
+            dialog_events: Arc::new(DialogEventManager::new()),
             database,
             notify_tx: Arc::new(RwLock::new(None)),
             mwi_tx: Arc::new(RwLock::new(None)),
@@ -444,6 +455,12 @@ impl PresenceManager {
         }
     }
 
+    /// State store of the RFC 4235 dialog event package. Call sessions report
+    /// their legs here; `Event: dialog` subscriptions read from it.
+    pub fn dialog_events(&self) -> &Arc<DialogEventManager> {
+        &self.dialog_events
+    }
+
     /// Configure the same registration authority and lock used by this SIP server.
     pub(crate) fn with_registration_guard(
         mut self,
@@ -452,6 +469,21 @@ impl PresenceManager {
     ) -> Self {
         self.registration_guard = Some((locator, event_lock));
         self
+    }
+
+    /// Report every user currently in DND to the dialog event package, so
+    /// BLF keys show them busy right after a start or config reload.
+    pub fn sync_dnd_dialogs(&self) {
+        let users: Vec<String> = self
+            .states
+            .read()
+            .iter()
+            .filter(|(_, state)| state.status == PresenceStatus::Dnd)
+            .map(|(identity, _)| identity.clone())
+            .collect();
+        for user in users {
+            self.dialog_events.report_dnd(&user, true);
+        }
     }
 
     /// Register an addon hook for raw SIP PUBLISH bodies. Hooks run in
@@ -655,6 +687,14 @@ impl PresenceManager {
             }
             map.insert(identity.to_string(), state.clone())
         };
+
+        let was_dnd = old_state
+            .as_ref()
+            .is_some_and(|old| old.status == PresenceStatus::Dnd);
+        let is_dnd = state.status == PresenceStatus::Dnd;
+        if was_dnd != is_dnd {
+            self.dialog_events.report_dnd(identity, is_dnd);
+        }
 
         if source.is_local() {
             if let Some(old) = &old_state {
@@ -1029,6 +1069,11 @@ impl PresenceManager {
         });
     }
 
+    /// Register a DIALOG (RFC 4235) subscription for `identity`.
+
+    /// Opaque dialog id for the identity's current call, or `None` when the
+    /// identity is not in a call-bound state. Stable for the duration of a
+
     /// Enqueue an MWI trigger so the SIP layer sends NOTIFY to all subscribers
     /// of `extension`.  This is called from the voicemail notifier.
     pub async fn trigger_mwi(&self, extension: &str, new_messages: u32, old_messages: u32) {
@@ -1073,11 +1118,12 @@ impl PresenceManager {
     fn prune_watcher_subscriptions(&self, user: &str) -> Vec<DialogId> {
         let mut removed = self.remove_subscribers_for_watcher(user);
         removed.extend(self.remove_mwi_subscribers_for_watcher(user));
+        removed.extend(self.dialog_events.remove_subscribers_for_watcher(user));
         if !removed.is_empty() {
             debug!(
                 watcher = %user,
                 count = removed.len(),
-                "Pruned presence/MWI subscriptions for offline watcher"
+                "Pruned presence/MWI/dialog subscriptions for offline watcher"
             );
         }
         removed
@@ -1287,8 +1333,17 @@ pub struct PresenceModule {
 }
 
 impl PresenceModule {
-    pub fn create(server: SipServerRef, _config: Arc<ProxyConfig>) -> Result<Box<dyn ProxyModule>> {
+    pub fn create(server: SipServerRef, config: Arc<ProxyConfig>) -> Result<Box<dyn ProxyModule>> {
         let manager = server.presence_manager.clone();
+        // The dialog event package is served by this module: it is only on
+        // while the module is loaded and `[proxy] dialog_events` is set.
+        manager.dialog_events().set_configured(config.dialog_events);
+        manager.dialog_events().set_module_active(true);
+        // `dnd_action = "busy"` shows users in DND busy on BLF keys too.
+        manager
+            .dialog_events()
+            .set_dnd_busy(config.dnd_action == crate::config::DndAction::Busy);
+        manager.sync_dnd_dialogs();
         Ok(Box::new(PresenceModule { manager, server }))
     }
 }
@@ -1375,14 +1430,23 @@ impl ProxyModule for PresenceModule {
                     tokio::select! {
                         _ = cancel_locator.cancelled() => break,
                         res = rx.recv() => {
-                            if let Ok(event) = res {
-                                let pruned = manager.handle_locator_event(event, &source).await;
-                                for id in pruned {
-                                    dialog_layer.remove_dialog(&id);
+                            match res {
+                                Ok(event) => {
+                                    let pruned = manager.handle_locator_event(event, &source).await;
+                                    for id in pruned {
+                                        dialog_layer.remove_dialog(&id);
+                                    }
                                 }
-                            } else {
-                                // channel closed; exit gracefully
-                                break;
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    tracing::warn!(
+                                        "presence locator listener lagged, missed {} locator events",
+                                        n
+                                    );
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    // channel closed; exit gracefully
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1419,6 +1483,7 @@ impl ProxyModule for PresenceModule {
                     _ = interval.tick() => {
                         manager_cleanup.cleanup_expired();
                         manager_cleanup.cleanup_expired_mwi();
+                        manager_cleanup.dialog_events().cleanup_expired();
                         manager_ttl
                             .expire_stale_publishes_via_hub(
                                 ttl_hub.as_deref(),
@@ -1439,6 +1504,7 @@ impl ProxyModule for PresenceModule {
         // select! arms firing.
         self.manager.clear_notify_tx();
         self.manager.clear_mwi_tx();
+        self.manager.dialog_events().set_module_active(false);
         Ok(())
     }
 
@@ -1464,8 +1530,25 @@ impl ProxyModule for PresenceModule {
                     })
                     .unwrap_or_default();
 
+                let package = event_val.split(';').next().unwrap_or_default().trim();
                 if event_val.starts_with("message-summary") {
                     self.handle_mwi_subscribe(tx, &cookie).await?;
+                } else if package == DIALOG_EVENT_PACKAGE {
+                    if self.manager.dialog_events().is_enabled() {
+                        self.handle_dialog_subscribe(tx, &cookie).await?;
+                    } else {
+                        // `[proxy] dialog_events` is off (RFC 6665 §3.1.3).
+                        tx.reply_with(
+                            rsipstack::sip::StatusCode::BadEvent,
+                            vec![rsipstack::sip::Header::Other(
+                                "Allow-Events".into(),
+                                "presence, message-summary".into(),
+                            )],
+                            None,
+                        )
+                        .await
+                        .ok();
+                    }
                 } else {
                     self.handle_subscribe(tx, &cookie).await?;
                 }
@@ -1480,6 +1563,17 @@ impl ProxyModule for PresenceModule {
     }
 }
 
+/// Which event package a subscription dialog belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionKind {
+    /// `Event: presence` (RFC 3856).
+    Presence,
+    /// `Event: message-summary` (RFC 3842).
+    Mwi,
+    /// `Event: dialog` (RFC 4235).
+    Dialog,
+}
+
 impl PresenceModule {
     /// Watch subscription dialog termination and free both the subscriber
     /// record and the dialog_layer entry (rsipstack requires explicit remove).
@@ -1487,7 +1581,7 @@ impl PresenceModule {
         &self,
         mut state_rx: tokio::sync::mpsc::UnboundedReceiver<DialogState>,
         dialog_id: DialogId,
-        is_mwi: bool,
+        kind: SubscriptionKind,
         dialog_cancel: tokio_util::sync::CancellationToken,
     ) {
         let manager = self.manager.clone();
@@ -1495,10 +1589,16 @@ impl PresenceModule {
         let server_cancel = self.server.cancel_token.child_token();
         crate::utils::spawn(async move {
             let prune = |id: &DialogId| {
-                if is_mwi {
-                    manager.remove_mwi_subscriber_by_dialog(id);
-                } else {
-                    manager.remove_subscriber_by_dialog(id);
+                match kind {
+                    SubscriptionKind::Presence => {
+                        manager.remove_subscriber_by_dialog(id);
+                    }
+                    SubscriptionKind::Mwi => {
+                        manager.remove_mwi_subscriber_by_dialog(id);
+                    }
+                    SubscriptionKind::Dialog => {
+                        manager.dialog_events().remove_subscriber_by_dialog(id);
+                    }
                 }
                 dialog_layer.remove_dialog(id);
             };
@@ -1515,7 +1615,7 @@ impl PresenceModule {
                                 debug!(
                                     dialog_id = %id,
                                     ?reason,
-                                    is_mwi,
+                                    ?kind,
                                     "Subscription dialog terminated; pruning"
                                 );
                                 prune(&id);
@@ -1537,6 +1637,32 @@ impl PresenceModule {
         for id in replaced {
             // `on_remove` cancels the dialog token so the matching guard exits.
             self.server.dialog_layer.remove_dialog(&id);
+        }
+    }
+
+    /// The subscription dialog of a SUBSCRIBE: a new one, or the known one
+    /// for a refresh. A refresh for a subscription this server does not know
+    /// (e.g. after a restart) is answered with the dialog layer's status,
+    /// `481`, and `None` is returned: the subscriber then starts a new
+    /// subscription at once (RFC 6665 §4.1.2.2) instead of keeping a dead one
+    /// until it expires, which a `500` would make it do.
+    async fn server_subscription(
+        &self,
+        tx: &mut Transaction,
+        state_tx: rsipstack::dialog::dialog::DialogStateSender,
+    ) -> Result<Option<rsipstack::dialog::subscription::ServerSubscriptionDialog>> {
+        match self
+            .server
+            .dialog_layer
+            .get_or_create_server_subscription(tx, state_tx, None, None)
+        {
+            Ok(dialog) => Ok(Some(dialog)),
+            Err(rsipstack::Error::DialogError(reason, id, status)) => {
+                debug!(dialog_id = %id, %status, reason, "SUBSCRIBE for an unknown subscription");
+                tx.reply(status).await.ok();
+                Ok(None)
+            }
+            Err(e) => Err(anyhow!("{:?}", e)),
         }
     }
 
@@ -1572,22 +1698,23 @@ impl PresenceModule {
             .min(max_expires);
 
         let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
-        let dialog = self
-            .server
-            .dialog_layer
-            .get_or_create_server_subscription(tx, state_tx, None, None)
-            .map_err(|e| anyhow!("{:?}", e))?;
+        let Some(dialog) = self.server_subscription(tx, state_tx).await? else {
+            return Ok(());
+        };
 
         let dialog_id = dialog.id().clone();
         if matches!(dialog.state(), DialogState::Calling(_)) {
             // Confirm the dialog so subsequent NOTIFY requests are allowed.
             // `accept` also sends the 200 OK via the transaction unit.
             let expires_header = rsipstack::sip::Header::Expires(expires.into());
-            if let Err(e) = dialog.accept(Some(vec![expires_header]), None) {
+            if let Err(e) = dialog.accept(
+                Some(vec![expires_header, allow_events_header()]),
+                None,
+            ) {
                 warn!(error = %e, "Failed to accept presence SUBSCRIBE; falling back to tx.reply");
                 tx.reply_with(
                     rsipstack::sip::StatusCode::OK,
-                    vec![rsipstack::sip::Header::Expires(expires.into())],
+                    vec![rsipstack::sip::Header::Expires(expires.into()), allow_events_header()],
                     None,
                 )
                 .await
@@ -1601,7 +1728,7 @@ impl PresenceModule {
             self.spawn_subscription_guard(
                 state_rx,
                 dialog_id.clone(),
-                false,
+                SubscriptionKind::Presence,
                 dialog.cancel_token().clone(),
             );
         } else {
@@ -1702,12 +1829,19 @@ impl PresenceModule {
             // Share expiry/logout ordering without entering manual CC admission.
             let publication_lock = self.manager.publication_lock(&identity);
             let _publication = publication_lock.lock().await;
-            let status = if self.manager.renew_publication(&identity, expires) {
-                rsipstack::sip::StatusCode::OK
+            if self.manager.renew_publication(&identity, expires) {
+                tx.reply_with(
+                    rsipstack::sip::StatusCode::OK,
+                    publish_ok_headers(&tx.original, expires),
+                    None,
+                )
+                .await
+                .ok();
             } else {
-                rsipstack::sip::StatusCode::ConditionalRequestFailed
-            };
-            tx.reply(status).await.ok();
+                tx.reply(rsipstack::sip::StatusCode::ConditionalRequestFailed)
+                    .await
+                    .ok();
+            }
             return Ok(());
         }
 
@@ -1733,20 +1867,11 @@ impl PresenceModule {
                     status = PresenceStatus::Idle;
 
                     // Try to refine status from RPID activities
-                    if let Some(activities) = &tuple.activities {
-                        if activities.busy.is_some() || activities.on_the_phone.is_some() {
-                            status = PresenceStatus::Busy;
-                        } else if activities.away.is_some() {
-                            // RPID <rpid:away/> implies an away state; the
-                            // <note> carries the break detail. Accept both the
-                            // canonical "away:<detail>" and legacy bare detail.
-                            let note = tuple.note.clone().unwrap_or_default();
-                            let detail = note
-                                .strip_prefix("away:")
-                                .or_else(|| note.strip_prefix("custom:"))
-                                .unwrap_or(&note);
-                            status = PresenceStatus::Away(detail.to_string());
-                        }
+                    if let Some(activities) = &tuple.activities
+                        && let Some(refined) =
+                            status_from_rpid_activities(activities, tuple.note.as_deref())
+                    {
+                        status = refined;
                     }
                     // Allow clients to signal call-related states via the
                     // PIDF <note> element (e.g. "ringing", "wrapup").
@@ -1754,12 +1879,26 @@ impl PresenceModule {
                         match note.to_ascii_lowercase().as_str() {
                             "ringing" => status = PresenceStatus::Ringing,
                             "wrapup" | "wrap-up" | "wrap_up" => status = PresenceStatus::Wrapup,
+                            note if is_dnd_note(note) => status = PresenceStatus::Dnd,
                             _ => {}
                         }
                         activity_note = Some(note.clone());
                     }
                     break;
                 }
+            }
+
+            // RFC 4479/4480: refine status from `<dm:person><rpid:activities>`
+            // (e.g. Linphone sends `<rpid:other>dnd</rpid:other>` here).
+            if matches!(status, PresenceStatus::Idle | PresenceStatus::Busy)
+                && let Some(refined) = pidf
+                    .persons
+                    .iter()
+                    .filter_map(|p| p.activities.as_ref())
+                    .find_map(|a| status_from_rpid_activities(a, None))
+                && (status == PresenceStatus::Idle || refined == PresenceStatus::Dnd)
+            {
+                status = refined;
             }
 
             if status == PresenceStatus::Offline && pidf.tuples.is_empty() {
@@ -1769,6 +1908,8 @@ impl PresenceModule {
                     status = PresenceStatus::Ringing;
                 } else if lower.contains("wrapup") || lower.contains("wrap-up") {
                     status = PresenceStatus::Wrapup;
+                } else if is_dnd_note(&lower) {
+                    status = PresenceStatus::Dnd;
                 } else if lower.contains("busy") {
                     status = PresenceStatus::Busy;
                 } else if lower.contains("away") {
@@ -1800,6 +1941,8 @@ impl PresenceModule {
                 current.status = PresenceStatus::Ringing;
             } else if lower.contains("wrapup") || lower.contains("wrap-up") {
                 current.status = PresenceStatus::Wrapup;
+            } else if is_dnd_note(&lower) {
+                current.status = PresenceStatus::Dnd;
             } else if lower.contains("busy") {
                 current.status = PresenceStatus::Busy;
             } else if lower.contains("away") {
@@ -1854,7 +1997,13 @@ impl PresenceModule {
         if consumed {
             // The addon owns this publication (e.g. ring-timeout ack). It is
             // not a manual state: acknowledge SIP but do not mirror/store it.
-            tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+            tx.reply_with(
+                rsipstack::sip::StatusCode::OK,
+                publish_ok_headers(&tx.original, expires),
+                None,
+            )
+            .await
+            .ok();
             return Ok(());
         }
 
@@ -1899,18 +2048,18 @@ impl PresenceModule {
                 .await;
         }
 
+        let mut ok_headers = publish_ok_headers(&tx.original, expires);
         if let Some(body) = confirmation {
-            tx.reply_with(
-                rsipstack::sip::StatusCode::OK,
-                vec![rsipstack::sip::Header::ContentType(
-                    PRESENCE_RESULT_TYPE.into(),
-                )],
-                Some(body),
-            )
-            .await
-            .ok();
+            ok_headers.push(rsipstack::sip::Header::ContentType(
+                PRESENCE_RESULT_TYPE.into(),
+            ));
+            tx.reply_with(rsipstack::sip::StatusCode::OK, ok_headers, Some(body))
+                .await
+                .ok();
         } else {
-            tx.reply(rsipstack::sip::StatusCode::OK).await.ok();
+            tx.reply_with(rsipstack::sip::StatusCode::OK, ok_headers, None)
+                .await
+                .ok();
         }
 
         Ok(())
@@ -1973,6 +2122,7 @@ impl PresenceModule {
             rsipstack::sip::Header::ContentType(rsipstack::sip::headers::ContentType::from(
                 "application/pidf+xml",
             )),
+            allow_events_header(),
         ];
 
         match tokio::time::timeout(
@@ -2046,20 +2196,21 @@ impl PresenceModule {
             .min(max_expires);
 
         let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
-        let dialog = self
-            .server
-            .dialog_layer
-            .get_or_create_server_subscription(tx, state_tx, None, None)
-            .map_err(|e| anyhow!("{:?}", e))?;
+        let Some(dialog) = self.server_subscription(tx, state_tx).await? else {
+            return Ok(());
+        };
 
         let dialog_id = dialog.id().clone();
         if matches!(dialog.state(), DialogState::Calling(_)) {
             let expires_header = rsipstack::sip::Header::Expires(expires.into());
-            if let Err(e) = dialog.accept(Some(vec![expires_header]), None) {
+            if let Err(e) = dialog.accept(
+                Some(vec![expires_header, allow_events_header()]),
+                None,
+            ) {
                 warn!(error = %e, "Failed to accept MWI SUBSCRIBE; falling back to tx.reply");
                 tx.reply_with(
                     rsipstack::sip::StatusCode::OK,
-                    vec![rsipstack::sip::Header::Expires(expires.into())],
+                    vec![rsipstack::sip::Header::Expires(expires.into()), allow_events_header()],
                     None,
                 )
                 .await
@@ -2073,7 +2224,7 @@ impl PresenceModule {
             self.spawn_subscription_guard(
                 state_rx,
                 dialog_id.clone(),
-                true,
+                SubscriptionKind::Mwi,
                 dialog.cancel_token().clone(),
             );
         } else {
@@ -2128,6 +2279,165 @@ impl PresenceModule {
         Ok(())
     }
 
+    // ── Dialog event package (RFC 4235) ─────────────────────────────────────
+
+    /// Handle a SUBSCRIBE for `Event: dialog`.
+    ///
+    /// Accepts the subscription, registers it with the dialog event manager
+    /// (which queues the initial full-state document) and starts the NOTIFY
+    /// worker of the subscription. `Expires: 0` ends it with a final NOTIFY.
+    async fn handle_dialog_subscribe(
+        &self,
+        tx: &mut Transaction,
+        _cookie: &TransactionCookie,
+    ) -> Result<()> {
+        let from = tx.original.from_header()?.typed()?;
+        let to = tx.original.to_header()?.typed()?;
+        let Some(entity) = to
+            .uri
+            .user()
+            .and_then(normalize_entity)
+            .or_else(|| normalize_entity(&to.uri.host().to_string()))
+        else {
+            tx.reply(rsipstack::sip::StatusCode::NotFound).await.ok();
+            return Ok(());
+        };
+        // RFC 6665 §3.1.3: Accept names the body types the watcher takes.
+        if !accepts_dialog_info(&tx.original) {
+            tx.reply_with(
+                rsipstack::sip::StatusCode::NotAcceptable,
+                vec![rsipstack::sip::Header::Accept(DIALOG_INFO_CONTENT_TYPE.into())],
+                None,
+            )
+            .await
+            .ok();
+            return Ok(());
+        }
+        let entity_uri = format!("sip:{}@{}", entity, to.uri.host());
+
+        debug!(entity = %entity, watcher = %from.uri, "Handle dialog SUBSCRIBE");
+
+        let max_expires = self
+            .server
+            .proxy_config
+            .load()
+            .clamped_max_subscription_expires();
+        let expires = tx
+            .original
+            .expires_header()
+            .and_then(|h| h.value().parse::<u32>().ok())
+            .unwrap_or(3600)
+            .min(max_expires);
+
+        let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
+        let Some(dialog) = self.server_subscription(tx, state_tx).await? else {
+            return Ok(());
+        };
+        let dialog_id = dialog.id().clone();
+        let events = self.manager.dialog_events().clone();
+        let is_new = matches!(dialog.state(), DialogState::Calling(_));
+
+        if is_new {
+            let expires_header = rsipstack::sip::Header::Expires(expires.into());
+            // RFC 3265 §7.2: advertise the served packages on the 200.
+            if let Err(e) = dialog.accept(
+                Some(vec![expires_header, allow_events_header()]),
+                None,
+            ) {
+                warn!(error = %e, "Failed to accept dialog SUBSCRIBE; falling back to tx.reply");
+                tx.reply_with(
+                    rsipstack::sip::StatusCode::OK,
+                    vec![rsipstack::sip::Header::Expires(expires.into()), allow_events_header()],
+                    None,
+                )
+                .await
+                .ok();
+            } else {
+                // Drain the accept response before the server transaction drops.
+                tx.receive().await;
+            }
+            self.spawn_subscription_guard(
+                state_rx,
+                dialog_id.clone(),
+                SubscriptionKind::Dialog,
+                dialog.cancel_token().clone(),
+            );
+        } else {
+            tx.reply_with(
+                rsipstack::sip::StatusCode::OK,
+                vec![rsipstack::sip::Header::Expires(expires.into()), allow_events_header()],
+                None,
+            )
+            .await
+            .ok();
+        }
+
+        if expires == 0 {
+            let removed = self
+                .manager
+                .dialog_events()
+                .remove_subscribers_for_watcher(&watcher_key_of(&from.uri));
+            for id in removed {
+                self.server.dialog_layer.remove_dialog(&id);
+            }
+            return Ok(());
+        }
+
+        let (queue_tx, queue_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sub = EventDialogSubscriber {
+            aor: from.uri.clone(),
+            dialog_id: dialog_id.clone(),
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(expires as u64),
+            queue: queue_tx,
+        };
+
+        let replaced = events.add_subscriber(&entity, sub);
+        self.drop_replaced_dialogs(replaced);
+        let module = self.clone();
+        crate::utils::spawn(async move {
+            module.run_dialog_notifier(entity_uri, dialog_id, queue_rx).await;
+        });
+        Ok(())
+    }
+
+    /// Deliver the queued dialog-info documents of one subscription, in
+    /// order and with consecutive versions (RFC 4235 §4.1), until the
+    /// subscription ends or a NOTIFY fails.
+    async fn run_dialog_notifier(
+        &self,
+        entity_uri: String,
+        dialog_id: DialogId,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<DialogNotify>,
+
+    ) {
+        let cancel = self.server.cancel_token.child_token();
+        let mut version: u32 = 0;
+        loop {
+            let notify = tokio::select! {
+                _ = cancel.cancelled() => break,
+                notify = rx.recv() => notify,
+            };
+            let Some(notify) = notify else { break };
+            let last = notify.is_final();
+            if let Err(e) = self
+                .send_dialog_notify(&entity_uri, &dialog_id, version, &notify)
+                .await
+            {
+                debug!(dialog_id = %dialog_id, error = %e, "Dialog NOTIFY failed; subscription pruned");
+                self.manager
+                    .dialog_events()
+                    .remove_subscriber_by_dialog(&dialog_id);
+                self.server.dialog_layer.remove_dialog(&dialog_id);
+                break;
+            }
+            version = version.wrapping_add(1);
+            if last {
+                self.server.dialog_layer.remove_dialog(&dialog_id);
+                break;
+            }
+        }
+    }
+
     /// Build and send a SIP NOTIFY for `Event: message-summary` (RFC 3842).
     ///
     /// The body follows the `application/simple-message-summary` format.
@@ -2174,6 +2484,7 @@ impl PresenceModule {
             rsipstack::sip::Header::ContentType(rsipstack::sip::headers::ContentType::from(
                 "application/simple-message-summary",
             )),
+            allow_events_header(),
         ];
 
         match tokio::time::timeout(
@@ -2199,6 +2510,111 @@ impl PresenceModule {
             }
         }
     }
+
+    async fn send_dialog_notify(
+        &self,
+        entity_uri: &str,
+        dialog_id: &DialogId,
+        version: u32,
+        notify: &DialogNotify,
+    ) -> Result<()> {
+        let dialog = match self.server.dialog_layer.get_dialog(dialog_id) {
+            Some(d) if !d.state().is_terminated() => d,
+            _ => return Err(anyhow!("dialog subscription not found or terminated")),
+        };
+        let body = build_dialog_info_body(entity_uri, version, &notify.dialogs);
+        let headers = vec![
+            rsipstack::sip::Header::Event(rsipstack::sip::headers::Event::new(
+                DIALOG_EVENT_PACKAGE,
+            )),
+            rsipstack::sip::Header::SubscriptionState(
+                rsipstack::sip::headers::SubscriptionState::new(notify.subscription_state()),
+            ),
+            rsipstack::sip::Header::ContentType(rsipstack::sip::headers::ContentType::from(
+                DIALOG_INFO_CONTENT_TYPE,
+            )),
+            allow_events_header(),
+        ];
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dialog.request(
+                rsipstack::sip::Method::Notify,
+                Some(headers),
+                Some(body.into_bytes()),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(Some(response))) if notify_response_ends_subscription(&response.status_code) => {
+                Err(anyhow!("watcher answered {}", response.status_code))
+            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(anyhow!("{:?}", e)),
+            Err(_) => Err(anyhow!("dialog NOTIFY timed out")),
+        }
+    }
+}
+
+/// Build RFC 3903 §4.1 response headers (`Expires` and `SIP-ETag`) for `200 OK`
+/// to `PUBLISH`. Echoes `SIP-If-Match` when present so refresh/modify flows keep
+/// a stable entity-tag, or generates a fresh tag for initial publications.
+fn publish_ok_headers(
+    request: &rsipstack::sip::Request,
+    expires: u32,
+) -> Vec<rsipstack::sip::Header> {
+    let mut headers = vec![rsipstack::sip::Header::Expires(expires.into())];
+    if expires > 0 {
+        let etag = request
+            .headers
+            .iter()
+            .find_map(|h| match h {
+                rsipstack::sip::Header::Other(name, value)
+                    if name.eq_ignore_ascii_case("SIP-If-Match") && !value.trim().is_empty() =>
+                {
+                    Some(value.trim().to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| format!("pbx-{}", uuid::Uuid::new_v4().simple()));
+        headers.push(rsipstack::sip::Header::Other("SIP-ETag".into(), etag));
+    }
+    headers
+}
+
+/// Map RFC 4480 `<rpid:activities>` (from either `<tuple>` or `<dm:person>`)
+/// to a presence status.
+fn status_from_rpid_activities(
+    activities: &RpidActivities,
+    note: Option<&str>,
+) -> Option<PresenceStatus> {
+    if activities
+        .other
+        .iter()
+        .chain(activities.notes.iter())
+        .any(|s| is_dnd_note(&s.to_ascii_lowercase()))
+    {
+        Some(PresenceStatus::Dnd)
+    } else if activities.busy.is_some() || activities.on_the_phone.is_some() {
+        Some(PresenceStatus::Busy)
+    } else if activities.away.is_some() {
+        let note = note.unwrap_or_default();
+        let detail = note
+            .strip_prefix("away:")
+            .or_else(|| note.strip_prefix("custom:"))
+            .unwrap_or(note);
+        Some(PresenceStatus::Away(detail.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Whether a (lowercase) PIDF note or plain-text body announces Do Not
+/// Disturb — the wording desk phones put in `<note>` when DND is switched on.
+fn is_dnd_note(lower: &str) -> bool {
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "dnd")
+        || lower.contains("do not disturb")
+        || lower.contains("do-not-disturb")
+        || lower.contains("donotdisturb")
 }
 
 /// Build a PIDF-XML body (RFC 3863 + RFC 4480 RPID) from a presence state.
@@ -2361,6 +2777,63 @@ mod tests {
             .handle_locator_event(LocatorEvent::Registered(loc), &EventSource::Local)
             .await;
         assert_eq!(manager.get_state(ext).status, PresenceStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn dnd_presence_drives_the_busy_blf_dialog() {
+        use crate::proxy::dialog_event::{DialogInfoState, DialogSubscriber};
+        let manager = PresenceManager::new(None);
+        let events = manager.dialog_events().clone();
+        events.set_configured(true);
+        events.set_module_active(true);
+        events.set_dnd_busy(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        events.add_subscriber(
+            "1002",
+            DialogSubscriber {
+                aor: Uri::try_from("sip:1001@localhost").unwrap(),
+                dialog_id: DialogId {
+                    call_id: "blf".to_string(),
+                    local_tag: "l".to_string(),
+                    remote_tag: "r".to_string(),
+                },
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(600),
+                queue: tx,
+            },
+        );
+        assert!(rx.try_recv().unwrap().dialogs.is_empty());
+
+        let state = |status| PresenceState {
+            status,
+            ..Default::default()
+        };
+        manager
+            .update_state("1002", state(PresenceStatus::Dnd), &EventSource::Local)
+            .await;
+        let notify = rx.try_recv().unwrap();
+        assert_eq!(notify.dialogs.len(), 1);
+        assert_eq!(notify.dialogs[0].dialog.state, DialogInfoState::Confirmed);
+
+        // Staying in DND sends nothing new.
+        manager
+            .update_state("1002", state(PresenceStatus::Dnd), &EventSource::Local)
+            .await;
+        assert!(rx.try_recv().is_err());
+
+        manager
+            .update_state("1002", state(PresenceStatus::Idle), &EventSource::Local)
+            .await;
+        let notify = rx.try_recv().unwrap();
+        assert_eq!(notify.dialogs[0].dialog.state, DialogInfoState::Terminated);
+        assert!(events.dialogs_of("1002").is_empty());
+
+        // A restart reports users already in DND.
+        manager
+            .states
+            .write()
+            .insert("1003".to_string(), state(PresenceStatus::Dnd));
+        manager.sync_dnd_dialogs();
+        assert_eq!(events.dialogs_of("1003").len(), 1);
     }
 
     /// Regression guard for the parking_lot migration: a panic while holding
@@ -3301,4 +3774,42 @@ mod tests {
         assert!(!body.contains("rpid:away"));
         assert!(!body.contains("rpid:on-the-phone"));
     }
+}
+
+/// The watcher of a subscription, for `Expires: 0` removals: the lowercase
+/// user part (subscriptions are matched per entity, the watcher by user).
+fn watcher_key_of(uri: &rsipstack::sip::Uri) -> String {
+    uri.user().unwrap_or_default().to_ascii_lowercase()
+}
+
+/// RFC 6665 §4.2.2: a `481` or `408` answer to a NOTIFY ends the
+/// subscription; any other response keeps it.
+fn notify_response_ends_subscription(status: &rsipstack::sip::StatusCode) -> bool {
+    matches!(
+        status,
+        rsipstack::sip::StatusCode::CallTransactionDoesNotExist
+            | rsipstack::sip::StatusCode::RequestTimeout
+    )
+}
+
+/// Whether a SUBSCRIBE's `Accept` headers admit the dialog-info body.
+/// RFC 4235 §3.5 names `application/dialog-info+xml`; baresip's dialog
+/// watcher (PR #2964) sends the shorthand `application/dialog-info` — both
+/// are accepted, as is a missing `Accept` (the package default,
+/// RFC 6665 §3.1.3).
+fn accepts_dialog_info(request: &rsipstack::sip::Request) -> bool {
+    let mut saw_accept = false;
+    for header in request.headers.iter() {
+        if let rsipstack::sip::Header::Accept(accept) = header {
+            saw_accept = true;
+            let accepted = accept
+                .value()
+                .split(',')
+                .any(|range| range.trim().to_ascii_lowercase().starts_with("application/dialog-info"));
+            if !accepted {
+                return false;
+            }
+        }
+    }
+    !saw_accept || true
 }

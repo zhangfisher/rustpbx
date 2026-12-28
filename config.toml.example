@@ -155,6 +155,15 @@ database_url = "sqlite://rustpbx.sqlite3"
 #     { addr = "10.0.0.2", sip_port = 5060, ami_port = 8080 },
 # ]
 
+# Scheduled report maintenance on this node: core daily CDR rollup
+# (`rustpbx_cdr_daily`) and CC hourly skill-group stats calibration
+# (`cc_skill_group_hourly_stats`). Disabled by default. Clusters sharing one
+# database should enable it on exactly one node via this file or
+# Console -> Reports -> Scheduled reports. The flag is hot-reloaded from this
+# file on the next scheduler poll.
+[reporting]
+enabled = false
+
 [console]
 #session_secret = "please_change_me_to_a_random_secret"
 base_path = "/console"
@@ -190,10 +199,13 @@ allows = ["127.0.0.1", "::1", "10.0.0.0/8"]
 
 [graceful_shutdown]
 # Drain-then-exit shared by SIGTERM/SIGINT (docker stop / systemctl
-# stop) and AMI POST /ami/v1/shutdown: out-of-dialog requests get 503,
-# OPTIONS/health report 500 (the front LB stops routing here), active
-# calls finish, then the process exits.
-# Fallback wait for active calls before force exit (0 = wait forever).
+# stop) and AMI POST /ami/v1/shutdown: new calls are rejected (503),
+# OPTIONS/health report 500 (the front LB stops routing here), idle
+# WebSocket connections are disconnected so their clients re-home onto
+# the surviving nodes, active calls finish, then the process exits.
+# Fallback wait for active calls before the remaining ones are hung up
+# through their sessions (CDRs complete) and the process exits
+# (0 = wait forever).
 drain_timeout_secs = 300
 # Boot straight into the draining hold (maintenance; off by default).
 # enabled_at_startup = false
@@ -284,12 +296,14 @@ media_proxy = "auto"
 # session_expires = 600
 
 # Default hold music played to the held party when an agent puts a call on
-# hold. Resolution order: explicit hold command -> per-call X-Hold-Music SIP
-# header -> skill-group metadata.hold_music (CC addon) -> this setting ->
-# built-in default (sounds/phone-calling.wav). Accepts a file path under
-# config/sounds (e.g. "sounds/phone-calling.wav") or an http(s) URL.
-# Hot-reloadable. Note: queue wait music while callers wait in a dialplan
-# queue is configured separately per queue ([queue.hold] in config/queue/*.toml).
+# hold. Resolution order: explicit hold command -> per-call RFC 7433 UUI
+# `hold-music=` parameter (legacy X-Hold-Music SIP header still accepted
+# during the transition window) -> skill-group metadata.hold_music (CC
+# addon) -> this setting -> built-in default (sounds/phone-calling.wav).
+# Accepts a file path under config/sounds (e.g. "sounds/phone-calling.wav")
+# or an http(s) URL. Hot-reloadable. Note: queue wait music while callers
+# wait in a dialplan queue is configured separately per queue ([queue.hold]
+# in config/queue/*.toml).
 # hold_music = "sounds/phone-calling.wav"
 
 # Blind transfer signalling mode. false (default) = B2BUA: the PBX dials the
@@ -299,6 +313,14 @@ media_proxy = "auto"
 # the PBX automatically falls back to the B2BUA path. Transfers issued with
 # wait_for_result=true always use B2BUA. Hot-reloadable.
 # blind_transfer_use_refer = false
+
+# Direct calls to an extension whose presence is "dnd" (set by the phone via
+# SIP PUBLISH, e.g. a PIDF note "Do Not Disturb", or by the CC addon):
+#   "ignore" (default) - DND is informational only, the phone rings.
+#   "busy"             - fail with 486 Busy Here without ringing, so
+#                        call-forward-on-busy and the voicemail fallback apply.
+# Queues skip DND agents either way. Hot-reloadable.
+# dnd_action = "ignore"
 # Base directory for generated routing/trunk/ACL files
 generated_dir = "./config"
 routes_files = ["config/routes/*.toml"]
@@ -357,6 +379,10 @@ type = "extension"
 # secret = "your-shared-hs256-secret"
 # user_id_claim = "userId"
 # check_local_user = false
+# SIP token carrier: `Authorization: Bearer <token>` on REGISTER/INVITE is
+# the standard carrier; the legacy custom header (name configurable via
+# sip_header_name, default "X-Auth-Token") is still accepted during the
+# transition window with a warning. WS tokens ride ?token= on the URL.
 # Enable dev-console JWT/PhoneAuth token mint endpoints (POST /api/cc/dev/*).
 # Defaults to false — production should keep this off.
 # dev_mint_enabled = true
@@ -407,7 +433,8 @@ type = "extension"
 #
 # Tip: enable [proxy.jwt_auth] above with the SAME secret so the SIP/WS
 # chain accepts SSO tokens without extra plumbing:
-#   X-Auth-Token on REGISTER, ?token= on the WebSocket URL.
+#   Authorization: Bearer on REGISTER, ?token= on the WebSocket URL
+#   (legacy X-Auth-Token header accepted during the transition window).
 
 # Audio codec allowlist (e.g. PCMU, PCMA, G722, OPUS, G729).
 #
@@ -431,6 +458,12 @@ type = "extension"
 #     implemented); reserved for future H264↔VP8 conversion.
 # Set per-trunk via trunk.video_policy, or globally here.
 # video_policy = "pass_through"
+
+# T.38 fax relay (mode B, DEC-6): per-trunk `trunk.t38_relay = true` terminates
+# the `m=image` UDPTL m-line on PBX relay sockets and pumps datagrams between
+# the far ends (the T.30 session runs end to end; the PBX stays datagram-level).
+# Unset/false strips the image m-line from anchored answers (M0 safety): both
+# ends keep the negotiated audio codec instead of dying into a T.38 black hole.
 
 # ── Recording ─────────────────────────────────────────────────────────────────
 # [recording].enabled is the master switch for whether media is recorded.
@@ -912,15 +945,20 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # to = ["ops@example.com"]         # default recipients
 # timeout_secs = 10
 
-# ── Security: auth-failure bans and alerts ────────────────────────────────────
+# ── Security: auth-failure bans, challenge-flood protection and alerts ───────
+# Enabled by default even when this section is absent (hot-reloadable via
+# `POST /ami/v1/reload {"sections":["security"]}` and the console settings page).
 #
-# [security]
 # [security.bans]
-# enabled = true
+# enabled = true                   # false disables counting AND enforcement
 # max_failures = 5                 # failures within window_secs triggers a ban
-# window_secs = 300
-# ban_durations_secs = [300, 900, 3600]   # escalating ban ladder
-# protected_cidrs = ["10.0.0.0/8"]        # never banned
+# window_secs = 600
+# ban_durations_secs = [3600, 86400, 604800]   # escalating ban ladder
+# protected_cidrs = ["10.0.0.0/8"]             # never banned (hot update unblocks)
+# challenge_settle_secs = 15       # unauthenticated 401/407 with no matching
+#                                  # successful retry within this window counts
+#                                  # as one failure; 0 disables this accounting
+# reconcile_interval_secs = 30     # cluster ban-state DB reconcile (0 = off)
 #
 # [security.alerts]
 # webhook_url = "https://hooks.example.com/xyz"   # ban/alert notifications
@@ -949,3 +987,32 @@ subdirs = "daily"  # "none" | "daily" | "hourly"
 # url = "ws://127.0.0.1:9100"
 # protocol = "pcm"
 # sample_rate = 8000
+#
+# Plain-WebSocket endpoints route by query and authenticate by header — both
+# configurable per preset (merged with the OpenAI model/auth when set):
+# [[realtime]]
+# name = "custom-ws"
+# url = "wss://agent.example.com/call"
+# protocol = "pcm"
+# sample_rate = 8000
+# [realtime.query]
+# agent_id = "a-7"
+# lang = "zh"
+# [realtime.headers]
+# X-Api-Key = "secret"
+#
+# Prompt template variables (substituted when the app starts, every start
+# path): {{caller}}, {{callee}}, {{time}} (server-local) and
+# {{headers.NAME}} (original INVITE header, case-insensitive; missing →
+# empty). Unknown placeholders stay verbatim.
+# instructions = "You are calling about order {{headers.X-Order-Id}}. Now is {{time}}."
+#
+# Tools the AI may invoke (`[realtime.tools.<name>]`). Builtin `hangup`
+# ends the call after the model says goodbye; any other name is reported
+# to the business side as a RWI `function_call` realtime event and
+# acknowledged so the conversation continues.
+# [realtime.tools.hangup]
+# [realtime.tools.create_ticket]
+# description = "Create a support ticket for this caller"
+# [realtime.tools.create_ticket.parameters.properties.summary]
+# type = "string"

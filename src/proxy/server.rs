@@ -33,6 +33,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::sip::{Auth, Param, Transport};
 use rsipstack::{
@@ -105,6 +106,14 @@ pub struct SipServerInner {
     /// each call clones and stringifies thousands of remote addresses.
     pub local_listen_addrs: Vec<(String, Option<u16>)>,
     pub dialog_layer: Arc<DialogLayer>,
+    /// Drain-time idle-connection registry: close handles + Call-ID
+    /// attribution for every bridged WS/WSS connection. Populated by ws.rs;
+    /// consumed by the eviction loop the drain starts.
+    pub drain_conns: Arc<crate::proxy::drain::DrainConns>,
+    /// Idempotence guard for the eviction loop: drain mode can be entered
+    /// from several entry points (signal, AMI /shutdown, boot flag) and the
+    /// loop must spawn exactly once per process.
+    pub drain_eviction_started: std::sync::atomic::AtomicBool,
     pub create_route_invites: Vec<FnCreateRouteInvite>,
     pub ignore_out_of_dialog_request: bool,
     pub locator_events: Option<LocatorEventSender>,
@@ -123,8 +132,7 @@ pub struct SipServerInner {
     /// materializing here (observed: sipbot accepts the REFER and NOTIFYs
     /// 200 vacuously) — the transfer must fall back to the transfer room
     /// instead of tearing down both original dialogs and killing the media.
-    pub(crate) relayed_refer_replacements:
-        parking_lot::Mutex<HashMap<String, std::time::Instant>>,
+    pub(crate) relayed_refer_replacements: DashMap<String, std::time::Instant>,
     pub frequency_limiter: Option<Arc<dyn FrequencyLimiter>>,
     pub call_record_hooks: Arc<Vec<Box<dyn crate::callrecord::CallRecordHook>>>,
     pub runnings_tx: Arc<AtomicUsize>,
@@ -172,6 +180,14 @@ pub struct SipServerInner {
     /// Backend selected by `[cluster].session_registry_backend`; no-op when
     /// cluster is not configured.
     pub session_registry: crate::call::runtime::SessionRegistryRef,
+    /// The SAME registry behind a TTL+LRU read cache, consulted by the
+    /// owner-routed forwarding paths only. Everything that must observe the
+    /// registry the moment this node itself writes it (session lifecycle,
+    /// consult routing, cc owner routing, e2e polling) reads
+    /// `session_registry` directly; the cache exists because a forwarded
+    /// userdata op behind a caller budget of three seconds cannot afford one
+    /// or two shared-DB point queries per request (perf review A060/A062).
+    pub forward_registry: crate::call::runtime::SessionRegistryRef,
     /// Keeps the owning node's sessions alive (single batch update per tick).
     /// Mutex-wrapped so the rolling handover can stop the heartbeat without
     /// owning the server struct (`RollingRuntime::begin_handover`).
@@ -477,6 +493,14 @@ impl SipServerBuilder {
 
     pub fn with_locator(mut self, locator: Box<dyn Locator>) -> Self {
         self.locator = Some(locator);
+        self
+    }
+
+    /// Pre-built data context (trunk registrar, NAT inspector, session-id
+    /// correlation): lets a test harness share ONE context across two server
+    /// instances the way a cluster pair does in production.
+    pub fn with_data_context(mut self, data_context: Arc<ProxyDataContext>) -> Self {
+        self.data_context = Some(data_context);
         self
     }
 
@@ -1079,25 +1103,38 @@ impl SipServerBuilder {
         // Seed the global session-id generator from config. Invalid lengths
         // are clamped into the legal band (defaults keep the legacy 32-hex
         // behaviour when the keys are absent).
-        let session_id_length = crate::call::session_id::init_settings(
-            config.session_id_length,
-            config.session_id_header_mode,
-            config.session_id_inherit_callid,
-            config.session_id_default_header.clone(),
-        );
-        if session_id_length != config.session_id_length {
-            warn!(
-                configured = config.session_id_length,
-                effective = session_id_length,
-                "proxy.session_id_length out of range, clamped"
+        //
+        // Test-world guard: every test-server build runs this seed, and the
+        // config default is `Native` mode — so a parallel server build would
+        // re-seed the process-global mid-test and flip the wire-format
+        // expectations of a settings-dependent test that holds the serial
+        // lock (`session_id::settings_test_lock`). Skip the seed while the
+        // lock is held; production boot is single-shot and unaffected.
+        #[cfg(test)]
+        let seed_allowed = !crate::call::session_id::settings_test_lock_held();
+        #[cfg(not(test))]
+        let seed_allowed = true;
+        if seed_allowed {
+            let session_id_length = crate::call::session_id::init_settings(
+                config.session_id_length,
+                config.session_id_header_mode,
+                config.session_id_inherit_callid,
+                config.session_id_default_header.clone(),
             );
-        } else if session_id_length != crate::call::session_id::LENGTH_MAX {
-            info!(
-                length = session_id_length,
-                mode = ?config.session_id_header_mode,
-                inherit_callid = config.session_id_inherit_callid,
-                "session id generator configured"
-            );
+            if session_id_length != config.session_id_length {
+                warn!(
+                    configured = config.session_id_length,
+                    effective = session_id_length,
+                    "proxy.session_id_length out of range, clamped"
+                );
+            } else if session_id_length != crate::call::session_id::LENGTH_MAX {
+                info!(
+                    length = session_id_length,
+                    mode = ?config.session_id_header_mode,
+                    inherit_callid = config.session_id_inherit_callid,
+                    "session id generator configured"
+                );
+            }
         }
 
         if let Some(t1_timer) = config.t1_timer {
@@ -1458,6 +1495,15 @@ impl SipServerBuilder {
                 ),
             }
         };
+        // The forwarding path's cached view of the same registry. Built for
+        // whichever backend was selected (caching a noop/memory backend is
+        // harmless and uniform); `session_registry` itself stays uncached.
+        let forward_registry: crate::call::runtime::SessionRegistryRef =
+            crate::proxy::cluster_forward::CachingSessionRegistry::new(
+                session_registry.clone(),
+                crate::proxy::cluster_forward::REGISTRY_CACHE_TTL,
+                crate::proxy::cluster_forward::REGISTRY_CACHE_CAPACITY,
+            );
 
         // Create trunk health state map BEFORE inner so inner.trunk_health is populated
         // (the health loop itself is spawned after inner since it needs endpoint/cancel_token).
@@ -1513,6 +1559,8 @@ impl SipServerBuilder {
                 addrs
             },
             dialog_layer,
+            drain_conns: Arc::new(crate::proxy::drain::DrainConns::new()),
+            drain_eviction_started: std::sync::atomic::AtomicBool::new(false),
             dialplan_inspectors: Arc::new(parking_lot::RwLock::new(self.dialplan_inspectors)),
             create_route_invites: self.create_route_invites,
             ignore_out_of_dialog_request: self.ignore_out_of_dialog_request,
@@ -1527,7 +1575,7 @@ impl SipServerBuilder {
             }),
             sip_flow,
             active_call_registry,
-            relayed_refer_replacements: parking_lot::Mutex::new(HashMap::new()),
+            relayed_refer_replacements: DashMap::new(),
             frequency_limiter: self.frequency_limiter,
             call_record_hooks: Arc::new(self.call_record_hooks),
             runnings_tx: Arc::new(AtomicUsize::new(0)),
@@ -1554,6 +1602,7 @@ impl SipServerBuilder {
                 .unwrap_or_default(),
             cluster_self_addr,
             session_registry,
+            forward_registry,
             session_registry_heartbeat,
             trunk_health: self.trunk_health.clone(),
             session_hooks: Arc::new(self.session_hooks),
@@ -2397,12 +2446,65 @@ impl SipServerInner {
         let config = crate::config::Config::load_async(config_path)
             .await
             .map_err(|e| anyhow!("Failed to load config: {e}"))?;
+        let parts = self.reload_proxy_config_loaded(config).await?;
+        Ok(Self::format_proxy_reload_message(&parts))
+    }
+
+    pub(crate) fn format_proxy_reload_message(parts: &[String]) -> String {
+        if parts.is_empty() {
+            "Proxy config reloaded (no changes detected)".to_string()
+        } else {
+            tracing::info!(changed = %parts.join(", "), "Proxy config hot-reloaded");
+            format!("Proxy config applied: {}", parts.join(", "))
+        }
+    }
+
+    /// Apply a freshly parsed `Config` to the live proxy/platform slots.
+    /// Validates hot-reloaded settings fail-closed before mutating live state.
+    pub(crate) async fn reload_proxy_config_loaded(
+        &self,
+        config: crate::config::Config,
+    ) -> Result<Vec<String>> {
+        // Validate top-level hot-reloaded settings before mutating any live state.
+        if let Some(level) = config
+            .log_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::log_reload::validate_level(level).map_err(|e| anyhow!("{e}"))?;
+        }
 
         let mut new_proxy = config.proxy.clone();
         if new_proxy.recording.is_none() {
             new_proxy.recording = config.recording.clone();
         }
         new_proxy.ensure_recording_defaults();
+        if let Some(ref policy) = new_proxy.recording {
+            crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)?;
+        }
+        let security = config.security.clone().unwrap_or_default();
+        crate::security::BanStore::validate_security_config(&security).map_err(|e| anyhow!("{e}"))?;
+
+        let security_changed = if let Some(bans) = self.bans.as_ref() {
+            let old_cfg = bans.config_snapshot();
+            let old_hook = bans.webhook_url_snapshot();
+            let old_sig = format!("{:?}|{:?}", old_cfg, old_hook);
+            let mail = config.mail.as_ref().and_then(|mail_config| {
+                crate::mail::transport_from_config(Some(mail_config))
+                    .map(|transport| (transport, mail_config.to.clone()))
+            });
+            bans.apply_config(&security, mail)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let new_sig = format!(
+                "{:?}|{:?}",
+                security.bans, security.alerts.webhook_url
+            );
+            old_sig != new_sig
+        } else {
+            false
+        };
 
         let old_proxy = self.proxy_config.load();
         let new_arc = Arc::new(new_proxy.clone());
@@ -2492,6 +2594,9 @@ impl SipServerInner {
         {
             parts.push("dos".to_string());
         }
+        if security_changed {
+            parts.push("security".to_string());
+        }
         if old.session_timer != new_proxy.session_timer
             || old.session_timer_always != new_proxy.session_timer_always
             || old.session_expires != new_proxy.session_expires
@@ -2550,14 +2655,16 @@ impl SipServerInner {
         if format!("{:?}", old.locator_webhook) != format!("{:?}", new_proxy.locator_webhook) {
             parts.push("locator_webhook".to_string());
         }
+        // Auth/user backends and HttpCallRouter are built once at startup
+        // (see SipServerBuilder::build); mark them honestly as restart-required.
         if format!("{:?}", old.jwt_auth) != format!("{:?}", new_proxy.jwt_auth) {
-            parts.push("jwt_auth".to_string());
+            parts.push("jwt_auth (restart required)".to_string());
         }
         if format!("{:?}", old.user_backends) != format!("{:?}", new_proxy.user_backends) {
-            parts.push("user_backends".to_string());
+            parts.push("user_backends (restart required)".to_string());
         }
         if format!("{:?}", old.http_router) != format!("{:?}", new_proxy.http_router) {
-            parts.push("http_router".to_string());
+            parts.push("http_router (restart required)".to_string());
         }
         if old.ua_white_list != new_proxy.ua_white_list
             || old.ua_black_list != new_proxy.ua_black_list
@@ -2606,24 +2713,104 @@ impl SipServerInner {
                 .store(Arc::new(config.rwi_webhook.clone()));
         }
 
-        if parts.is_empty() {
-            Ok("Proxy config reloaded (no changes detected)".to_string())
-        } else {
-            tracing::info!(changed = %parts.join(", "), "Proxy config hot-reloaded");
-            Ok(format!("Proxy config applied: {}", parts.join(", ")))
+        let prev_trust_forward =
+            crate::handler::middleware::clientaddr::forwarded_headers_trusted();
+        if prev_trust_forward != config.trust_forward_headers {
+            crate::handler::middleware::clientaddr::set_trust_forwarded_headers(
+                config.trust_forward_headers,
+            );
+            tracing::info!(
+                trust_forward_headers = config.trust_forward_headers,
+                "trust_forward_headers hot-reloaded"
+            );
+            parts.push("trust_forward_headers".to_string());
+        }
+
+        if crate::log_reload::sync_configured_log_level(config.log_level.as_deref())
+            .map_err(|e| anyhow!("{e}"))?
+        {
+            parts.push("log_level".to_string());
+        }
+
+        if format!("{:?}", old.recording) != format!("{:?}", new_proxy.recording) {
+            parts.push("recording".to_string());
+        }
+
+        Ok(parts)
+    }
+
+    /// The server-wide recording policy in force — the ONE resolver every
+    /// consumer goes through (dialplan builder, session install path,
+    /// conference scope check, originate ringback, CDR reporting).
+    ///
+    /// Source: the live `[recording]` slot. The slot is seeded from the
+    /// config file at boot (`[proxy.recording]`, else top-level
+    /// `[recording]`) and rewritten by the console recording settings and by
+    /// every reload path, so it always holds the policy in force;
+    /// `proxy_config.recording` is the fallback for a server built without
+    /// the slot (tests, embedded callers).
+    pub fn base_recording_policy(&self) -> Option<RecordingPolicy> {
+        self.recording_policy
+            .load()
+            .as_ref()
+            .clone()
+            .or_else(|| self.proxy_config.load().recording.clone())
+    }
+
+    /// The policy a call is recorded under: the server-wide policy with the
+    /// call's route-layer overrides (`[route]` hint / trunk / queue
+    /// `recording` block) merged on top.
+    ///
+    /// Override rules, low → high; a higher layer wins only where it is set:
+    ///
+    /// 1. the config file (`[proxy.recording]`, else `[recording]`);
+    /// 2. the console recording settings — these rewrite the live slot and
+    ///    so replace layer 1 as a whole;
+    /// 3. the call's route layer — [`RecordingPolicy::merge_with`]: every
+    ///    `Some` / non-empty field wins, and `scopes` merge per key, so a
+    ///    route may flip one scope without restating the rest.
+    ///
+    /// Per-call requests (RWI `record.start`, app recordings, the CC agent
+    /// segment) are not layers of this chain: they start their own segments
+    /// on top of whatever this resolves to.
+    pub fn effective_recording_policy(
+        &self,
+        overrides: Option<&RecordingPolicy>,
+    ) -> Option<RecordingPolicy> {
+        match (self.base_recording_policy(), overrides) {
+            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
+            (None, Some(overrides)) => Some(overrides.clone()),
+            (Some(base), None) => Some(base),
+            (None, None) => None,
         }
     }
 
     /// Hot-reload recording policy from the on-disk configuration. New calls
     /// will use the updated policy immediately; existing calls are unaffected.
+    /// Fails closed if an enabled S3/HTTP upload target cannot be built.
     pub async fn reload_recording_settings(&self, config_path: &str) -> Result<String> {
         let config = crate::config::Config::load_async(config_path)
             .await
             .map_err(|e| anyhow!("Failed to load config: {e}"))?;
 
-        let new_policy = config.proxy.recording.or(config.recording);
+        let mut new_policy = config.proxy.recording.or(config.recording);
+        if let Some(ref mut policy) = new_policy {
+            if policy.path.is_none() {
+                policy.path = Some(crate::config::default_config_recorder_path());
+            }
+            crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)?;
+        }
 
         self.recording_policy.store(Arc::new(new_policy.clone()));
+
+        // Keep `proxy_config.recording` in sync so callers that fall back from
+        // `recording_policy` to `proxy_config.recording` cannot resurrect a
+        // cleared policy from boot.
+        let mut updated_proxy = (**self.proxy_config.load()).clone();
+        updated_proxy.recording = new_policy.clone();
+        let updated_proxy = Arc::new(updated_proxy);
+        self.proxy_config.store(updated_proxy.clone());
+        self.data_context.update_config(updated_proxy);
 
         if let Some(ref policy) = new_policy {
             if policy.enabled.unwrap_or(false) {
@@ -3358,6 +3545,9 @@ mod contact_uri_tests {
         use crate::proxy::tests::common::create_test_server;
         use std::io::Write;
 
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let (server, _) = create_test_server().await;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3402,6 +3592,10 @@ max_ring_time = 45
         use crate::proxy::tests::common::create_test_server;
         use std::io::Write;
 
+        let (_log_guard, _layer) =
+            crate::log_reload::TestLogFilterGuard::install(crate::log_reload::LevelSpec::configured(None), None);
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let (server, config) = create_test_server().await;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3427,6 +3621,67 @@ max_ring_time = 45
             msg.contains("no changes detected"),
             "expected no-op message, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn reload_proxy_config_hot_reloads_trust_forward_headers_and_log_level_and_fails_closed() {
+        use crate::handler::middleware::clientaddr::{
+            TrustForwardedHeadersGuard, forwarded_headers_trusted,
+        };
+        use crate::log_reload::{LevelSpec, TestLogFilterGuard, status};
+        use crate::proxy::tests::common::create_test_server;
+
+        let (_log_guard, _layer) = TestLogFilterGuard::install(LevelSpec::configured(None), None);
+        let _trust_guard = TrustForwardedHeadersGuard::set(false);
+        let (server, _) = create_test_server().await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rustpbx.toml");
+
+        // 1. Flip trust_forward_headers on and raise log_level to debug.
+        std::fs::write(
+            &path,
+            "trust_forward_headers = true\nlog_level = \"debug\"\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let msg = server
+            .reload_proxy_config(path.to_str().unwrap())
+            .await
+            .expect("valid reload");
+        assert!(msg.contains("trust_forward_headers"), "{msg}");
+        assert!(msg.contains("log_level"), "{msg}");
+        assert!(forwarded_headers_trusted());
+        assert_eq!(status().active, "debug");
+        assert_eq!(status().configured, "debug");
+
+        // 2. Malformed log_level fails closed BEFORE mutating trust_forward_headers.
+        std::fs::write(
+            &path,
+            "trust_forward_headers = false\nlog_level = \"info,bad[\"\n[proxy]\naddr = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        let err = server
+            .reload_proxy_config(path.to_str().unwrap())
+            .await
+            .expect_err("invalid log_level must fail closed");
+        assert!(err.to_string().contains("Invalid log level"), "{err}");
+        assert!(
+            forwarded_headers_trusted(),
+            "failed reload must leave trust_forward_headers untouched"
+        );
+        assert_eq!(status().active, "debug");
+
+        // 3. Clearing log_level and turning trust_forward_headers off both apply.
+        std::fs::write(&path, "trust_forward_headers = false\n[proxy]\naddr = \"0.0.0.0\"\n")
+            .unwrap();
+        let msg = server
+            .reload_proxy_config(path.to_str().unwrap())
+            .await
+            .expect("clear reload");
+        assert!(msg.contains("trust_forward_headers"), "{msg}");
+        assert!(msg.contains("log_level"), "{msg}");
+        assert!(!forwarded_headers_trusted());
+        assert_eq!(status().active, "info");
     }
 
     /// The live sipflow slot is shared with the app-level upload hooks and

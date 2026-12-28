@@ -42,6 +42,7 @@ fn create_queue_proxy_config(port: u16) -> ProxyConfig {
     config.queues.insert("support".to_string(), queue_config);
 
     let route = RouteRule {
+        direction: Default::default(),
         name: "route_to_support".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -91,6 +92,7 @@ async fn test_call_queue_routing_e2e() -> Result<()> {
     let server = E2eTestServer::start_with_inject(
         create_queue_proxy_config(portpicker::pick_unused_port().unwrap_or(15060)),
         E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
             queue_enricher: None,
             rtp_config: None,

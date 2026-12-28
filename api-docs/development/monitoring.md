@@ -32,7 +32,7 @@ PBX **不会替你外呼一条主管腿**，`supervisor_call_id` / `target_call_
 |---|---|---|
 | `supervisor_call_id` | ✅ | 主管腿的 Call-ID 或 `session_id` |
 | `target_call_id` | ✅ | 被督导坐席通话的 Call-ID 或 `session_id` |
-| `agent_leg` | whisper / barge 可选 | 显式指定坐席腿；同时让督导事件扇出给坐席侧连接 |
+| `agent_leg` | whisper / barge 可选 | 被督导通话里的坐席腿名（`"caller"` / `"callee"`）。whisper 用它定向耳语（只有该腿听到主管，缺省 callee 优先）；barge 忽略其媒体语义（三方互闻）；同时让督导事件扇出给坐席侧连接 |
 
 ## 命令示例
 
@@ -84,6 +84,8 @@ supervisor.stop      ← 客户安抚完：退出，坐席继续
 | `supervisor_mode_stopped` | 督导结束 | 同上 |
 
 事件扇出给三方 owner 连接：主管腿、被督导通话、（指定了 `agent_leg` 时的）坐席腿——坐席大屏、质检系统订阅任意一方即可感知督导状态。此外每次督导动作都会写一条 `supervisor_action` 审计日志（含动作、双方 call_id、结果），供后台审计。
+
+**失败可见**：`*_started` 事件只在媒体切换真正落地后广播。会话层执行失败（腿名失效、桥接失败等）时命令响应直接返回错误（如 `CommandFailed("Leg not found: …")`），不再出现「响应成功、事件已广播、媒体却没有变化」的假成功。
 
 ## 常见问题
 

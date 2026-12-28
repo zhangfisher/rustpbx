@@ -4,11 +4,20 @@
 
 Controls how RTP traffic is handled. Configurable at two levels:
 
-### Server-level (`[proxy]`)
+### Server-level (top-level & `[proxy]`)
 
 Sets the default for all calls. Trunk-level config overrides this when present.
 
 ```toml
+# Top-level keys, set before the [proxy] section
+# RTP external IP
+# external_ip = "203.0.113.1"   # IP advertised in SDP c=/o= and ICE candidates
+# auto_external_ip = "http://ifconfig.me"  # Auto-detect external IP
+
+# RTP port range
+# rtp_start_port = 10000
+# rtp_end_port   = 20000
+
 [proxy]
 # Modes: 
 # - "auto": Bridge RTP only when necessary (e.g. WebRTC <-> UDP, or NAT detected)
@@ -19,16 +28,7 @@ Sets the default for all calls. Trunk-level config overrides this when present.
 media_proxy = "auto"
 
 # Codec Negotiation
-codecs = ["opus", "pcmu", "pcma", "g729"]
-
-# RTP external/bind IP
-# external_ip = "203.0.113.1"   # IP advertised in SDP c=/o= and ICE candidates
-# auto_external_ip = "http://ifconfig.me"  # Auto-detect external IP
-# bind_ip = "0.0.0.0"           # Local RTP socket bind address
-
-# RTP port range
-# rtp_start_port = 10000
-# rtp_end_port   = 20000
+audio_codecs = ["opus", "pcmu", "pcma", "g729"]
 
 # Latching (learn callee's actual RTP address from first received packet)
 # enable_latching = true
@@ -58,7 +58,7 @@ media_mode = "force_transcode"
 external_ip = "100.64.10.1"
 bind_ip = "100.64.10.2"
 
-# Codecs (overrides server-level codecs)
+# Codecs (overrides server-level audio_codecs)
 codec = ["opus", "pcmu"]
 ```
 
@@ -122,12 +122,6 @@ correctly with NAT'd endpoints without needing explicit SDP rewriting.
 [proxy]
 enable_latching = true
 latching_probation_max_packets = 6
-```
-
-**Per-trunk override:**
-```toml
-[proxy.trunks.example]
-enable_latching = false
 ```
 
 ### ICE-lite (`ice_lite`)
@@ -361,6 +355,72 @@ auto_start = true
 ```
 
 File recording settings also apply to on-demand recording. Per-call overrides take precedence over the server recording policy. An explicit `samplerate` (8000–192000 Hz) selects resampled 16-bit PCM WAV; omitting it preserves the codec-based WAV output. `ptime` must be positive and controls file flushing, not RTP packetization. `stereo_mode = "external_left"` places the external party on the left channel of stereo recordings and `stereo_mode = "external_right"` on the right (the mirror) — both resolved per call from the inbound trunk context, the call direction (realm-derived), and the originate topology — falling back to caller-left / caller-right respectively when both sides are internal or both external. These settings do not change SipFlow packet capture (sipflow recordings honour `stereo_mode` by swapping capture legs, so exports inherit it).
+
+### Per-scope decisions (`[recording.scopes]`)
+
+Decide recording per kind of call, instead of — or on top of — the `directions` /
+`caller_*` / `callee_*` selectors:
+
+```toml
+[recording]
+enabled = true
+
+[recording.scopes]
+whole_call = false                 # every call, whatever its shape
+extension_to_extension = true      # calls between two local users
+three_way = true                   # calls that grow into a conference
+cluster_child_leg = false          # legs adopted from a cluster peer
+agent_leg = true                   # (contact center) the agent's own leg
+```
+
+A call is classified once, when it is set up; joining a conference re-checks it. The most
+specific scope that is set decides outright, and only when none is set do the selectors
+above apply — so a policy without `scopes` behaves exactly as before.
+
+- `extension_to_extension` narrows `whole_call` for internal calls only.
+- `three_way = false`: conferences are not recorded. `three_way = true`: the conference is
+  recorded as **one** file, by the first session to join that has a recording of its own;
+  the other participants end their own recordings when they join.
+- `cluster_child_leg`: in a cluster, a queue's agent leg this node took for a call another
+  node dispatched. **One whole-call recording per call, made by the node that owns the call:**
+  when the dispatching node has the call's full-call recorder running it says so on the leg,
+  and this node records nothing of it — neither a second full-call file nor, for the contact
+  center, an agent segment on top of it. Only when the dispatching node does not record the
+  call do this node's own rules apply to the leg. `cluster_child_leg = true` asks this node
+  for a copy of its leg regardless; `false` never records one. Both nodes need this version:
+  a leg from an older dispatcher is recorded by this node's rules, as before.
+- `agent_leg` (contact center builds): whether an agent's leg is recorded as its own
+  segment. It yields when the call's full-call auto recorder is configured to run (a
+  segment is never stacked on it), and — once set — it decides over the console recording
+  toggle and the `cc.toml` default.
+
+**Note:** `whole_call = true` is an explicit "record everything". It covers conferences
+too, which then follow the single-file rule above.
+
+### Where the policy comes from (one resolver)
+
+Every consumer — the dialplan builder, the session that installs the
+recorder, the conference scope check, originate ringback, CDR reporting —
+resolves the policy through one function
+(`SipServerInner::effective_recording_policy`), so a call is recorded under
+exactly one policy. Its layers, low to high; a higher layer wins only where
+it is set:
+
+1. the configuration file (`[proxy.recording]`, else top-level `[recording]`);
+2. the console **Storage → recording** settings — these rewrite the live
+   policy and so replace layer 1 as a whole;
+3. the call's route layer — the route rule's / trunk's / queue's
+   `recording` block, merged field by field. `scopes` merge per key, so a
+   route may flip one scope without restating the rest.
+
+Per-call recordings (RWI `record.start`, app recordings, the contact-center
+agent segment) are not layers of this chain: they start their own segments
+on top of whatever it resolves to.
+
+The console renders the five known scopes as three-way switches
+(Record / Skip / Inherit) and keeps any other scope already in the file
+(an addon's own) across a save; a save that does not touch the scope block
+never rewrites `[recording.scopes]`.
 
 ### HTTP Recording Upload
 ```toml

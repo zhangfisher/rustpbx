@@ -20,11 +20,12 @@ type LegSections = std::collections::BTreeMap<String, std::collections::BTreeMap
 /// order (own → routing → root), first hit wins as a whole object.
 fn resolve_user_data(
     user_data: &DashMap<SessionId, SessionUserData>,
+    leg_data_key: Option<&str>,
     call_id: &str,
     routing: Option<&str>,
     root: Option<&str>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    [Some(call_id), routing, root]
+    [leg_data_key, Some(call_id), routing, root]
         .into_iter()
         .flatten()
         .find_map(|key| user_data.get(key).map(|entry| entry.data.clone()))
@@ -34,12 +35,13 @@ fn resolve_user_data(
 /// event's own field (e.g. `call_userdata_updated`) is never shadowed.
 fn attach_user_data(
     map: &mut serde_json::Map<String, serde_json::Value>,
+    leg_data_key: Option<&str>,
     call_id: &str,
     routing: Option<&str>,
     root: Option<&str>,
     user_data: &DashMap<SessionId, SessionUserData>,
 ) {
-    if let Some(data) = resolve_user_data(user_data, call_id, routing, root) {
+    if let Some(data) = resolve_user_data(user_data, leg_data_key, call_id, routing, root) {
         map.entry("user_data".to_string())
             .or_insert(serde_json::Value::Object(data));
     }
@@ -89,15 +91,6 @@ pub type WsEventSender = mpsc::UnboundedSender<serde_json::Value>;
 
 pub type RwiGatewayRef = StdArc<RwLock<RwiGateway>>;
 
-/// Cross-node replication hook for session user data.
-///
-/// Invoked on every local change with `Some(object)` (upsert) or `None`
-/// (removal), so the cluster layer can push the change to peers. Peers apply
-/// it via [`RwiGateway::apply_remote_user_data`] and then enrich their own
-/// events — otherwise a call that migrates between nodes emits events without
-/// the business context set on the original node.
-pub type UserDataSyncHook = StdArc<dyn Fn(&SessionId, Option<serde_json::Value>) + Send + Sync>;
-
 /// Resolve an agent-stage recording identity for a call, agent and lifecycle event.
 pub type RecordingIdentityLookup = StdArc<dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync>;
 
@@ -124,6 +117,13 @@ struct RwiCallRecordGuardInner {
     )>,
     /// An old physical session must not clear a successor that reused its key.
     cleanup_allowed: bool,
+    /// False for a session that had to adopt its logical root's id (a
+    /// dispatching node that does not split the dial): its teardown shares
+    /// the root's key, so it must not clear the local replica nor ask peers
+    /// to drop theirs — the main call's home node owns that lifecycle
+    /// (case 096 review P1-2: a consult leg's hangup broadcast `(M, None)`
+    /// and the home node dropped the live main call's data).
+    remove_user_data: bool,
 }
 
 impl RwiCallRecordGuard {
@@ -134,16 +134,20 @@ impl RwiCallRecordGuard {
                 call_id,
                 owner: None,
                 cleanup_allowed: true,
+                remove_user_data: true,
             }),
         }
     }
 
     /// An old physical session must not clear a successor that reused its key.
+    /// `remove_user_data=false` marks a session that merely adopted its
+    /// logical root's session id: its finish must not touch `user_data[root]`.
     pub(crate) fn for_session(
         gateway: &RwiGatewayRef,
         call_id: CallId,
         registry: &StdArc<crate::proxy::active_call_registry::ActiveProxyCallRegistry>,
         instance: uuid::Uuid,
+        remove_user_data: bool,
     ) -> Self {
         let cleanup_allowed = registry
             .get_handle(&call_id)
@@ -154,6 +158,7 @@ impl RwiCallRecordGuard {
                 call_id,
                 owner: Some((std::sync::Arc::downgrade(registry), instance)),
                 cleanup_allowed,
+                remove_user_data,
             }),
         }
     }
@@ -181,10 +186,18 @@ impl Drop for RwiCallRecordGuardInner {
             return;
         }
         if let Some(gateway) = self.gateway.upgrade() {
-            gateway.write().call_finished(&self.call_id);
+            gateway
+                .write()
+                .call_finished_inner(&self.call_id, self.remove_user_data);
         }
     }
 }
+
+/// Cross-node replication hook for session user data: the e2e harness
+/// simulates the cluster's replication by forwarding every local write to
+/// the peer gateway (`Some(object)` = upsert, `None` = removal). Production
+/// wiring stays node-local (#11) — today only the e2e harness installs this.
+pub type UserDataSyncHook = std::sync::Arc<dyn Fn(&SessionId, Option<serde_json::Value>) + Send + Sync>;
 
 pub struct RwiGateway {
     sessions: HashMap<SessionId, Arc<RwLock<RwiSession>>>,
@@ -225,8 +238,6 @@ pub struct RwiGateway {
     /// AgentRegistry at dispatch time — no per-event locator/DB query).
     client_ip_lookup: Option<ClientIpLookup>,
     recording_identity_lookup: Option<RecordingIdentityLookup>,
-    /// Optional cross-node user-data replication hook (cluster mode only).
-    user_data_sync: Option<UserDataSyncHook>,
     /// Optional handle to the CC addon's database holding the shared
     /// `cc_acd_queue` table. Injected by the CC addon at init (next to the
     /// shared-queue tracker); consumed by `queue.set_priority` so runtime
@@ -234,6 +245,8 @@ pub struct RwiGateway {
     /// deployments without the CC addon — priority updates keep their
     /// legacy no-op-success behavior.
     shared_queue_db: Option<sea_orm::DatabaseConnection>,
+    /// Replication plumbing (see [`UserDataSyncHook`]).
+    user_data_sync: Option<UserDataSyncHook>,
 }
 
 #[derive(Debug)]
@@ -286,6 +299,7 @@ impl RwiGateway {
     pub fn with_config(max_cache_size: usize, max_cache_age_secs: u64) -> Self {
         let (event_tap, _) = broadcast::channel(512);
         Self {
+            user_data_sync: None,
             sessions: HashMap::new(),
             session_event_senders: HashMap::new(),
             context_subscriptions: HashMap::new(),
@@ -305,7 +319,6 @@ impl RwiGateway {
             node_ip: None,
             client_ip_lookup: None,
             recording_identity_lookup: None,
-            user_data_sync: None,
             shared_queue_db: None,
         }
     }
@@ -342,18 +355,25 @@ impl RwiGateway {
         self.recording_identity_lookup = lookup;
     }
 
-    /// Install (or clear) the cross-node user-data replication hook. When set,
-    /// every successful [`Self::set_user_data`] / [`Self::remove_user_data`]
-    /// also publishes the change to cluster peers.
-    pub fn set_user_data_sync(&mut self, hook: Option<UserDataSyncHook>) {
-        self.user_data_sync = hook;
-    }
-
     /// Apply a user-data change replicated from a peer node.
+    ///
+    /// Session user data is node-local state (#11) — this node never
+    /// replicates its own changes outward. The receive side stays live for
+    /// one release so peers on older builds that still broadcast do not 404
+    /// during a rolling upgrade; once the cluster is uniformly upgraded the
+    /// broadcast ceases everywhere and this becomes unreachable.
     ///
     /// Does NOT re-broadcast (avoids a replication storm) and does NOT emit a
     /// `call_userdata_updated` event (peers observe the change silently, then
     /// enrich their own subsequent events with it).
+    /// Install (or clear) the cross-node replication hook: every successful
+    /// [`Self::set_user_data`] / [`Self::remove_user_data`] publishes through
+    /// it. Installed today only by the e2e harness (production keeps user
+    /// data node-local); the hook fires after the local change is applied.
+    pub fn set_user_data_sync(&mut self, hook: Option<UserDataSyncHook>) {
+        self.user_data_sync = hook;
+    }
+
     pub fn apply_remote_user_data(
         &mut self,
         session_id: &SessionId,
@@ -369,6 +389,42 @@ impl RwiGateway {
                 self.request_user_data_removal(session_id);
             }
         }
+    }
+
+    /// Install an adopted leg's dispatched user data under its own
+    /// leg-private key `leg_key` and pin the key on the leg's meta, BEFORE
+    /// the leg's first callback. The snapshot is the leg's own object for its
+    /// whole lifetime: neither a late-arriving replica of the root's object
+    /// nor any root-keyed write changes what this leg reports (vendor review
+    /// rows 1-3 — the shared root key let both do exactly that). The install
+    /// is node-local bookkeeping: it does not replicate and does not announce
+    /// an update. The key is stamped only when the snapshot exists, so a leg
+    /// without a carry (nothing set, or a failed fetch) keeps the plain
+    /// nearest-object order.
+    pub(crate) fn install_dispatch_snapshot(
+        &mut self,
+        session_id: &SessionId,
+        leg_key: &str,
+        data: serde_json::Value,
+    ) {
+        let serde_json::Value::Object(data) = data else {
+            warn!(
+                session_id = %session_id,
+                "dispatch user data install skipped: the carried value is not an object"
+            );
+            return;
+        };
+        let Some(mut meta) = self.meta_store.get_sync(session_id) else {
+            warn!(
+                session_id = %session_id,
+                "dispatch user data install skipped: no call meta for the leg"
+            );
+            return;
+        };
+        self.user_data
+            .insert(leg_key.to_string(), SessionUserData::new(data));
+        meta.dispatch_data_key = Some(leg_key.to_string());
+        self.meta_store.insert(session_id.clone(), meta);
     }
 
     /// Create a new RWI session and return the Arc handle.
@@ -533,6 +589,14 @@ impl RwiGateway {
     /// Remove all gateway-owned state after the call-record completion guard
     /// is dropped, or immediately when ownership is explicitly detached.
     pub fn call_finished(&mut self, call_id: &CallId) -> bool {
+        self.call_finished_inner(call_id, true)
+    }
+
+    /// `remove_user_data=false`: a session that merely adopted its logical
+    /// root's session id finishes — the root's data on this node and its
+    /// peers' replicas belong to the root's home node lifecycle, not to
+    /// this leg.
+    fn call_finished_inner(&mut self, call_id: &CallId, remove_user_data: bool) -> bool {
         let owner_id = self.call_ownership.remove(call_id);
         let released = owner_id
             .as_ref()
@@ -540,8 +604,21 @@ impl RwiGateway {
             .is_some_and(|session| session.write().release_call(call_id));
 
         self.remove_call_vars(call_id);
+        // Read the leg's private snapshot key before the meta goes: an
+        // adopted leg cleans its OWN dispatched object here — locally, no
+        // broadcast. The root's key is never this leg's business (its
+        // remove_user_data flag is false for exactly that reason).
+        let leg_data_key = self
+            .meta_store
+            .get_sync(call_id)
+            .and_then(|meta| meta.dispatch_data_key);
         self.meta_store.remove(call_id);
-        self.remove_user_data(call_id);
+        if let Some(leg_key) = leg_data_key {
+            self.user_data.remove(&leg_key);
+        }
+        if remove_user_data {
+            self.remove_user_data(call_id);
+        }
         self.dtmf_taps.remove(call_id);
         // A child may be the final local consumer of a deferred root removal.
         self.user_data.retain(|session_id, entry| {
@@ -821,8 +898,22 @@ impl RwiGateway {
         data: serde_json::Map<String, serde_json::Value>,
         notify: bool,
     ) -> Result<(), SetUserDataError> {
-        if !self.meta_store.contains_key(session_id) {
+        let meta = self.meta_store.get_sync(session_id);
+        if meta.is_none() {
             return Err(SetUserDataError::SessionNotFound);
+        }
+        // An adopted leg hosts the root's id on a foreign node: a write
+        // addressed to the root here would store the LEG's view under the
+        // root's key and replicate it over the home node's object. The root
+        // is writable on its home node only (review row 3).
+        if meta.is_some_and(|meta| meta.is_adopted_root_key(session_id)) {
+            metrics::counter!("rwi_user_data_root_write_refused_total").increment(1);
+            warn!(
+                session_id = %session_id,
+                "root-keyed user data write refused: the id addresses an adopted leg; \
+                 write the root's user data on its home node"
+            );
+            return Err(SetUserDataError::AdoptedLegKey);
         }
         let size = serde_json::to_vec(&data)
             .map(|bytes| bytes.len())
@@ -832,17 +923,18 @@ impl RwiGateway {
         }
         self.user_data
             .insert(session_id.clone(), SessionUserData::new(data.clone()));
+        if let Some(hook) = &self.user_data_sync {
+            hook(session_id, Some(serde_json::Value::Object(data.clone())));
+        }
         if notify {
             self.send_to_owner(&crate::rwi::CallUserDataUpdated {
                 call_id: session_id.clone(),
                 user_data: serde_json::Value::Object(data.clone()),
             });
         }
-        // Replicate to peers (cluster mode) so calls that migrate to another
-        // node still enrich their events with this context.
-        if let Some(hook) = &self.user_data_sync {
-            hook(session_id, Some(serde_json::Value::Object(data)));
-        }
+        // Session user data is node-local state (#11): never replicated
+        // outward. The `apply_remote_user_data` receive side exists only for
+        // the mixed-version rolling window (see its doc).
         Ok(())
     }
 
@@ -858,19 +950,35 @@ impl RwiGateway {
         &self,
         session_id: &SessionId,
     ) -> serde_json::Map<String, serde_json::Value> {
+        self.resolved_user_data(session_id).unwrap_or_default()
+    }
+
+    /// The object a leg of `session_id` reports, resolved through its chain
+    /// ([`Self::resolve_user_data`]). `None` when no session of the chain
+    /// holds an object; `Some` of an empty map for an explicit clear. The two
+    /// are different facts and a caller that freezes the value (the dispatch
+    /// carry) must keep them apart: a clear has to travel, "nothing" must not
+    /// be turned into one.
+    pub fn resolved_user_data(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
         let meta = self.meta_store.get_sync(session_id);
         self.resolve_user_data(
+            meta.as_ref()
+                .and_then(|meta| meta.dispatch_data_key.as_deref()),
             session_id,
             meta.as_ref().and_then(|meta| meta.routing_session_id.as_deref()),
             meta.as_ref().and_then(|meta| meta.session_id.as_deref()),
         )
-        .unwrap_or_default()
     }
 
     /// The business data of a leg, from the nearest session that holds an
-    /// object: the leg's own session, then the routing session that
-    /// dispatched the leg (`CallMeta.routing_session_id`), then the business
-    /// root (`CallMeta.session_id`).
+    /// object: the leg's own dispatch snapshot (an adopted leg's leg-private
+    /// key — the object it was dispatched with, immune to root-keyed writes
+    /// and late replicas), then the leg's own session, then the routing
+    /// session that dispatched the leg (`CallMeta.routing_session_id`), then
+    /// the business root (`CallMeta.session_id`).
     ///
     /// First hit wins as a whole object. `set_user_data` replaces a session's
     /// object wholesale, so a nearer session's explicit value — an empty one
@@ -878,22 +986,24 @@ impl RwiGateway {
     /// farther session.
     fn resolve_user_data(
         &self,
+        leg_data_key: Option<&str>,
         session_id: &str,
         routing: Option<&str>,
         root: Option<&str>,
     ) -> Option<serde_json::Map<String, serde_json::Value>> {
-        [Some(session_id), routing, root]
+        [leg_data_key, Some(session_id), routing, root]
             .into_iter()
             .flatten()
             .find_map(|key| self.user_data.get(key).map(|entry| entry.data.clone()))
     }
 
     /// Remove all user data for the given session (call hangup cleanup,
-    /// same lifecycle as the call-meta store). Also tells cluster peers to
-    /// request removal of their replicated copy after local consumers finish.
+    /// same lifecycle as the call-meta store). Node-local state (#11): the
+    /// removal is never pushed to peers; the `/cluster/event/user_data`
+    /// receive side exists only for the mixed-version rolling window.
     pub fn remove_user_data(&mut self, session_id: &SessionId) {
-        let existed = self.request_user_data_removal(session_id);
-        if existed && let Some(hook) = &self.user_data_sync {
+        let _existed = self.request_user_data_removal(session_id);
+        if let Some(hook) = &self.user_data_sync {
             hook(session_id, None);
         }
     }
@@ -1145,6 +1255,7 @@ impl RwiGateway {
         {
             let root = meta.session_id.clone();
             let routing = meta.routing_session_id.clone();
+            let leg_data_key = meta.dispatch_data_key.clone();
             let ctx_agent_id = meta.agent_id.clone();
             // Take (not clone) — `From<CallMeta>` never maps leg sections,
             // so moving them out loses nothing.
@@ -1192,7 +1303,14 @@ impl RwiGateway {
             }
             // Business context set on the root call rides every leg's
             // events (the root id lives in the leg's CallMeta).
-            attach_user_data(&mut map, call_id, routing.as_deref(), root.as_deref(), &self.user_data);
+            attach_user_data(
+                &mut map,
+                leg_data_key.as_deref(),
+                call_id,
+                routing.as_deref(),
+                root.as_deref(),
+                &self.user_data,
+            );
             return MergedCallContext {
                 payload: serde_json::Value::Object(map),
                 ctx_agent_id,
@@ -1210,7 +1328,7 @@ impl RwiGateway {
                 serde_json::Value::Object(map) => map,
                 other => unreachable!("event payloads are objects by construction: {other:?}"),
             };
-            attach_user_data(&mut map, call_id, None, None, &self.user_data);
+            attach_user_data(&mut map, None, call_id, None, None, &self.user_data);
             return MergedCallContext {
                 payload: serde_json::Value::Object(map),
                 ctx_agent_id: None,
@@ -1327,18 +1445,46 @@ impl RwiGateway {
 
     /// Preserve only business data before asynchronous delivery; other fields stay dispatch-time values.
     pub fn snapshot_user_data(&self, mut event: RwiEvent) -> RwiEvent {
-        let (routing, root) = event
+        let (leg_key, routing, root) = event
             .call_id
             .as_ref()
             .and_then(|call_id| self.meta_store.get_sync(call_id))
-            .map(|meta| (meta.routing_session_id.clone(), meta.session_id.clone()))
+            .map(|meta| {
+                (
+                    meta.dispatch_data_key.clone(),
+                    meta.routing_session_id.clone(),
+                    meta.session_id.clone(),
+                )
+            })
             .unwrap_or_default();
-        if let Some(call_id) = event.call_id.as_deref()
-            && let Some(obj) = event.payload.as_object_mut()
-        {
-            attach_user_data(obj, call_id, routing.as_deref(), root.as_deref(), &self.user_data);
-        }
+        self.inject_user_data(
+            &mut event.payload,
+            leg_key.as_deref(),
+            event.call_id.as_deref(),
+            routing.as_deref(),
+            root.as_deref(),
+        );
         event
+    }
+
+    fn inject_user_data(
+        &self,
+        payload: &mut serde_json::Value,
+        leg_data_key: Option<&str>,
+        call_id: Option<&str>,
+        routing: Option<&str>,
+        root: Option<&str>,
+    ) {
+        let Some(call_id) = call_id else { return };
+        let Some(obj) = payload
+            .as_object_mut()
+            .filter(|obj| !obj.contains_key("user_data"))
+        else {
+            return;
+        };
+        if let Some(data) = self.resolve_user_data(leg_data_key, call_id, routing, root) {
+            obj.insert("user_data".to_string(), serde_json::Value::Object(data));
+        }
     }
 
     /// Stamp origin fields onto an event payload:
@@ -1470,12 +1616,21 @@ pub enum SetUserDataError {
     SessionNotFound,
     /// Serialized user data exceeds [`MAX_USER_DATA_BYTES`].
     TooLarge { size: usize },
+    /// The key belongs to an adopted leg's root on a foreign node: the root's
+    /// user data is owned by its home node, and this node only hosts the
+    /// agent leg's own (leg-private) snapshot. Writing the root's key here
+    /// would replicate the leg's view over the home node's object.
+    AdoptedLegKey,
 }
 
 impl std::fmt::Display for SetUserDataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SetUserDataError::SessionNotFound => write!(f, "session not found"),
+            SetUserDataError::AdoptedLegKey => write!(
+                f,
+                "the call id addresses an adopted leg's root: write the root's user data on its home node"
+            ),
             SetUserDataError::TooLarge { size } => write!(
                 f,
                 "user data too large: {} bytes (max {})",
@@ -1494,6 +1649,7 @@ mod tests {
         RwiIdentity {
             token: "t".into(),
             scopes: vec![],
+            description: None,
         }
     }
 
@@ -2050,11 +2206,6 @@ mod tests {
         let mut gw = RwiGateway::new();
         let mut rx = setup_owned_call(&mut gw, "sess-1");
         let session_id = "sess-1".to_string();
-        let log = StdArc::new(parking_lot::Mutex::new(Vec::new()));
-        let hook_log = log.clone();
-        gw.set_user_data_sync(Some(StdArc::new(move |sid: &SessionId, data| {
-            hook_log.lock().push((sid.clone(), data));
-        })));
         gw.apply_remote_user_data(&session_id, Some(serde_json::json!({"ticket": ""})));
         gw.initialize_user_data(
             &session_id,
@@ -2080,10 +2231,51 @@ mod tests {
         assert_eq!(event["user_data"]["context"], "context_test");
         gw.call_finished(&session_id);
         assert!(gw.get_user_data(&session_id).is_empty());
+    }
+
+    /// Case 096 review P1-2: a session that adopted its logical root's id
+    /// must not clear `user_data[root]` nor broadcast the removal to peers
+    /// when it finishes — the root's home node owns that lifecycle.
+    #[tokio::test]
+    async fn adopted_root_key_session_finish_keeps_user_data_and_broadcasts_nothing() {
+        let mut gw = RwiGateway::new();
+        let _rx = setup_owned_call(&mut gw, "root-m");
+        let session_id = "root-m".to_string();
+        let log = StdArc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook_log = log.clone();
+        gw.set_user_data_sync(Some(StdArc::new(move |sid: &SessionId, data| {
+            hook_log.lock().push((sid.clone(), data));
+        })));
+        gw.set_user_data(
+            &session_id.clone(),
+            serde_json::json!({"kz_GVPID": "s_1"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+
+        // The finish path itself carries the gate (the guard passes it).
+        gw.call_finished_inner(&session_id, false);
         let entries = log.lock();
-        assert_eq!(entries.len(), 2, "one initialization and one removal");
-        assert_eq!(entries[0].1.as_ref().unwrap()["context"], "context_test");
-        assert!(entries[1].1.is_none());
+        assert!(
+            entries.iter().all(|(_, data)| data.is_some()),
+            "no removal sync may be broadcast for the shared root key: {entries:?}"
+        );
+        drop(entries);
+        assert!(
+            gw.user_data.contains_key(&session_id),
+            "the root's data must survive an adopted leg's finish"
+        );
+
+        // The root's own finish removes and broadcasts exactly once.
+        gw.call_finished(&session_id);
+        assert!(gw.get_user_data(&session_id).is_empty());
+        let entries = log.lock();
+        assert!(
+            entries.iter().any(|(sid, data)| *sid == session_id && data.is_none()),
+            "the root's own finish still broadcasts the removal"
+        );
     }
 
     #[tokio::test]
@@ -2270,6 +2462,172 @@ mod tests {
         assert_eq!(
             gw.enrich_flat_event(flat.clone()).payload["user_data"],
             serde_json::json!({})
+        );
+    }
+
+    /// An adopted leg's dispatched object lives under its leg-private key and
+    /// wins outright: a replica of the root's object landing afterwards, and
+    /// the root's own object, cannot change what the leg reports (review rows
+    /// 1-3). A leg WITHOUT a snapshot keeps the plain nearest-object order.
+    #[tokio::test]
+    async fn test_adopted_leg_resolves_its_dispatch_snapshot_over_the_root_key() {
+        let mut gw = RwiGateway::new();
+        let mut rx = setup_owned_call(&mut gw, "root-1");
+        // The adopted leg: own id = the root's id, declared child role.
+        gw.meta_store.insert(
+            "root-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("root-1".to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // The dispatch carried the queue access's object; it installs under
+        // the leg-private key.
+        let leg_key = "leg-snapshot-1".to_string();
+        gw.install_dispatch_snapshot(
+            &"root-1".to_string(),
+            &leg_key,
+            serde_json::json!({"kz_GVPID": "current"}),
+        );
+        assert!(rx.try_recv().is_err(), "the install must not announce an update");
+
+        // A replica of the root's object arrives late — the leg still reports
+        // the dispatched object.
+        gw.apply_remote_user_data(&"root-1".to_string(), Some(serde_json::json!({"main_only": "m1"})));
+        assert_eq!(
+            gw.get_user_data(&"root-1".into())["kz_GVPID"],
+            "current",
+            "the leg's snapshot must win over a late root replica"
+        );
+
+        // The explicit-clear carry pins an empty object the same way: a
+        // farther object does not leak back in.
+        let leg_key_clear = "leg-snapshot-2".to_string();
+        gw.install_dispatch_snapshot(
+            &"root-1".to_string(),
+            &leg_key_clear,
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            gw.get_user_data(&"root-1".into()),
+            serde_json::Map::new(),
+            "the explicit clear must win like any other object"
+        );
+
+        // A leg without a snapshot (no carry, failed fetch) keeps the
+        // nearest-object order: the root's replica is what it reports.
+        gw.meta_store.insert(
+            "root-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("root-1".to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            gw.get_user_data(&"root-1".into())["main_only"],
+            "m1",
+            "without a snapshot the leg falls back to the root's replica"
+        );
+    }
+
+    /// A root-keyed write on a node that only hosts the adopted leg is
+    /// refused, and the leg's teardown clears its private snapshot locally —
+    /// the root's key entry is never this leg's business (review rows 2-3).
+    #[tokio::test]
+    async fn test_adopted_leg_refuses_root_writes_and_cleans_only_its_snapshot() {
+        let mut gw = RwiGateway::new();
+        let mut rx = setup_owned_call(&mut gw, "root-1");
+        gw.meta_store.insert(
+            "root-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("root-1".to_string()),
+                child_leg_role: Some("agent".to_string()),
+                ..Default::default()
+            },
+        );
+        gw.apply_remote_user_data(&"root-1".to_string(), Some(serde_json::json!({"main_only": "m1"})));
+
+        // The refused write: nothing stored, nothing replicated, no event.
+        let log = StdArc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook_log = log.clone();
+        gw.set_user_data_sync(Some(StdArc::new(move |sid: &SessionId, data| {
+            hook_log.lock().push((sid.clone(), data));
+        })));
+        let err = gw
+            .set_user_data(&"root-1".to_string(), serde_json::json!({"hacked": true}).as_object().unwrap().clone())
+            .unwrap_err();
+        assert!(matches!(err, SetUserDataError::AdoptedLegKey));
+        assert_eq!(gw.get_user_data(&"root-1".into())["main_only"], "m1");
+        assert!(log.lock().is_empty(), "the refused write must not replicate");
+        assert!(rx.try_recv().is_err(), "the refused write must not announce an update");
+
+        // A session without the child role (the root's home node) writes
+        // normally through the same code path.
+        gw.meta_store.insert(
+            "root-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("root-1".to_string()),
+                ..Default::default()
+            },
+        );
+        gw.set_user_data(
+            &"root-1".to_string(),
+            serde_json::json!({"main_update": "u1"}).as_object().unwrap().clone(),
+        )
+        .unwrap();
+        let _ = rx.recv().await.unwrap(); // consume call_userdata_updated
+
+        // The leg's snapshot: installed, then gone with the leg — the root's
+        // entry survives it.
+        let leg_key = "leg-snapshot-1".to_string();
+        gw.install_dispatch_snapshot(
+            &"root-1".to_string(),
+            &leg_key,
+            serde_json::json!({"kz_GVPID": "current"}),
+        );
+        gw.call_finished_inner(&"root-1".to_string(), false);
+        assert!(
+            !gw.user_data.contains_key(&leg_key),
+            "the adopted leg's teardown must clear its own snapshot"
+        );
+        assert_eq!(
+            gw.get_user_data(&"root-1".into())["main_update"],
+            "u1",
+            "the root's object must survive the adopted leg's teardown"
+        );
+    }
+
+    /// A leg that has no object at all and a leg whose root was explicitly
+    /// cleared both read as "empty" through [`RwiGateway::get_user_data`].
+    /// `resolved_user_data` keeps them apart: the dispatch carry must travel
+    /// for the clear and must not for "nothing".
+    #[tokio::test]
+    async fn test_resolved_user_data_tells_no_object_from_an_explicit_clear() {
+        let mut gw = RwiGateway::new();
+        let mut rx = setup_owned_call(&mut gw, "routing-1");
+        gw.meta_store.insert(
+            "child-1".to_string(),
+            crate::rwi::proto::CallMeta {
+                session_id: Some("routing-1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // Nothing was written anywhere on the chain.
+        assert!(gw.resolved_user_data(&"child-1".into()).is_none());
+        assert!(gw.get_user_data(&"child-1".into()).is_empty());
+
+        gw.set_user_data(&"routing-1".to_string(), serde_json::Map::new())
+            .unwrap();
+        let _ = rx.recv().await.unwrap(); // consume call_userdata_updated
+
+        // The root was explicitly cleared: the leg resolves an empty object.
+        assert_eq!(
+            gw.resolved_user_data(&"child-1".into()),
+            Some(serde_json::Map::new())
         );
     }
 

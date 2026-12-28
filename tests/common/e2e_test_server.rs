@@ -49,6 +49,10 @@ pub struct E2eTestServerInject {
     /// RTP/media settings installed via `with_rtp_config` (e.g. to opt in to
     /// `inband_dtmf`, which defaults to `off`). `None` keeps the server default.
     pub rtp_config: Option<rustpbx::config::RtpConfig>,
+    /// `[[realtime]]` presets installed via `with_realtime_presets`. The
+    /// realtime app resolves presets from this slot (the app context builds
+    /// its `Config` from the server's ArcSwap, not from ProxyConfig).
+    pub realtime_presets: Option<Vec<rustpbx::config::RealtimePreset>>,
 }
 
 
@@ -63,6 +67,7 @@ impl Default for E2eTestServerInject {
             bans: None,
             register_acl: false,
             rtp_config: None,
+            realtime_presets: None,
         }
     }
 }
@@ -325,6 +330,7 @@ impl E2eTestServer {
 
         let locator = MemoryLocator::new();
         let cancel_token = CancellationToken::new();
+        let emergency = config.emergency.clone();
 
         let mut builder = SipServerBuilder::new(config)
             .with_user_backend(Box::new(user_backend))
@@ -342,6 +348,24 @@ impl E2eTestServer {
         }
         if let Some(rtp_config) = &inject.rtp_config {
             builder = builder.with_rtp_config(rtp_config.clone());
+        }
+        if let Some(presets) = &inject.realtime_presets {
+            builder = builder.with_realtime_presets(Some(presets.clone()));
+        }
+        // Registered like in `app.rs` when `[proxy.emergency]` is set.
+        if let Some(emergency) = emergency {
+            use rustpbx::proxy::routing::{inspector_stack, stack};
+            builder = builder.with_dialplan_inspector_entry(
+                inspector_stack::OrderedDialplanInspector::new(
+                    "core.emergency",
+                    stack::RoutingPhase::PreRoute,
+                    stack::default_priority_for_id("core.emergency"),
+                    stack::EvalMode::PreRoute,
+                    Box::new(rustpbx::proxy::emergency::EmergencyInspector::new(Some(
+                        emergency,
+                    ))),
+                ),
+            );
         }
         Ok((builder, cdr_capture, cancel_token))
     }

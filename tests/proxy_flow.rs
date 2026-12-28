@@ -16,6 +16,9 @@ mod test_ringback_e2e;
 #[path = "proxy_flow/test_busy_wait_e2e.rs"]
 mod test_busy_wait_e2e;
 
+#[path = "proxy_flow/test_dnd_e2e.rs"]
+mod test_dnd_e2e;
+
 #[path = "proxy_flow/test_recording_e2e.rs"]
 mod test_recording_e2e;
 
@@ -51,3 +54,9 @@ mod test_outbound_cancel_e2e;
 
 #[path = "proxy_flow/test_call_error_e2e.rs"]
 mod test_call_error_e2e;
+
+#[path = "proxy_flow/test_wire_lint.rs"]
+mod test_wire_lint;
+
+#[path = "proxy_flow/test_dialog_blf_e2e.rs"]
+mod test_dialog_blf_e2e;

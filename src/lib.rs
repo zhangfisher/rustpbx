@@ -5,6 +5,7 @@ pub mod addons;
 extern crate self as rustpbx;
 #[cfg(feature = "console")]
 pub mod api;
+pub mod audit;
 pub mod app;
 pub mod auth;
 pub mod auto_external_ip;
@@ -40,6 +41,7 @@ pub mod preflight;
 pub mod prelude;
 pub mod proc_stats;
 pub mod proxy;
+pub mod reload;
 pub mod report;
 pub mod rolling;
 pub mod rwi;
@@ -58,5 +60,6 @@ pub mod version;
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn init_rustls_crypto_provider() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

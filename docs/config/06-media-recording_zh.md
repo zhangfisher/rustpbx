@@ -6,11 +6,20 @@
 
 控制 RTP 流量的处理方式，可在两个层级配置：
 
-### 服务器级（`[proxy]`）
+### 服务器级（顶层与 `[proxy]`）
 
 设置所有通话的默认值。存在中继级配置时，由中继级配置覆盖。
 
 ```toml
+# Top-level keys, set before the [proxy] section
+# RTP external IP
+# external_ip = "203.0.113.1"   # IP advertised in SDP c=/o= and ICE candidates
+# auto_external_ip = "http://ifconfig.me"  # Auto-detect external IP
+
+# RTP port range
+# rtp_start_port = 10000
+# rtp_end_port   = 20000
+
 [proxy]
 # Modes: 
 # - "auto": Bridge RTP only when necessary (e.g. WebRTC <-> UDP, or NAT detected)
@@ -21,16 +30,7 @@
 media_proxy = "auto"
 
 # Codec Negotiation
-codecs = ["opus", "pcmu", "pcma", "g729"]
-
-# RTP external/bind IP
-# external_ip = "203.0.113.1"   # IP advertised in SDP c=/o= and ICE candidates
-# auto_external_ip = "http://ifconfig.me"  # Auto-detect external IP
-# bind_ip = "0.0.0.0"           # Local RTP socket bind address
-
-# RTP port range
-# rtp_start_port = 10000
-# rtp_end_port   = 20000
+audio_codecs = ["opus", "pcmu", "pcma", "g729"]
 
 # Latching (learn callee's actual RTP address from first received packet)
 # enable_latching = true
@@ -58,7 +58,7 @@ media_mode = "force_transcode"
 external_ip = "100.64.10.1"
 bind_ip = "100.64.10.2"
 
-# Codecs (overrides server-level codecs)
+# Codecs (overrides server-level audio_codecs)
 codec = ["opus", "pcmu"]
 ```
 
@@ -95,13 +95,6 @@ RTP。日志位于 `target/sipp-media-network/`。
 [proxy]
 enable_latching = true
 latching_probation_max_packets = 6
-```
-
-**中继级覆盖：**
-
-```toml
-[proxy.trunks.example]
-enable_latching = false
 ```
 
 ### ICE-Lite（`ice_lite`）
@@ -300,6 +293,58 @@ auto_start = true
 ```
 
 这些文件录音设置也适用于按需录音，单次通话的设置优先于服务器录音策略。显式设置 `samplerate`（8000–192000 Hz）时，输出重采样后的 16 位 PCM WAV；省略时保留按编码器选择的 WAV 格式。`ptime` 必须大于零，仅控制文件刷新间隔，不改变 RTP 打包间隔。`stereo_mode = "external_left"` 将外部用户放在立体声录音的左声道（`external_right` 为镜像，放在右声道）——按入中继上下文、呼叫方向（由 realm 推导）与外呼拓扑逐通话判定——无法区分（双方均为内部或均为外部）时分别回退主叫在左 / 主叫在右。这些设置不影响 SipFlow 报文采集（sipflow 录音在采集阶段交换 leg 实现 `stereo_mode`，导出结果一致）。
+
+### 按呼叫形状决定（`[recording.scopes]`）
+
+按呼叫类型决定是否录音，可以取代、也可以叠加在 `directions` / `caller_*` / `callee_*`
+选择器之上：
+
+```toml
+[recording]
+enabled = true
+
+[recording.scopes]
+whole_call = false                 # 所有呼叫，不分形状
+extension_to_extension = true      # 两个本地用户之间的呼叫
+three_way = true                   # 发展成会议的呼叫
+cluster_child_leg = false          # 从集群对端收养的腿
+agent_leg = true                   # （呼叫中心）坐席自己的腿
+```
+
+呼叫在建立时分类一次；加入会议时会重新判定。**已设置的最具体的 scope 直接生效**，
+只有没有任何 scope 生效时才轮到上面的选择器——因此不含 `scopes` 的策略行为与从前完全一致。
+
+- `extension_to_extension` 只收窄内部呼叫，对 `whole_call` 的其它呼叫不起作用。
+- `three_way = false`：会议不录音。`three_way = true`：整场会议只录**一份**，由第一个
+  自带录音的加入会话录制；其它参与者加入时结束自己的录音。
+- `cluster_child_leg`：集群中，本节点为另一节点派发的呼叫接下的队列坐席腿。**每通呼叫只有一份
+  全程录音，由拥有该呼叫的节点录制**：派发节点的全程录音器在运行时会在腿上说明，本节点就不再录它——
+  既不产生第二份全程文件，呼叫中心版本也不在其上叠加坐席段。只有派发节点不录这通呼叫时，才按本节点
+  自己的规则处理这条腿。`cluster_child_leg = true` 无论派发方是否录制都要求本节点录下自己这条腿；
+  `false` 永不录。两端都需要本版本：来自旧版本派发节点的腿照旧按本节点规则录制。
+- `agent_leg`（呼叫中心版本）：坐席的腿是否作为独立段录音。当本呼叫的全程自动录音已配置
+  运行时让位（录音段绝不叠在全程录音之上）；一旦设置，它的优先级高于控制台的录音开关
+  和 `cc.toml` 的默认值。
+
+**注意：** `whole_call = true` 是显式的"全部录制"，它同样覆盖会议——会议随之遵循上面的
+单文件规则。
+
+### 策略从哪里来（单一解析器）
+
+所有消费方——建计划的 dialplan、安装录音器的会话、会议 scope 检查、外呼回铃、CDR 上报——
+都经同一个函数解析策略（`SipServerInner::effective_recording_policy`），一通呼叫只在
+一份策略下录音。层次由低到高，上层只在设置了的字段上生效：
+
+1. 配置文件（`[proxy.recording]`，否则顶层 `[recording]`）；
+2. 控制台 **存储 → 录音** 设置——它改写 live 策略，整体取代第 1 层；
+3. 呼叫的路由层——路由规则 / 中继 / 队列的 `recording` 块，逐字段合并。`scopes` 按 key
+   合并，路由可以只翻一个 scope 而不必重述其余。
+
+按请求的录音（RWI `record.start`、应用录音、呼叫中心坐席段）不在这条链的层次里：
+它们在链解析出的策略之上另起自己的段。
+
+控制台把五个已知 scope 渲染为三态开关（录制 / 跳过 / 继承），并保留文件里已有的其它
+scope（插件自定义的）；未动 scope 区块的保存不会改写 `[recording.scopes]`。
 
 ### HTTP 录音上传
 

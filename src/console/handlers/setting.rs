@@ -3,7 +3,7 @@ use crate::config::{
     CallRecordConfig, CallRecordStorageConfig, Config, HttpRouterConfig, IvrFallbackConfig,
     LocatorWebhookConfig, NetworkProfile, ProxyConfig, UserBackendConfig,
 };
-#[cfg(feature = "commerce")]
+#[cfg(feature = "console")]
 use crate::console::ReloadTarget;
 use crate::console::config_helpers::{
     ensure_table_mut, find_or_404, get_config_path, json_error, load_document,
@@ -432,6 +432,8 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
     let mut console_meta = JsonValue::Null;
 
     let mut proxy_stats_value = JsonValue::Null;
+    let mut security_value = serde_json::to_value(crate::config::SecurityConfig::default())
+        .unwrap_or(JsonValue::Null);
 
     if let Some(app_state) = state.app_state() {
         let config_arc = app_state.config().clone();
@@ -454,6 +456,10 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
         }
 
         let config = loaded_config.as_ref().unwrap_or(config_arc.as_ref());
+        security_value = serde_json::to_value(
+            config.security.clone().unwrap_or_default(),
+        )
+        .unwrap_or(JsonValue::Null);
 
         let uptime_duration = now - app_state.uptime;
         let uptime_seconds = uptime_duration.num_seconds().max(0);
@@ -464,6 +470,7 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
             "http_addr": config.http_addr.clone(),
             "log_level": config.log_level.clone(),
             "log_file": config.log_file.clone(),
+            "trust_forward_headers": config.trust_forward_headers,
             "config_loaded_at": app_state.config_loaded_at.to_rfc3339(),
             "config_path": app_state.config_path.clone(),
             "generated_at": now.to_rfc3339(),
@@ -718,6 +725,7 @@ async fn build_settings_payload(state: &ConsoleState) -> JsonValue {
 
     data.insert("platform".to_string(), platform);
     data.insert("proxy".to_string(), proxy);
+    data.insert("security".to_string(), security_value);
     data.insert("config".to_string(), config_meta);
     data.insert("acl".to_string(), acl);
     data.insert("stats".to_string(), stats);
@@ -1369,7 +1377,7 @@ async fn create_user(
         )
             .into_response(),
         Err(err) => {
-            warn!("failed to create user: {}", err);
+            warn!("failed to create user: {:#}", err);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"message": err.to_string()})),
@@ -1648,10 +1656,12 @@ fn build_port_list(proxy_cfg: &ProxyConfig) -> Vec<JsonValue> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PlatformSettingsPayload {
-    #[serde(default)]
+    #[serde(default, with = "serde_with::rust::double_option")]
     log_level: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, with = "serde_with::rust::double_option")]
     log_file: Option<Option<String>>,
+    #[serde(default)]
+    trust_forward_headers: Option<bool>,
     #[serde(default, with = "serde_with::rust::double_option")]
     external_ip: Option<Option<String>>,
     #[serde(default, with = "serde_with::rust::double_option")]
@@ -1759,7 +1769,7 @@ pub(crate) struct RecordingSourceTargetPayload {
     pub root: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct RecordingPolicyPayload {
     #[serde(default)]
     enabled: Option<bool>,
@@ -1818,6 +1828,23 @@ pub(crate) struct RecordingPolicyPayload {
     /// Per-source S3 bucket overrides keyed by canonical source tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sources: Option<HashMap<String, RecordingSourceTargetPayload>>,
+    /// Per-scope decisions (`[recording.scopes]`, key = scope name, value =
+    /// record / skip). `None` leaves the existing table untouched — the
+    /// console only sends it when the operator edited the scope block, so a
+    /// save from another section never drops operator-written scopes
+    /// (including addon scopes the console does not render). An explicit
+    /// empty map clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scopes: Option<HashMap<String, bool>>,
+}
+
+/// A scope key is a lowercase identifier (`whole_call`, `agent_leg`, an
+/// addon's own name). Anything else cannot match a call shape and is
+/// rejected rather than written.
+fn valid_recording_scope_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 #[derive(Debug, Deserialize)]
@@ -1838,6 +1865,16 @@ pub(crate) struct SecuritySettingsPayload {
     // Channel capacities
     session_cmd_channel_capacity: Option<usize>,
     session_state_channel_capacity: Option<usize>,
+    // Security bans / challenge flood
+    bans_enabled: Option<bool>,
+    ban_max_failures: Option<u32>,
+    ban_window_secs: Option<u64>,
+    ban_durations_secs: Option<String>,
+    protected_cidrs: Option<String>,
+    challenge_settle_secs: Option<u64>,
+    reconcile_interval_secs: Option<u64>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    alerts_webhook_url: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1882,6 +1919,11 @@ pub(crate) async fn update_platform_settings(
         } else {
             doc.insert("log_file", Item::None);
         }
+        modified = true;
+    }
+
+    if let Some(trust) = payload.trust_forward_headers {
+        doc["trust_forward_headers"] = value(trust);
         modified = true;
     }
 
@@ -2001,25 +2043,25 @@ pub(crate) async fn update_platform_settings(
         );
     }
 
-    if modified && let Err(resp) = persist_document(&config_path, doc_text) {
-        return resp;
+    if modified {
+        if let Some(level) = config.log_level.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Err(error) = crate::log_reload::validate_level(level)
+        {
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, error);
+        }
+        if let Err(resp) = persist_document(&config_path, doc_text) {
+            return resp;
+        }
     }
 
-    // Hot-reload: log level (immediate) + platform settings (new calls only).
-    let mut log_level_applied = false;
-    if let Some(ref level) = config.log_level {
-        log_level_applied = crate::log_reload::apply_log_level(level).is_ok();
-    }
-
+    // Hot-reload: the platform reload applies the log level (only when the
+    // configuration's level changed, so a temporary diagnostic level set via
+    // the AMI survives an unrelated save) and every other live platform
+    // setting, among them `trust_forward_headers`.
     let mut platform_applied = false;
     let mut platform_msg = String::new();
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_proxy_config(&config_path)
-            .await
-        {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 platform_applied = true;
                 platform_msg = msg;
@@ -2029,6 +2071,17 @@ pub(crate) async fn update_platform_settings(
             }
         }
     }
+    // The banner reflects reality: a save that could not hot-apply leaves a
+    // pending platform reload marker; a successful one clears any stale mark.
+    if platform_applied {
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Platform);
+    }
+
+    // Report the level in force: with a temporary diagnostic level active,
+    // `active` differs from the configured level the save just recorded.
+    let log_status = crate::log_reload::status();
 
     Json(json!({
         "status": "ok",
@@ -2037,6 +2090,13 @@ pub(crate) async fn update_platform_settings(
         "platform": {
             "log_level": config.log_level,
             "log_file": config.log_file,
+            "trust_forward_headers": config.trust_forward_headers,
+        },
+        "log_level": {
+            "active": log_status.active,
+            "configured": log_status.configured,
+            "temporary": log_status.temporary,
+            "expires_at": log_status.expires_at,
         },
         "rtp": {
             "external_ip": config.external_ip,
@@ -2051,7 +2111,13 @@ pub(crate) async fn update_platform_settings(
             "contact_lan_use_bind": config.contact_lan_use_bind,
             "sip_contact_always_bind": config.sip_contact_always_bind,
         },
-        "log_level_applied": log_level_applied,
+        "log_level_applied": crate::log_reload::is_initialized()
+            && (log_status.temporary
+                || log_status.active
+                    == crate::log_reload::LevelSpec::configured(
+                        config.log_level.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    )
+                    .directives),
         "platform_applied": platform_applied,
     }))
     .into_response()
@@ -2237,12 +2303,7 @@ pub(crate) async fn update_network_profiles(
     let mut applied = false;
     let mut message = String::new();
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_proxy_config(&config_path)
-            .await
-        {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 applied = true;
                 message = msg;
@@ -2251,6 +2312,11 @@ pub(crate) async fn update_network_profiles(
                 message = format!("Failed: {e}");
             }
         }
+    }
+    if applied {
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Platform);
     }
 
     let profiles = display_network_profiles(&config);
@@ -2341,6 +2407,11 @@ const RECORDING_POLICY_PAYLOAD_FIELDS: &[&str] = &[
     "endpoint",
     "root",
     "sources",
+    // `scopes` is deliberately absent: it is payload-managed only when the
+    // operator edited the scope block (payload carries `Some(map)` → the
+    // serialized table wins); a payload without it falls through to the
+    // preserve branch below, which copies the existing `[recording.scopes]`
+    // table — including addon scopes the console does not render.
 ];
 
 /// Copy operator-managed keys from the previous `[recording]` table into the
@@ -2547,12 +2618,7 @@ pub(crate) async fn update_proxy_settings(
     let mut reload_message = String::new();
     let mut reload_applied = false;
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_proxy_config(&config_path)
-            .await
-        {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 reload_applied = true;
                 reload_message = msg;
@@ -2561,6 +2627,11 @@ pub(crate) async fn update_proxy_settings(
                 reload_message = format!("Failed: {e}");
             }
         }
+    }
+    if reload_applied {
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Platform);
     }
 
     Json(json!({
@@ -2619,13 +2690,27 @@ pub(crate) async fn update_storage_settings(
 
     if let Some(policy_opt) = payload.recording_policy {
         match policy_opt {
-            Some(policy_payload) => match serialize_to_item(&policy_payload, "recording_policy") {
-                Ok(mut item) => {
-                    preserve_unmanaged_recording_keys(&doc, &mut item);
-                    doc["recording"] = item;
+            Some(policy_payload) => {
+                if let Some(scopes) = policy_payload.scopes.as_ref()
+                    && let Some(bad) = scopes
+                        .keys()
+                        .find(|key| !valid_recording_scope_key(key))
+                {
+                    return json_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "recording.scopes: invalid scope name {bad:?} (lowercase letters, digits, underscores)"
+                        ),
+                    );
                 }
-                Err(resp) => return resp,
-            },
+                match serialize_to_item(&policy_payload, "recording_policy") {
+                    Ok(mut item) => {
+                        preserve_unmanaged_recording_keys(&doc, &mut item);
+                        doc["recording"] = item;
+                    }
+                    Err(resp) => return resp,
+                }
+            }
             None => {
                 doc.remove("recording");
             }
@@ -2665,20 +2750,21 @@ pub(crate) async fn update_storage_settings(
         Err(resp) => return resp,
     };
 
+    if let Some(policy) = config.proxy.recording.as_ref().or(config.recording.as_ref())
+        && let Err(err) = crate::callrecord::recording_upload::RecordingUploadRuntime::validate_policy(policy)
+    {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string());
+    }
+
     if modified && let Err(resp) = persist_document(&config_path, doc_text) {
         return resp;
     }
 
-    // Hot-reload recording policy.
+    // Hot-reload recording policy (and wake retry worker if active).
     let mut recording_applied = false;
     let mut recording_msg = String::from("Storage settings saved.");
     if let Some(app_state) = state.app_state() {
-        match app_state
-            .sip_server()
-            .inner
-            .reload_recording_settings(&config_path)
-            .await
-        {
+        match app_state.reload_recording_config(&config_path).await {
             Ok(msg) => {
                 recording_applied = true;
                 recording_msg = format!("Recording policy applied. {msg}");
@@ -2687,6 +2773,11 @@ pub(crate) async fn update_storage_settings(
                 recording_msg = format!("Recording reload failed: {e}");
             }
         }
+    }
+    if recording_applied {
+        state.clear_pending_reload(ReloadTarget::Recording);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Recording);
     }
 
     let (storage_meta, storage_profiles) = build_storage_profiles(&config);
@@ -2789,11 +2880,111 @@ pub(crate) async fn update_security_settings(
         }
     }
 
+    let has_security_update = payload.bans_enabled.is_some()
+        || payload.ban_max_failures.is_some()
+        || payload.ban_window_secs.is_some()
+        || payload.ban_durations_secs.is_some()
+        || payload.protected_cidrs.is_some()
+        || payload.challenge_settle_secs.is_some()
+        || payload.reconcile_interval_secs.is_some()
+        || payload.alerts_webhook_url.is_some();
+    if has_security_update {
+        let sec_table = ensure_table_mut(&mut doc, "security");
+        if sec_table
+            .get("bans")
+            .map(|item| !item.is_table())
+            .unwrap_or(true)
+        {
+            sec_table.insert("bans", Item::Table(Table::new()));
+        }
+        if sec_table
+            .get("alerts")
+            .map(|item| !item.is_table())
+            .unwrap_or(true)
+        {
+            sec_table.insert("alerts", Item::Table(Table::new()));
+        }
+        let bans_table = sec_table
+            .get_mut("bans")
+            .and_then(Item::as_table_mut)
+            .expect("bans table");
+        if let Some(enabled) = payload.bans_enabled {
+            bans_table["enabled"] = value(enabled);
+            modified = true;
+        }
+        if let Some(max_failures) = payload.ban_max_failures {
+            bans_table["max_failures"] = value(max_failures as i64);
+            modified = true;
+        }
+        if let Some(window_secs) = payload.ban_window_secs {
+            bans_table["window_secs"] = value(window_secs as i64);
+            modified = true;
+        }
+        if let Some(durations_raw) = payload.ban_durations_secs.as_ref() {
+            let mut durations = Vec::new();
+            for part in durations_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match part.parse::<u64>() {
+                    Ok(v) => durations.push(v),
+                    Err(_) => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            format!("Invalid ban duration: {part}"),
+                        );
+                    }
+                }
+            }
+            let mut array = Array::new();
+            for d in durations {
+                array.push(d as i64);
+            }
+            bans_table["ban_durations_secs"] = Item::Value(Value::Array(array));
+            modified = true;
+        }
+        if let Some(cidrs_raw) = payload.protected_cidrs.as_ref() {
+            let cidrs: Vec<String> = cidrs_raw
+                .split(|c| c == ',' || c == '\n')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            set_string_array(bans_table, "protected_cidrs", cidrs);
+            modified = true;
+        }
+        if let Some(settle) = payload.challenge_settle_secs {
+            bans_table["challenge_settle_secs"] = value(settle as i64);
+            modified = true;
+        }
+        if let Some(reconcile) = payload.reconcile_interval_secs {
+            bans_table["reconcile_interval_secs"] = value(reconcile as i64);
+            modified = true;
+        }
+        if let Some(webhook_opt) = payload.alerts_webhook_url.as_ref() {
+            let alerts_table = sec_table
+                .get_mut("alerts")
+                .and_then(Item::as_table_mut)
+                .expect("alerts table");
+            match webhook_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(url) => {
+                    alerts_table["webhook_url"] = value(url);
+                }
+                None => {
+                    alerts_table.remove("webhook_url");
+                }
+            }
+            modified = true;
+        }
+    }
+
     let doc_text = doc.to_string();
     let config = match parse_config_from_str(&doc_text) {
         Ok(cfg) => cfg,
         Err(resp) => return resp,
     };
+    if let Err(e) =
+        crate::security::BanStore::validate_security_config(&config.security.clone().unwrap_or_default())
+    {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
 
     if modified && let Err(resp) = persist_document(&config_path, doc_text) {
         return resp;
@@ -2808,7 +2999,7 @@ pub(crate) async fn update_security_settings(
             .data_context
             .reload_acl_rules(false, Some(Arc::new(config.proxy.clone())))
             .await;
-        match inner.reload_proxy_config(&config_path).await {
+        match app_state.reload_proxy_config(&config_path).await {
             Ok(msg) => {
                 reload_applied = true;
                 reload_message = msg;
@@ -2818,13 +3009,40 @@ pub(crate) async fn update_security_settings(
             }
         }
     }
+    if reload_applied {
+        state.clear_pending_reload(ReloadTarget::Acl);
+        state.clear_pending_reload(ReloadTarget::Platform);
+    } else {
+        state.mark_pending_reload(ReloadTarget::Acl);
+        state.mark_pending_reload(ReloadTarget::Platform);
+    }
+
+    let mut synced = false;
+    let mut peers: Vec<crate::handler::ami::PeerReloadResult> = Vec::new();
+    #[cfg(feature = "commerce")]
+    if reload_applied
+        && has_security_update
+        && let Some(app_state) = state.app_state()
+    {
+        let payload = crate::handler::ami::PingReloadPayload {
+            trunks: false,
+            routes: false,
+            addons: Vec::new(),
+            sections: vec!["security".to_string()],
+        };
+        peers = crate::handler::ami::fanout_reload_to_peers(&app_state, &payload).await;
+        synced = true;
+    }
 
     Json(json!({
         "status": "ok",
         "requires_restart": !reload_applied,
         "message": reload_message,
+        "synced": synced,
+        "peers": peers,
         "security": {
             "acl_rules": acl_rules,
+            "bans_enabled": config.security.clone().unwrap_or_default().bans.enabled,
         }
     }))
     .into_response()
@@ -2832,27 +3050,17 @@ pub(crate) async fn update_security_settings(
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RwiSettingsPayload {
-    enabled: Option<bool>,
     max_connections: Option<usize>,
     max_calls_per_connection: Option<usize>,
     orphan_hold_secs: Option<u32>,
     originate_rate_limit: Option<usize>,
     tokens: Option<Vec<RwiTokenPayload>>,
-    contexts: Option<Vec<RwiContextPayload>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct RwiTokenPayload {
     token: String,
     scopes: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct RwiContextPayload {
-    name: String,
-    no_answer_timeout_secs: Option<u32>,
-    no_answer_action: Option<String>,
-    no_answer_transfer_target: Option<String>,
 }
 
 pub(crate) async fn update_rwi_settings(
@@ -2879,11 +3087,6 @@ pub(crate) async fn update_rwi_settings(
 
     // Update [rwi] section
     let rwi_table = ensure_table_mut(&mut doc, "rwi");
-
-    if let Some(enabled) = payload.enabled {
-        rwi_table.insert("enabled", value(enabled));
-        modified = true;
-    }
 
     if let Some(max_connections) = payload.max_connections {
         rwi_table.insert("max_connections", value(max_connections as i64));
@@ -2920,24 +3123,6 @@ pub(crate) async fn update_rwi_settings(
             return json_error(StatusCode::BAD_REQUEST, "Invalid RWI tokens payload");
         };
         rwi_table["tokens"] = tokens_item;
-        modified = true;
-    }
-
-    // Update contexts
-    if let Some(contexts) = payload.contexts {
-        #[derive(Serialize)]
-        struct RwiContextsToml {
-            contexts: Vec<RwiContextPayload>,
-        }
-        let wrapper = RwiContextsToml { contexts };
-        let item = match serialize_to_item(&wrapper, "RWI contexts") {
-            Ok(item) => item,
-            Err(resp) => return resp,
-        };
-        let Some(contexts_item) = item.as_table().and_then(|t| t.get("contexts").cloned()) else {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid RWI contexts payload");
-        };
-        rwi_table["contexts"] = contexts_item;
         modified = true;
     }
 
@@ -3100,6 +3285,7 @@ async fn cluster_reload_sse_handler(
         trunks: query.trunks,
         routes: query.routes,
         addons: query.addons,
+        sections: Vec::new(),
     };
 
     let app = app_state.clone();
@@ -4876,6 +5062,9 @@ mod tests {
 
     #[tokio::test]
     async fn quality_settings_persist_reload_and_reject_invalid_values() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let config = crate::config::Config { database_url: "sqlite::memory:".into(), ..Default::default() };
@@ -4906,6 +5095,9 @@ mod tests {
 
     #[tokio::test]
     async fn platform_external_ip_modes_can_be_cleared() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let config = crate::config::Config {
@@ -4950,6 +5142,166 @@ mod tests {
                 }
             }
         }
+        app.token().cancel();
+    }
+
+    #[tokio::test]
+    async fn update_platform_settings_validates_clears_and_reloads_log_level_and_trust_forward() {
+        let (_log_guard, _layer) = crate::log_reload::TestLogFilterGuard::install(
+            crate::log_reload::LevelSpec::configured(None),
+            None,
+        );
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(&path, "[proxy]\naddr = \"0.0.0.0\"\n").unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ..Default::default()
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let state = setup_state().await;
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        // 1. Invalid log_level is rejected before writing to disk.
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(serde_json::from_value(json!({"log_level": "info,bad["})).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("bad["), "{disk}");
+
+        // 2. Setting log_level and trust_forward_headers applies immediately.
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(
+                serde_json::from_value(json!({
+                    "log_level": "debug",
+                    "trust_forward_headers": true,
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(crate::log_reload::status().active, "debug");
+        assert!(crate::handler::middleware::clientaddr::forwarded_headers_trusted());
+
+        // 3. Explicit null clears log_level from the file and resets the live filter to "info".
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(serde_json::from_value(json!({"log_level": null})).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("log_level").is_none(), "{saved}");
+        assert_eq!(crate::log_reload::status().active, "info");
+
+        // 4. An unrelated platform save preserves an active temporary diagnostic level.
+        crate::log_reload::apply_temporary_log_level(
+            "trace",
+            std::time::Duration::from_secs(300),
+        )
+        .unwrap();
+        let resp = update_platform_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(serde_json::from_value(json!({"external_ip": "203.0.113.5"})).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(crate::log_reload::temporary_level_active());
+        assert_eq!(crate::log_reload::status().active, "trace");
+
+        app.token().cancel();
+    }
+
+    /// `PATCH /settings/config/storage` with `recording_policy.scopes`:
+    /// an invalid scope name is rejected before touching the file; a valid
+    /// save lands in `[recording.scopes]` and hot-applies; a payload without
+    /// `scopes` leaves the table untouched.
+    #[tokio::test]
+    async fn storage_settings_manage_recording_scopes() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustpbx.toml");
+        std::fs::write(&path, "[proxy]\naddr = \"0.0.0.0\"\n").unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(crate::config::Config {
+                database_url: "sqlite::memory:".into(),
+                ..Default::default()
+            })
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let state = setup_state().await;
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        let save = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                update_storage_settings(
+                    State(state),
+                    AuthRequired(superuser()),
+                    Json(serde_json::from_value(body).unwrap()),
+                )
+                .await
+            }
+        };
+
+        // 1. Invalid scope name: 422, nothing written.
+        let resp = save(json!({"recording_policy": {"scopes": {"Agent-Leg": true}}}))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("scopes"));
+
+        // 2. Valid save lands in the file and hot-applies to the live slot.
+        let resp = save(json!({"recording_policy": {
+            "enabled": true, "auto_start": true, "type": "local",
+            "scopes": {"whole_call": false, "agent_leg": true}
+        }}))
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{:?}", resp.status());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("[recording.scopes]"), "{saved}");
+        let live = app.sip_server().inner.base_recording_policy().expect("policy live");
+        assert_eq!(live.scopes.get("whole_call"), Some(&false));
+        assert_eq!(live.scopes.get("agent_leg"), Some(&true));
+
+        // 3. A later save without `scopes` keeps the table (operator/addon
+        //    scopes are never dropped by an unrelated edit).
+        let resp = save(json!({"recording_policy": {"enabled": true, "auto_start": false, "type": "local"}}))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let live = app.sip_server().inner.base_recording_policy().unwrap();
+        assert_eq!(live.scopes.get("agent_leg"), Some(&true));
+        assert_eq!(live.auto_start, Some(false));
+
+        // 4. An explicit empty map clears the table.
+        let resp = save(json!({"recording_policy": {"enabled": false, "type": "local", "scopes": {}}}))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let live = app.sip_server().inner.base_recording_policy().unwrap();
+        assert!(live.scopes.is_empty());
+
         app.token().cancel();
     }
 
@@ -5124,6 +5476,8 @@ mod tests {
             channel_capacity: 2048,
             batch_size: 4,
             track_queue_latency: false,
+            fallback_replay_interval_secs: 0,
+            fallback_replay_batch: 1,
             fallback_dir: None,
             storage: CallRecordStorageConfig::S3 {
                 vendor: crate::storage::S3Vendor::Minio,
@@ -5244,6 +5598,7 @@ subdir = "daily"
                     root: None,
                 },
             )])),
+            scopes: None,
         };
         let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
         preserve_unmanaged_recording_keys(&doc, &mut item);
@@ -5268,6 +5623,96 @@ subdir = "daily"
         assert_eq!(recording["retry_interval_secs"].as_integer(), Some(30));
         assert_eq!(recording["subdir"].as_str(), Some("daily"));
     }
+
+    #[test]
+    fn scope_key_shape() {
+        for ok in ["whole_call", "agent_leg", "extension_to_extension", "x7", "a_1_b"] {
+            assert!(valid_recording_scope_key(ok), "{ok}");
+        }
+        for bad in ["", "Whole_Call", "9lives", "agent-leg", "agent leg", "scope.name", "你好"] {
+            assert!(!valid_recording_scope_key(bad), "{bad:?}");
+        }
+    }
+
+    /// `[recording.scopes]` is payload-managed only when the payload carries
+    /// it: `Some(map)` writes the table (an empty map clears it), `None`
+    /// preserves whatever the operator configured — including addon scopes
+    /// the console never renders.
+    #[tokio::test]
+    async fn console_save_manages_recording_scopes_only_when_sent() {
+        let doc_with_scopes = || -> DocumentMut {
+            r#"
+[proxy]
+addr = "0.0.0.0"
+
+[recording]
+enabled = true
+path = "./rec"
+
+[recording.scopes]
+whole_call = false
+agent_leg = true
+vendor_scope = true
+"#
+            .parse()
+            .expect("parse doc")
+        };
+        let base = RecordingPolicyPayload {
+            enabled: Some(true),
+            path: Some(Some("./rec".into())),
+            ..Default::default()
+        };
+
+        // 1) Payload without `scopes` keeps the existing table verbatim.
+        let mut doc = doc_with_scopes();
+        let mut item = serialize_to_item(&base, "recording_policy").expect("serialize");
+        preserve_unmanaged_recording_keys(&doc, &mut item);
+        doc["recording"] = item;
+        let scopes = &doc["recording"]["scopes"];
+        assert_eq!(scopes["whole_call"].as_bool(), Some(false));
+        assert_eq!(scopes["agent_leg"].as_bool(), Some(true));
+        assert_eq!(scopes["vendor_scope"].as_bool(), Some(true), "addon scope survives");
+
+        // 2) Payload with `scopes` replaces the table with exactly its map.
+        let mut doc = doc_with_scopes();
+        let payload = RecordingPolicyPayload {
+            scopes: Some(HashMap::from([
+                ("whole_call".to_string(), true),
+                ("three_way".to_string(), false),
+            ])),
+            ..Default::default()
+        };
+        let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
+        preserve_unmanaged_recording_keys(&doc, &mut item);
+        doc["recording"] = item;
+        let scopes = &doc["recording"]["scopes"];
+        assert_eq!(scopes["whole_call"].as_bool(), Some(true));
+        assert_eq!(scopes["three_way"].as_bool(), Some(false));
+        assert!(scopes.get("agent_leg").is_none(), "map is authoritative when sent");
+        assert!(scopes.get("vendor_scope").is_none());
+
+        // 3) An explicit empty map clears the table.
+        let mut doc = doc_with_scopes();
+        let payload = RecordingPolicyPayload {
+            scopes: Some(HashMap::new()),
+            ..Default::default()
+        };
+        let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
+        preserve_unmanaged_recording_keys(&doc, &mut item);
+        doc["recording"] = item;
+        assert!(
+            doc["recording"].get("scopes").is_none()
+                || doc["recording"]["scopes"].as_table().is_some_and(|t| t.is_empty()),
+            "{doc}"
+        );
+        // The cleared document still parses as a configuration.
+        let text = doc.to_string();
+        if let Err(resp) = parse_config_from_str(&text) {
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            panic!("cleared document must parse: {text} ({})", String::from_utf8_lossy(&body));
+        }
+    }
+
 
     #[test]
     fn console_save_without_prior_table_starts_clean() {
@@ -5299,6 +5744,7 @@ subdir = "daily"
             endpoint: None,
             root: None,
             sources: None,
+            scopes: None,
         };
         let mut item = serialize_to_item(&payload, "recording_policy").expect("serialize");
         preserve_unmanaged_recording_keys(&doc, &mut item);
@@ -5343,6 +5789,7 @@ endpoint = "https://v2-isc.example.com"
             endpoint: None,
             root: None,
             sources: None,
+            scopes: None,
         };
 
         // Omitting sources → the override table is removed.
@@ -5384,4 +5831,131 @@ endpoint = "https://v2-isc.example.com"
             Some("agent")
         );
     }
+    #[tokio::test]
+    async fn security_ban_settings_are_default_on_hot_applied_and_validated() {
+        let _log_lock = crate::log_reload::test_lock();
+        let _trust_guard =
+            crate::handler::middleware::clientaddr::TrustForwardedHeadersGuard::set(false);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let config = crate::config::Config {
+            database_url: "sqlite::memory:".into(),
+            ..Default::default()
+        };
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let app = crate::app::AppStateBuilder::new()
+            .with_config(config)
+            .with_config_metadata(Some(path.to_string_lossy().into_owned()), chrono::Utc::now())
+            .with_skip_sip_bind()
+            .build()
+            .await
+            .unwrap();
+        let store = app
+            .sip_server()
+            .inner
+            .bans
+            .clone()
+            .expect("ban store must be enabled without [security]");
+        assert!(store.is_enabled());
+        assert_eq!(store.config_snapshot().max_failures, 5);
+        let state = setup_state().await;
+        state.set_app_state(Some(Arc::downgrade(&app)));
+
+        let payload: SecuritySettingsPayload = serde_json::from_value(json!({
+            "bans_enabled": true,
+            "ban_max_failures": 2,
+            "ban_window_secs": 120,
+            "ban_durations_secs": "60, 120",
+            "protected_cidrs": "10.0.0.0/8\n192.168.0.0/16",
+            "challenge_settle_secs": 3,
+            "reconcile_interval_secs": 0,
+            "alerts_webhook_url": "https://hooks.example.com/security"
+        }))
+        .unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(payload),
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "security save failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        let sec = saved.security.expect("security section written");
+        assert_eq!(sec.bans.max_failures, 2);
+        assert_eq!(sec.bans.window_secs, 120);
+        assert_eq!(sec.bans.ban_durations_secs, vec![60, 120]);
+        assert_eq!(sec.bans.challenge_settle_secs, 3);
+        assert_eq!(sec.bans.reconcile_interval_secs, 0);
+        assert_eq!(
+            sec.bans.protected_cidrs,
+            vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()]
+        );
+        assert_eq!(
+            sec.alerts.webhook_url.as_deref(),
+            Some("https://hooks.example.com/security")
+        );
+        assert_eq!(store.config_snapshot().max_failures, 2);
+        assert_eq!(store.config_snapshot().challenge_settle_secs, 3);
+        assert_eq!(
+            store.webhook_url_snapshot().as_deref(),
+            Some("https://hooks.example.com/security")
+        );
+
+        // Hot disable immediately stops enforcement (existing ban rows kept).
+        let target: std::net::IpAddr = "203.0.113.77".parse().unwrap();
+        store.record_auth_failure(target, "u", "INVITE").await;
+        store.record_auth_failure(target, "u", "INVITE").await;
+        assert!(store.is_banned(&target));
+        let disable_payload: SecuritySettingsPayload =
+            serde_json::from_value(json!({"bans_enabled": false})).unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(disable_payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!store.is_enabled());
+        assert!(!store.is_banned(&target));
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        assert!(!saved.security.unwrap().bans.enabled);
+
+        // Invalid settings are rejected without touching disk or live state.
+        let invalid_payload: SecuritySettingsPayload =
+            serde_json::from_value(json!({"ban_max_failures": 0})).unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(invalid_payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(saved.security.unwrap().bans.max_failures, 2);
+        assert_eq!(store.config_snapshot().max_failures, 2);
+
+        // Clearing the webhook leaves it unset on disk and live.
+        let clear_payload: SecuritySettingsPayload =
+            serde_json::from_value(json!({"alerts_webhook_url": null})).unwrap();
+        let response = update_security_settings(
+            State(state.clone()),
+            AuthRequired(superuser()),
+            Json(clear_payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(store.webhook_url_snapshot().is_none());
+        let saved = crate::config::Config::load(path.to_str().unwrap()).unwrap();
+        assert!(saved.security.unwrap().alerts.webhook_url.is_none());
+    }
+
 }

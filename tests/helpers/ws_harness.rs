@@ -37,8 +37,12 @@ pub fn make_auth() -> RwiAuthRef {
     let config = RwiConfig {
         tokens: vec![RwiTokenConfig {
             token: TEST_TOKEN.to_string(),
-            scopes: vec!["call.control".to_string()],
-        }],
+            // The harness exercises every RWI command family: grant all scopes
+            // (the scope-enforcement itself is pinned by the handler unit test
+            // with explicit per-scope identities).
+            scopes: vec!["*".to_string()],
+            description: None,
+            }],
         ..Default::default()
     };
     Arc::new(tokio::sync::RwLock::new(RwiAuth::new(&config)))
@@ -75,6 +79,7 @@ pub async fn start_test_server() -> (String, RwiGatewayRef, Arc<ActiveProxyCallR
                         Extension(r),
                         Extension(None::<rustpbx::proxy::server::SipServerRef>),
                         headers,
+                        rustpbx::audit::AuditWriter::disabled(),
                     )
                     .await
                 }

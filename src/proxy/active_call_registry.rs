@@ -1,3 +1,25 @@
+//! The **process-local live-handle registry**: session id / dialog Call-ID →
+//! `SipSessionHandle`, plus the per-call context meta (queue / IVR / CRM) the
+//! monitor renders, the ownership claims and the event-loop heartbeats.
+//!
+//! ## Not folded with the cluster `SessionRegistry` (C6 verdict)
+//!
+//! The two registries answer different questions with different consistency
+//! models and are deliberately separate layers:
+//!
+//! - **this registry** — *"give me the live handle on this node"*: purely
+//!   process-local DashMaps holding `SipSessionHandle`s and heartbeat
+//!   counters; everything dies with the process, never read across nodes;
+//! - **`call::runtime::SessionRegistry`** — *"which node owns call X"*:
+//!   sweepable rows (noop / memory / db backends) written at session birth,
+//!   read cross-node for owner routing.
+//!
+//! Folding them would force one store to serve both models (a DB row cannot
+//! hold a live handle; a DashMap cannot answer cross-node ownership). The
+//! alias lookups that DO bridge the layers (`handles_by_dialog` /
+//! `dialog_by_session` here, `SessionInfo::dialog_alias` in the cluster
+//! registry) stay separate by the same argument.
+
 use crate::proxy::proxy_call::sip_session::SipSessionHandle;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
@@ -264,6 +286,20 @@ impl ActiveProxyCallRegistry {
 
     pub fn get_handle_by_dialog(&self, dialog_id: &str) -> Option<SipSessionHandle> {
         self.handles_by_dialog.get(dialog_id).map(|e| e.clone())
+    }
+
+    /// Typed lookup — the mirror of [`Self::register_dialog_identity`].
+    /// The registry indexes dialog ownership by BARE Call-ID, so callers
+    /// must never format a `DialogId` into its Display string
+    /// (`{call_id}-{local}-{remote}` stops matching the moment the wire
+    /// Call-ID itself contains '-', e.g. queue re-dial legs dial
+    /// `{base}-rN`): pass the dialog identity and let this method pick the
+    /// key.
+    pub fn get_handle_by_dialog_identity(
+        &self,
+        dialog_id: &rsipstack::dialog::DialogId,
+    ) -> Option<SipSessionHandle> {
+        self.get_handle_by_dialog(&dialog_id.call_id)
     }
 
     pub fn register_call_id(&self, call_id: String, handle: SipSessionHandle) {

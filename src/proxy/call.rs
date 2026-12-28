@@ -4,7 +4,7 @@ use crate::call::{
     Location, ReferReplacesContext, RouteInvite, RoutingState, SipUser,
     TransactionCookie, TrunkContext,
 };
-use crate::config::{ProxyConfig, RecordingPolicy, RouteResult};
+use crate::config::{CallShape, ProxyConfig, RecordingPolicy, RecordingScopeDecision, RouteResult};
 use crate::media::recorder::RecorderOption;
 use crate::proxy::active_call_registry::ActiveProxyCallStatus;
 use crate::proxy::data::ProxyDataContext;
@@ -228,6 +228,9 @@ pub struct QueueEnrichContext<'a> {
     pub ivr_node_id: Option<&'a str>,
     /// Raw SIP headers from the *caller's* INVITE (e.g. `X-CRM-*`).
     pub caller_headers: &'a [rsipstack::sip::Header],
+    /// The recording policy in force for the call, for enrichers that mark
+    /// the dispatched legs according to it (see `EffectiveRecordingPolicy`).
+    pub recording: Option<&'a crate::call::EffectiveRecordingPolicy>,
 }
 
 /// Resolves CC quick-route feature codes (`*81<skill-group-id>` /
@@ -719,6 +722,18 @@ impl CallModule {
         }))
     }
 
+    /// Whether the caller is a user of this server.
+    ///
+    /// An authenticated caller is one by construction — it passed digest auth
+    /// against the user backend or rode an active registration — so the
+    /// decision is settled by the user backend rather than by the realm
+    /// string the request happened to carry. That string differs between the
+    /// auth paths (backend record, digest challenge realm, From host of a
+    /// registration-trusted INVITE), and a record realm the server does not
+    /// list made internal agent-dialed calls classify as inbound: the CDR and
+    /// webhook direction flipped and the seat attribution was lost.
+    ///
+    /// Unauthenticated (guest) callers are still classified by realm.
     /// Root id a CLUSTER PEER declares for a child leg of an existing logical
     /// call: a CC UUI `leg=` intent (`agent` / `consult` / `transfer`) plus
     /// the root id on the `Session-ID` header (UUI data fallback).
@@ -761,10 +776,13 @@ impl CallModule {
             // `session_id_header`) — the bounded charset keeps it wire-safe.
             // The standard `Session-ID` header channel stays hex-gated.
             .or_else(|| crate::call::session_id::normalize_custom(&cc_uui.session_id))?;
-        // A peer dispatching an independently controlled trunk leg declares
-        // the logical root separately (CC UUI reentry-root + From marker):
-        // this leg runs under its own control id and correlates to the root.
-        if crate::call::session_id::extract_peer_reentry_root(original).is_some() {
+        if let Some(logical_root) = crate::call::session_id::extract_peer_reentry_root(original)
+            && crate::call::session_id::reentry_marker_means_split(
+                cc_uui.leg.as_deref(),
+                &root,
+                &logical_root,
+            )
+        {
             return Some(crate::call::session_id::generate());
         }
         if server.active_call_registry.get(&root).is_some() {
@@ -827,6 +845,26 @@ impl CallModule {
             .default_media_config()
             .with_ice_lite(self.inner.server.rtp_config.load().ice_lite || caller.ice_lite);
 
+        // Direction classification — 3 clean layers:
+        // 1. Authenticated local user -> Internal (callee local/cluster) or Outbound.
+        // 2. Recognized trunk         -> Inbound.
+        // 3. Unauthenticated fallback -> From/To realms (cluster peers, guests, 403 open-relay).
+        let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
+        let auth_realm = cookie
+            .get_user()
+            .and_then(|u| u.realm)
+            .or_else(|| caller.realm.clone());
+        let caller_is_authenticated_user = cookie
+            .get_extension::<crate::call::cookie::AuthenticatedSipUser>()
+            .is_some()
+            && self
+                .inner
+                .server
+                .user_backend
+                .get_user(caller.username.as_str(), auth_realm.as_deref(), Some(original))
+                .await
+                .map(|user| user.is_some_and(|u| u.enabled))
+                .unwrap_or(false);
         let caller_is_same_realm = self
             .inner
             .server
@@ -834,12 +872,9 @@ impl CallModule {
             .await;
         let callee_is_same_realm = self.inner.server.is_same_realm(&callee_realm).await;
 
-        let is_from_trunk = cookie.get_extension::<TrunkContext>().is_some();
-
-        let direction = if is_from_trunk {
-            // Recognized trunk ingress is inbound regardless of URI realms.
-            DialDirection::Inbound
-        } else if caller_is_same_realm && callee_is_same_realm {
+        let (callee_is_local_user, callee_display) = if caller_is_authenticated_user
+            || (!is_from_trunk && caller_is_same_realm && callee_is_same_realm)
+        {
             match self
                 .inner
                 .server
@@ -851,30 +886,27 @@ impl CallModule {
                 )
                 .await
             {
+                Ok(Some(user)) => (true, user.display_name),
                 Ok(None) => {
-                    // User not found locally — check if callee is registered on a cluster peer
-                    match self.inner.server.locator.lookup(&callee_uri).await {
-                        Ok(locs) if !locs.is_empty() => {
-                            info!(dialog_id, callee = %callee_uri, "Callee not in local user backend but found in shared locator; treating as internal cluster call");
-                            DialDirection::Internal
-                        }
-                        _ => DialDirection::Outbound,
-                    }
+                    let in_cluster = matches!(
+                        self.inner.server.locator.lookup(&callee_uri).await,
+                        Ok(locs) if !locs.is_empty()
+                    );
+                    (in_cluster, None)
                 }
-                res => {
-                    if let Some(display_name) =
-                        res.ok().flatten().and_then(|user| user.display_name)
-                    {
-                        cookie.insert_extension(CalleeDisplayName(display_name))
-                    }
-                    DialDirection::Internal
-                }
+                Err(_) => (true, None),
             }
-        } else if caller_is_same_realm && !callee_is_same_realm {
-            DialDirection::Outbound
-        } else if !caller_is_same_realm && callee_is_same_realm {
-            DialDirection::Inbound
         } else {
+            (false, None)
+        };
+        let direction = dial_direction_from(
+            caller_is_authenticated_user,
+            callee_is_local_user,
+            caller_is_same_realm,
+            callee_is_same_realm,
+            is_from_trunk,
+        );
+        let Some(direction) = direction else {
             warn!(dialog_id, caller_realm = ?caller.realm, callee_realm, "Both caller and callee are external realm, reject");
             return Err(RouteError::from((
                 anyhow::anyhow!("Both caller and callee are external realm"),
@@ -882,6 +914,9 @@ impl CallModule {
             ))
             .with_code(&crate::proxy::error_catalog::EXTERNAL_REALM_BOTH));
         };
+        if let Some(display_name) = callee_display {
+            cookie.insert_extension(CalleeDisplayName(display_name));
+        }
 
         let mut locs = vec![Location {
             aor: callee_uri.clone(),
@@ -1401,6 +1436,30 @@ impl CallModule {
             dialplan.extensions.insert(crate::call::cookie::ClusterChildLeg);
         }
 
+        // The node that dispatched this leg may say that its own session has
+        // the call's full-call recorder running (a generated From parameter,
+        // trusted only from a cluster peer). The recording policy honours it:
+        // one whole-call recording per call, made by its owner.
+        if crate::proxy::proxy_call::sip_session::SipSession::from_cluster_peer(
+            &self.inner.server,
+            cookie,
+        ) && crate::call::session_id::owner_records_the_call(original)
+        {
+            dialplan
+                .extensions
+                .insert(crate::call::cookie::OwnerRecordsCall);
+        }
+
+        // Recording shape: classified once, here, from the settled direction
+        // (and the cluster-child fact above). Every later recording decision
+        // for the call reads this marker instead of re-deriving one.
+        let mut shape = CallShape::classify(&direction);
+        shape.cluster_child_leg = dialplan
+            .extensions
+            .get::<crate::call::cookie::ClusterChildLeg>()
+            .is_some();
+        dialplan.extensions.insert(shape);
+
         // `with_media` already seeded `caller_media_network` from the global /
         // default-profile baseline; apply explicit inbound-trunk overrides on top
         // before destination hints modify `dialplan.media` for the callee leg.
@@ -1519,6 +1578,9 @@ impl CallModule {
             if let Some(video_policy) = hints.video_policy {
                 dialplan.media.video_policy = Some(video_policy);
             }
+            if let Some(t38_relay) = hints.t38_relay {
+                dialplan.media.t38_relay = Some(t38_relay);
+            }
             if hints.network_profile_id.is_some()
                 || hints.external_ip.is_some()
                 || hints.bind_ip.is_some()
@@ -1587,22 +1649,72 @@ impl CallModule {
         Ok(dialplan)
     }
 
-    pub(crate) fn apply_recording_policy(&self, mut dialplan: Dialplan, caller: &SipUser) -> Dialplan {
-        let base_policy = self
-            .inner
+    /// The recording policy in force for a call: the server-wide policy or
+    /// the config-file one, merged with the route's overrides. Delegates to
+    /// the server's single resolver so the plan built here carries exactly
+    /// the policy the session will install under.
+    pub(crate) fn recording_policy_for(&self, dialplan: &Dialplan) -> Option<RecordingPolicy> {
+        self.inner
             .server
-            .recording_policy
-            .load()
-            .as_ref()
-            .clone()
-            .or_else(|| self.inner.server.proxy_config.load().recording.clone());
-        let policy = match (base_policy, dialplan.recording_policy.as_ref()) {
-            (Some(base), Some(overrides)) => base.merge_with(overrides),
-            (None, Some(overrides)) => overrides.clone(),
-            (Some(base), None) => base,
-            (None, None) => return dialplan,
+            .effective_recording_policy(dialplan.recording_policy.as_ref())
+    }
+
+    pub(crate) fn apply_recording_policy(&self, dialplan: Dialplan, caller: &SipUser) -> Dialplan {
+        let policy = self
+            .recording_policy_for(&dialplan)
+            .filter(|policy| policy.enabled.unwrap_or(false));
+        let mut dialplan = self.apply_recording_policy_inner(dialplan, caller, policy.as_ref());
+        if let Some(policy) = policy {
+            // Leave the policy in force on the plan for addons deciding their
+            // own recording scopes (see `EffectiveRecordingPolicy`). The
+            // full-call recorder is "configured to run" once recording is on
+            // for the call, auto start is on, and the routed app is not
+            // exempted — whether the session then manages to install it is
+            // not knowable here. It also counts when the session that owns
+            // the call runs it and dispatched this leg saying so: the call
+            // is recorded, by its owner.
+            let routed_app = match &dialplan.flow {
+                crate::call::DialplanFlow::Application { app_name, .. } => Some(app_name.as_str()),
+                _ => None,
+            };
+            let full_call_auto = (dialplan.recording.enabled
+                && dialplan.recording.auto_start
+                && policy.auto_start_covers_app(routed_app))
+                || dialplan
+                    .extensions
+                    .get::<crate::call::cookie::OwnerRecordsCall>()
+                    .is_some();
+            dialplan
+                .extensions
+                .insert(crate::call::EffectiveRecordingPolicy { policy, full_call_auto });
+        }
+        dialplan
+    }
+
+    fn apply_recording_policy_inner(
+        &self,
+        mut dialplan: Dialplan,
+        caller: &SipUser,
+        policy: Option<&RecordingPolicy>,
+    ) -> Dialplan {
+        let policy = match policy {
+            Some(policy) => policy,
+            None => return dialplan,
         };
-        if !policy.enabled.unwrap_or(false) {
+
+        // One whole-call recording per call, made by the session that owns
+        // it. When the node that dispatched this leg has the call's recorder
+        // running it says so, and this leg makes no second file of the call
+        // — a partial one, never merged with the owner's. `cluster_child_leg
+        // = true` asks this node for a copy of its own regardless.
+        if dialplan
+            .extensions
+            .get::<crate::call::cookie::OwnerRecordsCall>()
+            .is_some()
+            && policy.scope_decision(&crate::config::RecordingScope::ClusterChildLeg)
+                != RecordingScopeDecision::Record
+        {
+            dialplan.recording.enabled = false;
             return dialplan;
         }
 
@@ -1610,33 +1722,59 @@ impl CallModule {
             return dialplan;
         }
 
-        if !dialplan.recording.enabled {
+        // The call's shape picks the scope rules to consult, most specific
+        // first. This gate comes before anything that pre-enabled recording
+        // on the plan (a route hint and the config-file policy both do), so
+        // a scope rule that refuses the call is honoured on every path. A
+        // scope rule that asks for the call is explicit and the selectors
+        // are not consulted.
+        let inherit = match policy.decision_for_shape(&dialplan.call_shape()) {
+            RecordingScopeDecision::Skip => {
+                dialplan.recording.enabled = false;
+                return dialplan;
+            }
+            RecordingScopeDecision::Record => false,
+            RecordingScopeDecision::Inherit => true,
+        };
+
+        // The direction and allow/deny selectors decide every path where the
+        // per-request recorder option has not already been fixed (per-request
+        // recordings carry their own option). Config-file policies and route
+        // hints pre-enable recording on the plan — gating these selectors on
+        // `!enabled` (the historical behaviour) let a preset plan skip them
+        // entirely, so calls the operator excluded were still recorded.
+        if inherit && dialplan.recording.option.is_none() {
             if !policy.directions.is_empty()
                 && !policy
                     .directions
                     .iter()
                     .any(|direction| direction.matches(&dialplan.direction))
             {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
 
             let caller_identity = Self::caller_identity(caller);
             if Self::matches_any_pattern(&caller_identity, &policy.caller_deny) {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
             if !policy.caller_allow.is_empty()
                 && !Self::matches_any_pattern(&caller_identity, &policy.caller_allow)
             {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
 
             let callee_identity = Self::callee_identity(&dialplan).unwrap_or_default();
             if Self::matches_any_pattern(&callee_identity, &policy.callee_deny) {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
             if !policy.callee_allow.is_empty()
                 && !Self::matches_any_pattern(&callee_identity, &policy.callee_allow)
             {
+                dialplan.recording.enabled = false;
                 return dialplan;
             }
         }
@@ -2242,7 +2380,6 @@ impl CallModule {
             self.inner
                 .server
                 .relayed_refer_replacements
-                .lock()
                 .remove(&replaces_call_id);
 
             // The replacement session's Call-ID — captured BEFORE any
@@ -3745,10 +3882,42 @@ impl ProxyModule for CallModule {
     }
 }
 
+/// Pure dial-direction decision table (R4 anchor); None = reject (403).
+fn dial_direction_from(
+    caller_authenticated_user: bool,
+    callee_local_user: bool,
+    caller_same_realm: bool,
+    callee_same_realm: bool,
+    is_from_trunk: bool,
+) -> Option<DialDirection> {
+    if caller_authenticated_user {
+        Some(if callee_local_user {
+            DialDirection::Internal
+        } else {
+            DialDirection::Outbound
+        })
+    } else if is_from_trunk {
+        Some(DialDirection::Inbound)
+    } else if caller_same_realm && callee_same_realm {
+        Some(if callee_local_user {
+            DialDirection::Internal
+        } else {
+            DialDirection::Outbound
+        })
+    } else if caller_same_realm {
+        Some(DialDirection::Outbound)
+    } else if callee_same_realm {
+        Some(DialDirection::Inbound)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::proxy::tests::common::{create_test_server, create_test_request, create_transaction};
+    use crate::proxy::proxy_call::sip_session::SipSession;
     use rsipstack::sip::Method;
 
     /// The attended-commit facts (UUI params on the `consult-state` header)
@@ -3796,6 +3965,844 @@ mod tests {
                 "either every commit param survives or none does"
             );
             assert!(value.starts_with("consult-state=talk"), "{value}");
+        }
+    }
+
+    // ── cluster child-leg session id contract ───────────────────────────────
+
+    /// A child-leg INVITE exactly as the DISPATCHING node's production builders
+    /// serialize it (`initiate_sip_leg_with_deadline`): the agent-leg Call-ID
+    /// from `agent_leg_call_id`, the root id stamped on the `Session-ID`
+    /// header (`build_wire_header`) and the CC UUI `leg=agent` dial intent
+    /// (`build_uui_header`). No hand-written correlation formats here — the
+    /// parsing side must accept what the sending side actually emits.
+    fn child_leg_invite(call_id: &str, root: &str) -> rsipstack::sip::Request {
+        let mut headers = rsipstack::sip::Headers::default();
+        headers.push(rsipstack::sip::Header::CallId(
+            rsipstack::sip::headers::CallId::new(call_id.to_string()),
+        ));
+        // The dispatching node stamps the root id on the `Session-ID` header —
+        // a 32-hex root rides `InviteOption.session_id`, which rsipstack
+        // serializes on the wire through `SessionId::from_local`.
+        headers.push(
+            rsipstack::sip::headers::SessionId::from_local(root)
+                .expect("32-hex root passes rsipstack validation")
+                .into(),
+        );
+        headers.push(crate::call::uui::build_uui_header(
+            root,
+            None,
+            None,
+            None,
+            Some("agent"),
+        ));
+        rsipstack::sip::Request {
+            method: rsipstack::sip::Method::Invite,
+            uri: "sip:1001@rustpbx.com".parse().unwrap(),
+            version: rsipstack::sip::Version::V2,
+            headers,
+            body: Vec::new(),
+        }
+    }
+
+    async fn peer_server_and_cookie() -> (SipServerRef, TransactionCookie) {
+        let (mut server, _config) = create_test_server().await;
+        Arc::get_mut(&mut server).unwrap().cluster_peer_ips =
+            vec!["192.0.2.44".parse().unwrap()];
+        let cookie = TransactionCookie::default();
+        cookie.insert_extension(crate::call::CallerPeerContext("192.0.2.44:5060".into()));
+        (server, cookie)
+    }
+
+    // ── custom session-id correlation header (trunk-level / global default) ──
+
+    /// INVITE carrying an arbitrary custom header — the shape an upstream
+    /// PBX sends when configured to correlate calls through it.
+    fn source_header_invite(
+        header_name: &str,
+        header_value: &str,
+        call_id: &str,
+    ) -> rsipstack::sip::Request {
+        let mut headers = rsipstack::sip::Headers::default();
+        headers.push(rsipstack::sip::Header::CallId(
+            rsipstack::sip::headers::CallId::new(call_id.to_string()),
+        ));
+        headers.push(rsipstack::sip::Header::Other(
+            header_name.to_string(),
+            header_value.to_string(),
+        ));
+        rsipstack::sip::Request {
+            method: rsipstack::sip::Method::Invite,
+            uri: "sip:1001@rustpbx.com".parse().unwrap(),
+            version: rsipstack::sip::Version::V2,
+            headers,
+            body: Vec::new(),
+        }
+    }
+
+    /// Settings guard mirroring `call::session_id`'s swap-and-restore: the
+    /// generator settings are process-global, so install and restore around
+    /// each assertion. The second field holds the process-wide settings
+    /// test lock for the whole test — sibling settings-dependent tests
+    /// (this module, `call::session_id`, sip_session tests) must not
+    /// interleave with the installed window.
+    // Field 1 is the held settings serial lock, not a value: its Drop is the
+    // contract (release on scope exit).
+    #[allow(dead_code)]
+    struct SourceHeaderSettings(
+        crate::call::session_id::SessionIdSettings,
+        std::sync::MutexGuard<'static, ()>,
+    );
+    impl SourceHeaderSettings {
+        fn install(source_header: Option<&str>) -> Self {
+            Self::install_length(32, source_header)
+        }
+
+        /// [`Self::install`] with an explicit generated-id length — for
+        /// deployments running `session_id_length = 16` (the G-system
+        /// interconnect shapes).
+        fn install_length(length: usize, source_header: Option<&str>) -> Self {
+            let serial = crate::call::session_id::settings_test_lock();
+            let prev = crate::call::session_id::settings();
+            crate::call::session_id::init_settings(
+                length,
+                crate::call::session_id::SessionIdHeaderMode::Native,
+                true,
+                source_header.map(str::to_string),
+            );
+            Self(prev, serial)
+        }
+    }
+    impl Drop for SourceHeaderSettings {
+        fn drop(&mut self) {
+            crate::call::session_id::init_settings(
+                self.0.length,
+                self.0.header_mode,
+                self.0.inherit_callid,
+                self.0.source_header.clone(),
+            );
+        }
+    }
+
+    /// Cookie as the ACL layer leaves it for a TRUNK-sourced INVITE — the
+    /// only source the custom correlation headers accept.
+    fn trunk_cookie() -> TransactionCookie {
+        let cookie = TransactionCookie::default();
+        cookie.insert_extension(TrunkContext {
+            id: Some(1),
+            name: "upstream-pbx".to_string(),
+            did_numbers: vec![],
+        });
+        cookie
+    }
+
+    /// A configured source header wins over an id-shaped Call-ID — it sits
+    /// BEFORE Call-ID reuse in the resolution order (trunk-sourced INVITE,
+    /// any safe string value).
+    #[tokio::test]
+    async fn source_header_session_id_adopted_before_call_id() {
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Call-Session-Id"));
+        let (server, _config) = create_test_server().await;
+        let cookie = trunk_cookie();
+        let request = source_header_invite(
+            "Vendor-Call-Session-Id",
+            "call-2026-00042",
+            "aabbccddeeff00112233445566778899",
+        );
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            "aabbccddeeff00112233445566778899",
+            true,
+        )
+        .await
+        .0;
+        assert_eq!(
+            resolved, "call-2026-00042",
+            "the configured source header must win over Call-ID reuse; settings at failure: {:?}",
+            crate::call::session_id::settings()
+        );
+    }
+
+    /// A REGISTERED CLIENT (no `TrunkContext`) must NOT merge calls by
+    /// planting the header — the custom channel is trunk-only; the leg id
+    /// stays the Call-ID derivation.
+    #[tokio::test]
+    async fn registered_client_source_header_ignored() {
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Call-Session-Id"));
+        let (server, _config) = create_test_server().await;
+        // Plain default cookie: no TrunkContext — a registered/anonymous
+        // source as far as the custom channel is concerned.
+        let cookie = TransactionCookie::default();
+        let request = source_header_invite(
+            "Vendor-Call-Session-Id",
+            "call-2026-00042",
+            "aabbccddeeff00112233445566778899",
+        );
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            "aabbccddeeff00112233445566778899",
+            true,
+        )
+        .await
+        .0;
+        assert_eq!(
+            resolved, "aabbccddeeff00112233445566778899",
+            "a non-trunk source must not adopt the planted header"
+        );
+    }
+
+    /// With BOTH the custom correlation header and a standard `Session-ID`
+    /// header present, the CUSTOM channel wins for trunk-sourced INVITEs —
+    /// a trunk declaring `session_id_header` roots its calls by THAT header;
+    /// a standard header riding the same INVITE (e.g. added by an
+    /// intermediate SBC) must not re-root it.
+    #[tokio::test]
+    async fn source_header_outranks_standard_session_id_header() {
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Call-Session-Id"));
+        let (server, _config) = create_test_server().await;
+        let cookie = trunk_cookie();
+        let mut request = source_header_invite(
+            "Vendor-Call-Session-Id",
+            "call-2026-00042",
+            "aabbccddeeff00112233445566778899",
+        );
+        request.headers.push(
+            rsipstack::sip::headers::SessionId::from_local("aabbccddeeff00112233445566778899")
+                .expect("32-hex passes rsipstack validation")
+                .into(),
+        );
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            "aabbccddeeff00112233445566778899",
+            true,
+        )
+        .await
+        .0;
+        assert_eq!(
+            resolved, "call-2026-00042",
+            "the trunk's custom header must outrank the standard Session-ID header"
+        );
+    }
+
+    /// A trunk-level `session_id_header` override wins over the global
+    /// default header: the INVITE carries BOTH headers, the trunk config
+    /// points at its own one.
+    #[tokio::test]
+    async fn trunk_level_header_overrides_global_default() {
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Global-Default"));
+        let (server, _config) = create_test_server().await;
+        server.data_context.trunks.insert(
+            "customer-x".to_string(),
+            crate::proxy::routing::TrunkConfig {
+                session_id_header: Some("Vendor-Customer-Correlation".to_string()),
+                ..Default::default()
+            },
+        );
+        let cookie = trunk_cookie();
+        cookie.insert_extension(crate::call::TrunkContext {
+            id: Some(2),
+            name: "customer-x".to_string(),
+            did_numbers: vec![],
+        });
+        let mut request = source_header_invite(
+            "Vendor-Global-Default",
+            "global-default-value",
+            "aabbccddeeff00112233445566778899",
+        );
+        request.headers.push(rsipstack::sip::Header::Other(
+            "Vendor-Customer-Correlation".to_string(),
+            "customer-value-42".to_string(),
+        ));
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            "aabbccddeeff00112233445566778899",
+            true,
+        )
+        .await
+        .0;
+        assert_eq!(
+            resolved, "customer-value-42",
+            "the trunk-level header must win over the global default header"
+        );
+    }
+
+    /// An unusable source header value (empty, overlong, unsafe charset)
+    /// degrades to Call-ID reuse (warn, not fail) — the header is a
+    /// correlation channel, not a hard constraint.
+    #[tokio::test]
+    async fn unusable_source_header_value_falls_back_to_call_id() {
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Call-Session-Id"));
+        let (server, _config) = create_test_server().await;
+        let cookie = trunk_cookie();
+        let request = source_header_invite(
+            "Vendor-Call-Session-Id",
+            "path/traversal",
+            "0b9e6c1e1b404e8f9c212f5a8d3e7b61",
+        );
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            "0b9e6c1e1b404e8f9c212f5a8d3e7b61",
+            true,
+        )
+        .await
+        .0;
+        assert_eq!(resolved, "0b9e6c1e1b404e8f9c212f5a8d3e7b61");
+    }
+
+    /// Plain internal P2P calls keep the legacy raw Call-ID even when a
+    /// source header is configured, present, and trunk-sourced —
+    /// `session_id_enabled == false` gates the whole session-id machinery,
+    /// custom channels included (orthogonal to the trunk gate).
+    #[tokio::test]
+    async fn p2p_calls_ignore_source_headers() {
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Call-Session-Id"));
+        let (server, _config) = create_test_server().await;
+        let cookie = trunk_cookie();
+        let request = source_header_invite(
+            "Vendor-Call-Session-Id",
+            "call-2026-00042",
+            "raw-p2p-call-id",
+        );
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            "raw-p2p-call-id",
+            false,
+        )
+        .await
+        .0;
+        assert_eq!(
+            resolved, "raw-p2p-call-id",
+            "legacy P2P behaviour must survive configured source headers"
+        );
+    }
+
+    /// Cluster child-leg adoption still outranks the custom channel: a peer
+    /// INVITE with the CC leg intent adopts the declared root, regardless of
+    /// any source header on the wire.
+    #[tokio::test]
+    async fn cluster_child_adoption_outranks_source_header() {
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Call-Session-Id"));
+        let root = "0b9e6c1e1b404e8f9c212f5a8d3e7b61";
+        let (server, cookie) = peer_server_and_cookie().await;
+        cookie.insert_extension(TrunkContext {
+            id: Some(1),
+            name: "upstream-pbx".to_string(),
+            did_numbers: vec![],
+        });
+        let call_id = SipSession::agent_leg_call_id(root, 1);
+        let mut request = child_leg_invite(&call_id, root);
+        request.headers.push(rsipstack::sip::Header::Other(
+            "Vendor-Call-Session-Id".to_string(),
+            "call-2026-00042".to_string(),
+        ));
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server, &cookie, &request, &call_id, true,
+        )
+        .await
+        .0;
+        assert_eq!(
+            resolved, root,
+            "cluster child-leg adoption must outrank a configured source header"
+        );
+    }
+
+    /// A cluster peer may dispatch a child leg whose root is a CUSTOM
+    /// correlation string (trunk-level `session_id_header`): the peer-trusted
+    /// seam must adopt it, or the agent-home node forks the id (the
+    /// "sessionid changed when the agent picked up" divergence for non-hex
+    /// roots). The dispatching node cannot stamp a non-hex value on the
+    /// `Session-ID` header, so the UUI data is the only carrier.
+    #[tokio::test]
+    async fn cluster_child_adopts_non_hex_custom_root() {
+        let root = "ORD-88923";
+        let (server, cookie) = peer_server_and_cookie().await;
+        // First agent-facing dial: the wire Call-IS IS the root id. No
+        // `Session-ID` header — `build_wire_header` refuses non-hex values,
+        // so the CC UUI data is the only correlation carrier on this INVITE.
+        let mut headers = rsipstack::sip::Headers::default();
+        headers.push(rsipstack::sip::Header::CallId(
+            rsipstack::sip::headers::CallId::new(root.to_string()),
+        ));
+        headers.push(crate::call::uui::build_uui_header(
+            root,
+            None,
+            None,
+            None,
+            Some("agent"),
+        ));
+        let request = rsipstack::sip::Request {
+            method: rsipstack::sip::Method::Invite,
+            uri: "sip:1001@rustpbx.com".parse().unwrap(),
+            version: rsipstack::sip::Version::V2,
+            headers,
+            body: Vec::new(),
+        };
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server, &cookie, &request, root, true,
+        )
+        .await
+        .0;
+        assert_eq!(
+            resolved, root,
+            "a cluster child leg must adopt a non-hex custom root from the peer UUI"
+        );
+    }
+
+    /// A trunk reusing a correlation value while the previous call is still
+    /// live must not collapse into the live session — the same back-off the
+    /// cluster child-leg path applies. Falls through to Call-ID derivation.
+    /// Opt-out contract only: default (`session_id_live_reentry_adopt = true`)
+    /// adopts the live root as the same logical call re-entering — see
+    /// `multi_hop_trunk_reentry_adopts_live_root_by_default`.
+    #[tokio::test]
+    async fn live_local_correlation_id_blocks_adoption() {
+        use crate::proxy::active_call_registry::ActiveProxyCallEntry;
+        use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+
+        let _settings = SourceHeaderSettings::install(Some("Vendor-Call-Session-Id"));
+        let (server, _config) = create_test_server().await;
+        let mut proxy_config = (*server.proxy_config.load_full()).clone();
+        proxy_config.session_id_live_reentry_adopt = false;
+        server.proxy_config.store(std::sync::Arc::new(proxy_config));
+        let live_id = "ORD-88923";
+        let dialplan = Dialplan::new(
+            "previous-leg".to_string(),
+            crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                "alice",
+                None,
+                "rustpbx.com",
+                None,
+            ),
+            DialDirection::Inbound,
+        );
+        let (_session, handle, _rx) = build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+        server.active_call_registry.upsert(
+            ActiveProxyCallEntry {
+                session_id: live_id.to_string(),
+                caller: None,
+                callee: None,
+                direction: "inbound".to_string(),
+                started_at: chrono::Utc::now(),
+                answered_at: None,
+                status: ActiveProxyCallStatus::Ringing,
+            },
+            handle,
+        );
+
+        let cookie = trunk_cookie();
+        let request = source_header_invite(
+            "Vendor-Call-Session-Id",
+            live_id,
+            "aabbccddeeff00112233445566778899",
+        );
+        let resolved = CallModule::resolve_inbound_session_id(
+            &server,
+            &cookie,
+            &request,
+            "aabbccddeeff00112233445566778899",
+            true,
+        )
+        .await
+        .0;
+        assert_ne!(
+            resolved, live_id,
+            "a live local session with the correlation id must block adoption"
+        );
+        assert_eq!(
+            resolved, "aabbccddeeff00112233445566778899",
+            "fall-through must land on the Call-ID derivation"
+        );
+    }
+
+    /// A trusted trunk keeps its logical root while the first leg owns it.
+    #[tokio::test]
+    async fn multi_hop_trunk_reentry_keeps_live_root_as_correlation_by_default() {
+        use crate::proxy::active_call_registry::{ActiveProxyCallEntry, ActiveProxyCallStatus};
+        use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+
+        // Production shapes: 16-hex root (that deployment runs
+        // `session_id_length = 16`), the G-system correlation header, and
+        // the SBC's rewritten Call-ID (host-qualified, not id-shaped).
+        const ROOT: &str = "a859f71f1a805afa";
+        const CORRELATION_HEADER: &str = "Vendor-RustPBX-SessionID";
+        const SBC_CALL_ID: &str = "138322115724112026155122@10.68.144.75";
+        let (server, _config) = create_test_server().await;
+        server.data_context.trunks.insert(
+            "sbc-inbound".to_string(),
+            crate::proxy::routing::TrunkConfig::default(),
+        );
+        let cookie = TransactionCookie::default();
+        cookie.insert_extension(TrunkContext {
+            id: Some(4),
+            name: "sbc-inbound".to_string(),
+            did_numbers: vec![],
+        });
+        let request = source_header_invite(CORRELATION_HEADER, ROOT, SBC_CALL_ID);
+
+        // The prior R leg of the same logical call is still up (the
+        // structural transfer overlap): adoption must keep the root id —
+        // NOT mint a fresh one (the reported symptom).
+        let dialplan = Dialplan::new(
+            "prior-leg".to_string(),
+            crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                "alice",
+                None,
+                "rustpbx.com",
+                None,
+            ),
+            DialDirection::Inbound,
+        );
+        let (_session, handle, _rx) = build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+        let now = chrono::Utc::now();
+        server.active_call_registry.upsert(
+            ActiveProxyCallEntry {
+                session_id: ROOT.to_string(),
+                caller: None,
+                callee: None,
+                direction: "inbound".to_string(),
+                started_at: now,
+                answered_at: Some(now),
+                status: ActiveProxyCallStatus::Talking,
+            },
+            handle,
+        );
+        let (resolved, adopted_after_teardown) = {
+            let _settings = SourceHeaderSettings::install_length(16, Some(CORRELATION_HEADER));
+            let (resolved, correlation) = CallModule::resolve_inbound_session_id(
+                &server, &cookie, &request, SBC_CALL_ID, true,
+            ).await;
+            assert_eq!(correlation.as_ref().map(|value| value.0.as_str()), Some(ROOT));
+            server.active_call_registry.remove(ROOT);
+            let adopted_after_teardown = CallModule::resolve_inbound_session_id(
+                &server, &cookie, &request, SBC_CALL_ID, true,
+            )
+            .await
+            .0;
+            (resolved, adopted_after_teardown)
+        };
+        assert_ne!(
+            resolved, ROOT,
+            "a re-entering leg must not replace the live root's control ID"
+        );
+        assert_eq!(
+            adopted_after_teardown, ROOT,
+            "adoption must not depend on whether the prior leg is still live"
+        );
+    }
+
+    /// Opt-out contract: `session_id_live_reentry_adopt = false` restores the
+    /// unique-id back-off — the SBC's rewritten Call-ID is not id-shaped, so
+    /// the fall-through MINTS a fresh id (exactly the production symptom the
+    /// default-on path exists to prevent). Kept as a pinned contract for
+    /// deployments that want collision conservatism.
+    #[tokio::test]
+    async fn live_reentry_adopt_disabled_backs_off() {
+        use crate::proxy::active_call_registry::{ActiveProxyCallEntry, ActiveProxyCallStatus};
+        use crate::proxy::tests::test_sip_session_regressions::build_session_with_cmd_rx_on;
+
+        const ROOT: &str = "a859f71f1a805afa";
+        const CORRELATION_HEADER: &str = "Vendor-RustPBX-SessionID";
+        const SBC_CALL_ID: &str = "138322115724112026155122@10.68.144.75";
+        let (server, _config) = create_test_server().await;
+        let mut proxy_config = (*server.proxy_config.load_full()).clone();
+        proxy_config.session_id_live_reentry_adopt = false;
+        server.proxy_config.store(std::sync::Arc::new(proxy_config));
+        let cookie = TransactionCookie::default();
+        cookie.insert_extension(TrunkContext {
+            id: Some(4),
+            name: "sbc-inbound".to_string(),
+            did_numbers: vec![],
+        });
+        let request = source_header_invite(CORRELATION_HEADER, ROOT, SBC_CALL_ID);
+
+        let dialplan = Dialplan::new(
+            "prior-leg".to_string(),
+            crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                "alice",
+                None,
+                "rustpbx.com",
+                None,
+            ),
+            DialDirection::Inbound,
+        );
+        let (_session, handle, _rx) = build_session_with_cmd_rx_on(server.clone(), dialplan).await;
+        let now = chrono::Utc::now();
+        server.active_call_registry.upsert(
+            ActiveProxyCallEntry {
+                session_id: ROOT.to_string(),
+                caller: None,
+                callee: None,
+                direction: "inbound".to_string(),
+                started_at: now,
+                answered_at: Some(now),
+                status: ActiveProxyCallStatus::Talking,
+            },
+            handle,
+        );
+        // Settings window wraps ONLY the synchronous resolution + the
+        // id-shape assertion (normalize reads the installed length).
+        let (resolved, id_shaped) = {
+            let _settings = SourceHeaderSettings::install_length(16, Some(CORRELATION_HEADER));
+            let resolved = CallModule::resolve_inbound_session_id(
+                &server, &cookie, &request, SBC_CALL_ID, true,
+            )
+            .await
+            .0;
+            let id_shaped = crate::call::session_id::is_session_id_like(&resolved);
+            (resolved, id_shaped)
+        };
+        assert_ne!(
+            resolved, ROOT,
+            "the opt-out must restore the live-occupancy back-off"
+        );
+        assert!(
+            id_shaped,
+            "fall-through must mint a fresh id-shaped session id (the production symptom)"
+        );
+    }
+
+    /// R4 anchor: the full dial-direction decision table (one row per
+    /// reachability shape, docs/reporting.md "registration identity first").
+    #[test]
+    fn dial_direction_table_covers_every_shape() {
+        let d = dial_direction_from;
+        // 1. Authenticated local user -> Internal if callee local, else Outbound.
+        assert_eq!(d(true, true, false, false, false), Some(DialDirection::Internal));
+        assert_eq!(d(true, false, false, true, false), Some(DialDirection::Outbound));
+        assert_eq!(d(true, false, true, true, true), Some(DialDirection::Outbound));
+        // 2. Recognized trunk -> Inbound regardless of URI realms.
+        assert_eq!(d(false, false, true, true, true), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, true, true), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, false, true), Some(DialDirection::Inbound));
+        // 3. Unauthenticated fallback -> From/To realms.
+        assert_eq!(d(false, true, true, true, false), Some(DialDirection::Internal));
+        assert_eq!(d(false, false, true, true, false), Some(DialDirection::Outbound));
+        assert_eq!(d(false, false, true, false, false), Some(DialDirection::Outbound));
+        assert_eq!(d(false, false, false, true, false), Some(DialDirection::Inbound));
+        assert_eq!(d(false, false, false, false, false), None);
+    }
+
+    fn replace_to_header(request: &mut rsipstack::sip::Request, to_uri: rsipstack::sip::Uri) {
+        request
+            .headers
+            .retain(|header| !matches!(header, rsipstack::sip::Header::To(_)));
+        request.headers.push(
+            rsipstack::sip::typed::To {
+                display_name: None,
+                uri: to_uri,
+                params: vec![],
+            }
+            .into(),
+        );
+    }
+
+    /// Regression matrix for the 2026-12-22 pre-prod incident (external trunk
+    /// caller ID colliding with a local extension in `ExtensionUserBackend`).
+    #[tokio::test]
+    async fn extension_backend_trunk_inbound_not_hijacked_by_same_number_extension() {
+        use crate::models::{department, extension, extension_department};
+        use crate::proxy::routing::{DestConfig, RouteAction, RouteRule, TrunkConfig};
+        use crate::proxy::server::SipServerBuilder;
+        use crate::proxy::user_extension::ExtensionUserBackend;
+        use sea_orm::{ActiveModelTrait, Database, Set};
+        use sea_orm_migration::{MigrationTrait, SchemaManager};
+
+        // Real SQLite ExtensionUserBackend (matches production shared-DB setup).
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let manager = SchemaManager::new(&db);
+        department::Migration.up(&manager).await.unwrap();
+        extension::Migration.up(&manager).await.unwrap();
+        extension_department::Migration.up(&manager).await.unwrap();
+
+        // Pre-existing local agent extension 1002.
+        extension::ActiveModel {
+            extension: Set("1002".to_string()),
+            sip_password: Set(Some("secret".to_string())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let mut proxy_config = ProxyConfig::default();
+        proxy_config.addr = "127.0.0.1".to_string();
+        proxy_config.udp_port = Some(portpicker::pick_unused_port().unwrap_or(0));
+        proxy_config.realms = Some(vec!["pbx.example.test".to_string()]);
+        proxy_config.trunks.insert(
+            "trunk-38".to_string(),
+            TrunkConfig {
+                dest: "sip:1.2.3.4:5060".to_string(),
+                ..Default::default()
+            },
+        );
+        proxy_config.trunks.insert(
+            "outbound-trunk".to_string(),
+            TrunkConfig {
+                dest: "sip:5.6.7.8:5060".to_string(),
+                ..Default::default()
+            },
+        );
+        proxy_config.routes = Some(vec![
+            RouteRule {
+                name: "inbound-ivr-route".to_string(),
+                source_trunks: vec!["trunk-38".to_string()],
+                action: RouteAction {
+                    dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            RouteRule {
+                name: "outbound-default".to_string(),
+                action: RouteAction {
+                    dest: Some(DestConfig::Single("outbound-trunk".to_string())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        let config = Arc::new(proxy_config);
+        let server = SipServerBuilder::new(config.clone())
+            // ttl = 0 so newly inserted extensions are visible immediately.
+            .with_user_backend(Box::new(ExtensionUserBackend::new(db.clone(), 0, None)))
+            .build()
+            .await
+            .unwrap();
+        let server_ref = server.inner.clone();
+        // Register local extension 1002 so direct calls to 1002 succeed.
+        server_ref
+            .locator
+            .register("1002", Some("pbx.example.test"), Location {
+                aor: "sip:1002@phone.invalid".parse().unwrap(),
+                expires: 3600,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let module = CallModule::new(config, server_ref.clone());
+
+        let make_invite = |from_user: &str, from_host: &str, to_uri: &str| {
+            let mut req = crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                from_user,
+                None,
+                from_host,
+                None,
+            );
+            let uri: rsipstack::sip::Uri = to_uri.parse().unwrap();
+            req.uri = uri.clone();
+            replace_to_header(&mut req, uri);
+            req
+        };
+
+        let trunk_cookie = || {
+            let cookie = TransactionCookie::default();
+            cookie.insert_extension(TrunkContext {
+                id: Some(38),
+                name: "trunk-38".to_string(),
+                did_numbers: vec![],
+            });
+            cookie
+        };
+
+        // Step 1: External trunk inbound, NO extension 900001 -> Inbound.
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 2: Create extension 900001 (unregistered), same external trunk inbound -> Inbound.
+        extension::ActiveModel {
+            extension: Set("900001".to_string()),
+            sip_password: Set(Some("secret".to_string())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 3: Register extension 900001 on another terminal, still external trunk inbound -> Inbound.
+        server_ref
+            .locator
+            .register("900001", Some("pbx.example.test"), Location {
+                aor: "sip:900001@other-phone.invalid".parse().unwrap(),
+                expires: 3600,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let req = make_invite("900001", "external.example.test", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 4: External trunk inbound with same-number caller dialing local extension 1002 -> Inbound (not Internal).
+        {
+            let req = make_invite("900001", "external.example.test", "sip:1002@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, trunk_cookie(), &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Inbound);
+        }
+
+        // Step 5: Authenticated agent 900001 dialing external number (arbitrary From host, even with shared trunk) -> Outbound.
+        {
+            let cookie = trunk_cookie();
+            cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+            let req = make_invite("900001", "phone.lan", "sip:700001@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Outbound);
+        }
+
+        // Step 6: Authenticated agent 900001 dialing local extension 1002 -> Internal.
+        {
+            let cookie = TransactionCookie::default();
+            cookie.insert_extension(crate::call::cookie::AuthenticatedSipUser);
+            let req = make_invite("900001", "phone.lan", "sip:1002@pbx.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let plan = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap();
+            assert_eq!(plan.direction, DialDirection::Internal);
+        }
+
+        // Step 7: Unauthenticated external-to-external INVITE spoofing 900001 -> 403 Forbidden.
+        {
+            let cookie = TransactionCookie::default();
+            let req = make_invite("900001", "attacker.example.test", "sip:700001@other.example.test");
+            let (mut tx, _ep) = crate::proxy::tests::common::create_transaction(req).await;
+            let caller = SipUser::try_from(&tx).unwrap();
+            let err = module.build_dialplan(&mut tx, cookie, &caller).await.unwrap_err();
+            assert_eq!(err.status, Some(rsipstack::sip::StatusCode::Forbidden));
         }
     }
 }

@@ -220,6 +220,7 @@ async fn start_server_with_carrier(
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "test-external-outbound".to_string(),
         match_conditions: MatchConditions {
             to_user: Some("^913".to_string()),
@@ -240,6 +241,7 @@ async fn start_server_with_carrier(
         E2eTestServer::start_with_inject(
             config,
             E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
                 agent_registry: Some(registry.clone()),
                 session_hook: Some(Arc::new(hook.clone())),

@@ -106,6 +106,7 @@ fn create_queue_hold_proxy_config(port: u16, hold_audio: &Path) -> ProxyConfig {
     config.queues.insert("support".to_string(), queue_config);
 
     let route = RouteRule {
+        direction: Default::default(),
         name: "route_to_support".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -151,6 +152,7 @@ async fn test_queue_custom_hold_audio_reaches_caller_and_loops() -> Result<()> {
             &hold_audio,
         ),
         E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
             queue_enricher: None,
             users: vec![SipUser {

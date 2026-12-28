@@ -13,7 +13,7 @@ use lru::LruCache;
 use minijinja::Environment;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -74,6 +74,13 @@ pub enum ReloadTarget {
     Queues,
     App,
     Acl,
+    /// `[recording]` / `[proxy.recording]` policy (hot-applicable; pending
+    /// means the last save failed to hot-apply).
+    Recording,
+    /// Platform & proxy settings (RTP/SIP contact, `trust_forward_headers`,
+    /// `log_level`, `[ami]`, …; hot-applicable; pending means the last save
+    /// failed to hot-apply).
+    Platform,
 }
 
 #[derive(Clone)]
@@ -98,13 +105,13 @@ pub struct ConsoleState {
     callrecord_cfg: Option<CallRecordConfig>,
     /// Connection cache for daily rotated SQLite files.
     cdr_conn_cache: Arc<DashMap<String, DatabaseConnection>>,
-    mfa_attempts: Arc<Mutex<HashMap<i64, MfaAttemptRecord>>>,
+    mfa_attempts: Arc<DashMap<i64, MfaAttemptRecord>>,
     /// Brute-force buckets for console logins, keyed `ip:<addr>` / `id:<identifier>`.
-    login_attempts: Arc<Mutex<HashMap<String, LoginAttemptRecord>>>,
+    login_attempts: Arc<DashMap<String, LoginAttemptRecord>>,
     /// Permission sets for scoped static API tokens, keyed by the synthetic
     /// (negative) user id embedded in the per-request principal. Populated by
     /// the API auth middleware and consulted before the role tables.
-    api_token_permissions: Arc<Mutex<HashMap<i64, HashSet<String>>>>,
+    api_token_permissions: Arc<DashMap<i64, HashSet<String>>>,
     #[cfg(test)]
     test_branding_provider: Arc<RwLock<Option<Arc<dyn crate::branding::BrandingProvider>>>>,
     /// Per-operator sliding window for the call-record reveal-phone
@@ -156,9 +163,9 @@ impl ConsoleState {
             addon_extensions: Arc::new(std::sync::RwLock::new(http::Extensions::new())),
             callrecord_cfg,
             cdr_conn_cache: Arc::new(DashMap::new()),
-            mfa_attempts: Arc::new(Mutex::new(HashMap::new())),
-            login_attempts: Arc::new(Mutex::new(HashMap::new())),
-            api_token_permissions: Arc::new(Mutex::new(HashMap::new())),
+            mfa_attempts: Arc::new(DashMap::new()),
+            login_attempts: Arc::new(DashMap::new()),
+            api_token_permissions: Arc::new(DashMap::new()),
             #[cfg(test)]
             test_branding_provider: Arc::new(RwLock::new(None)),
             reveal_rate_limiter: Arc::new(Mutex::new(lru::LruCache::new(
@@ -557,10 +564,9 @@ impl ConsoleState {
         // Scoped static API tokens carry their permission set in-memory (keyed
         // by the synthetic negative user id); no role rows exist for them.
         if user.id < 0
-            && let Ok(map) = self.api_token_permissions.lock()
-            && let Some(perms) = map.get(&user.id)
+            && let Some(perms) = self.api_token_permissions.get(&user.id)
         {
-            return perms.clone();
+            return perms.value().clone();
         }
 
         const TTL_SECS: u64 = 300;
@@ -611,9 +617,7 @@ impl ConsoleState {
     /// API token. Synthetic principals use negative ids so they never collide
     /// with real user ids; scoped tokens are never superusers.
     pub fn register_api_token_permissions(&self, synthetic_id: i64, perms: HashSet<String>) {
-        if let Ok(mut map) = self.api_token_permissions.lock() {
-            map.insert(synthetic_id, perms);
-        }
+        self.api_token_permissions.insert(synthetic_id, perms);
     }
 
     /// Map configured API-token scopes to RBAC permission strings.
@@ -1196,6 +1200,20 @@ mod tests {
         );
         state.clear_all_pending_reload();
         assert!(state.pending_reload_targets().is_empty());
+
+        // The hot-applicable sections added with the unified reload pipeline
+        // participate in the same banner contract.
+        state.mark_pending_reload(ReloadTarget::Recording);
+        state.mark_pending_reload(ReloadTarget::Platform);
+        let json = crate::console::handlers::pending_reloads_json(&state);
+        assert_eq!(json["pending"]["recording"], true);
+        assert_eq!(json["pending"]["platform"], true);
+        assert_eq!(json["pending"]["routes"], false);
+        state.clear_pending_reload(ReloadTarget::Recording);
+        state.clear_pending_reload(ReloadTarget::Platform);
+        let json = crate::console::handlers::pending_reloads_json(&state);
+        assert_eq!(json["pending"]["recording"], false);
+        assert_eq!(json["pending"]["platform"], false);
     }
 
     #[tokio::test]

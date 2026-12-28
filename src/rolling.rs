@@ -850,7 +850,8 @@ impl RollingRuntime {
     pub async fn handle_termination(self: &Arc<Self>, state: &AppState, router: Router) {
         if self.is_predecessor() {
             // Double SIGTERM during the window: join the existing drain.
-            crate::builder::drain_and_stop(state).await;
+            let timeout = state.config().graceful_shutdown_timeout();
+            crate::shutdown::drain_and_stop(state, timeout).await;
             return;
         }
         if !self.successor_heartbeat_fresh() {
@@ -858,7 +859,8 @@ impl RollingRuntime {
                 "rolling: no fresh successor heartbeat — falling back to plain drain \
                  (start the successor container first, then docker stop the predecessor)"
             );
-            crate::builder::drain_and_stop(state).await;
+            let timeout = state.config().graceful_shutdown_timeout();
+            crate::shutdown::drain_and_stop(state, timeout).await;
             return;
         }
         info!("rolling: fresh successor heartbeat — starting handover");
@@ -870,7 +872,8 @@ impl RollingRuntime {
             }
             Err(e) => {
                 warn!(error = %e, "rolling: handover failed — falling back to plain drain");
-                crate::builder::drain_and_stop(state).await;
+                let timeout = state.config().graceful_shutdown_timeout();
+                crate::shutdown::drain_and_stop(state, timeout).await;
             }
         }
     }
@@ -946,15 +949,7 @@ impl RollingRuntime {
         // 14:46:02: 'Drain timeout reached; force exiting with active
         // calls remaining' -> UA 481s on the successor, CDR lost).
         let timeout = Some(self.drain_cap());
-        let drain_pred = || {
-            sip.inner.active_call_registry.count() == 0
-                && !sip.inner.dialog_layer.all_dialog_ids().iter().any(|id| {
-                    matches!(
-                        sip.inner.dialog_layer.get_dialog_with(id),
-                        Some(rsipstack::dialog::dialog::Dialog::Invite(_))
-                    )
-                })
-        };
+        let drain_pred = || crate::shutdown::calls_drained(&sip.inner);
         let mut outcome = crate::shutdown::wait_until_drained(drain_pred, timeout).await;
         if outcome == crate::shutdown::DrainOutcome::Timeout {
             // Hard cap reached: hang up the remaining live calls THROUGH
@@ -964,23 +959,13 @@ impl RollingRuntime {
                 cap_secs = self.drain_cap().as_secs(),
                 "rolling: drain cap reached — hanging up remaining live calls so their CDRs complete"
             );
-            for id in sip.inner.dialog_layer.all_dialog_ids() {
-                if let Some(handle) = sip.inner.active_call_registry.get_handle_by_dialog(&id) {
-                    let _ = handle.send_command(crate::call::domain::CallCommand::Hangup(
-                        crate::call::domain::HangupCommand {
-                            leg_id: None,
-                            cascade: crate::call::domain::HangupCascade::All,
-                            initiator: crate::call::domain::HangupInitiator::System {
-                                reason: crate::call::domain::SystemHangupReason::InternalError,
-                                details: Some("rolling drain cap reached".into()),
-                            },
-                            reason: Some(crate::callrecord::CallRecordHangupReason::BySystem),
-                            code: None,
-                            rtp_timeout_side: None,
-                            trace_detail: None,
-                        },
-                    ));
-                }
+            let hung = crate::proxy::drain::hangup_live_calls_with_details(
+                &sip.inner.dialog_layer,
+                &sip.inner.active_call_registry,
+                "rolling drain cap reached",
+            );
+            if hung > 0 {
+                info!(hung, "rolling: remaining live calls hung up through their sessions");
             }
             // Let the teardowns complete and the sessions queue their
             // records; a short bounded re-drain, then the normal exit path
@@ -989,6 +974,14 @@ impl RollingRuntime {
                 .await;
         }
         crate::shutdown::log_drain_outcome(outcome);
+        // Post-drain artifact flush BEFORE the token cancel: the drain-cap
+        // hangups (above) queue their CDRs too, and the last call's
+        // recording/CDR/sipflow uploads run on background tasks that the
+        // cancel + process exit would kill mid-flight. Bounded by
+        // [graceful_shutdown] artifact_flush_secs (default 120s); the
+        // successor already owns the public listeners, so this only
+        // extends the predecessor's loopback-only lifetime.
+        crate::shutdown::flush_artifacts(state).await;
         self.token.cancel();
         info!(
             elapsed_s = started.elapsed().as_secs(),
@@ -1089,7 +1082,7 @@ impl RollingRuntime {
         let deadline = Instant::now() + Duration::from_secs(self.config.bind_wait_secs.max(5));
         let sip = state.sip_server();
         loop {
-            let call_ids: Vec<String> = live_call_ids(&sip.inner);
+            let call_ids: Vec<String> = live_call_ids(&sip.inner.dialog_layer);
             let url = format!("{successor_base}{ROLLING_BASE}/manifest");
             let payload = serde_json::json!({ "call_ids": call_ids });
             let (ok, successor_answered) =
@@ -1194,7 +1187,7 @@ impl RollingRuntime {
                 tokio::select! {
                     _ = close.cancelled() => return,
                     _ = ticker.tick() => {
-                        let call_ids = live_call_ids(&sip);
+                        let call_ids = live_call_ids(&sip.dialog_layer);
                         let payload = serde_json::json!({ "call_ids": call_ids });
                         let _ = RollingRuntime::post_json(&http, &url, &payload)
                             .timeout(Duration::from_secs(2))
@@ -1252,7 +1245,7 @@ impl RollingRuntime {
                         // lc2enl4en). Blind eviction (which killed the xwork
                         // call on dev-1, 2026-12-09 10:49) stays impossible:
                         // only connections without live dialogs are evicted.
-                        let live = live_call_ids(&sip);
+                        let live = live_call_ids(&sip.dialog_layer);
                         let busy: HashSet<(String, SocketAddr)> = live
                             .iter()
                             .filter_map(|callid| {
@@ -1306,23 +1299,24 @@ impl RollingRuntime {
     }
 }
 
-/// Live wire Call-IDs of the local dialog layer (bare keys — the same
-/// derivation the master's DialogTable used).
-/// Live wire Call-IDs of the local dialog layer. Both keys are pushed
-/// (full dialog id + bare wire Call-ID) so the successor's membership check
-/// matches regardless of whether the call-id itself contains '-'.
-fn live_call_ids(sip: &crate::proxy::server::SipServerRef) -> Vec<String> {
-    let mut out = Vec::new();
-    for id in sip.dialog_layer.all_dialog_ids() {
-        out.push(id.clone());
-        if let Some(wire) = wire_call_id_of(&id) {
-            out.push(wire.to_string());
-        }
-    }
-    out
+/// Live wire Call-IDs of the local dialog layer, read from the typed
+/// dialog identities. A DialogId's Display form is
+/// `{call_id}-{local}-{remote}` and is ambiguous whenever the wire
+/// Call-ID itself contains '-' (queue re-dial legs dial `{base}-rN`):
+/// the old split_once('-') derivation truncated such Call-IDs at their
+/// first dash, so they never matched the sniffed wire keys in
+/// `callid_owners` and their carrying connections looked idle
+/// (evictable mid-call). rsipstack marks `all_dialog_ids()` legacy for
+/// exactly this reason.
+fn live_call_ids(layer: &rsipstack::dialog::dialog_layer::DialogLayer) -> Vec<String> {
+    layer.dialog_ids().iter().map(|id| id.call_id.clone()).collect()
 }
 
-/// Bare wire Call-ID of a rsipstack DialogId (`{call_id}-{local}-{remote}`).
+/// Legacy bare-key derivation (`{call_id}-…` → everything before the
+/// first '-'), kept ONLY for `old_call_known`'s dual-key membership so
+/// manifests written by older generations still match. Never use it to
+/// derive keys for NEW tables — the typed identity's `call_id` is the
+/// exact wire value.
 fn wire_call_id_of(dialog_id: &str) -> Option<&str> {
     dialog_id.split_once('-').map(|(c, _)| c)
 }
@@ -1802,6 +1796,7 @@ pub(crate) fn tls_acceptor_from_config(state: &AppState) -> Option<Arc<tokio_rus
         .flatten()
         .collect();
     let key = PrivateKeyDer::from_pem_file(key).ok()?;
+    #[allow(deprecated)]
     let mut cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -2284,6 +2279,8 @@ mod tests {
         assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 22243)));
     }
 
+    /// Legacy bare-key derivation, still used by `old_call_known`'s
+    /// dual-key membership for manifests written by older generations.
     #[test]
     fn test_wire_call_id_extraction() {
         assert_eq!(
@@ -2296,6 +2293,154 @@ mod tests {
         // Call-ids containing '-' keep their full form alongside the bare key
         // (dual-key membership in `old_call_known`).
         assert_eq!(wire_call_id_of("ab-cd-ef-12-34"), Some("ab"));
+    }
+
+    /// The busy set / manifest must carry the dialog's FULL wire Call-ID:
+    /// queue re-dial legs dial `{base}-rN`, so a split_once('-')-style
+    /// derivation truncates at the first dash and such dialogs go
+    /// invisible (their carrying connection looks idle, evictable
+    /// mid-call). Closed-loop through the production source object: a
+    /// restored (cluster-recovery path) dialog with a dash Call-ID.
+    #[tokio::test]
+    async fn test_live_call_ids_read_the_typed_call_id() {
+        use rsipstack::dialog::dialog::DialogSnapshot;
+        use rsipstack::dialog::dialog_layer::DialogLayer;
+        use rsipstack::dialog::DialogId;
+        use rsipstack::sip::typed::{From, To};
+        use rsipstack::sip::uri::Uri;
+        use rsipstack::transaction::endpoint::EndpointBuilder;
+        use rsipstack::transaction::key::TransactionRole;
+
+        let endpoint = EndpointBuilder::new()
+            .with_transport_layer(rsipstack::transport::TransportLayer::new(
+                CancellationToken::new(),
+            ))
+            .build();
+        let layer = DialogLayer::new(endpoint.inner.clone());
+        let (state_tx, _states) = layer.new_dialog_state_channel();
+
+        let call_id = "a859f71f1a805afa-r2";
+        let snapshot = DialogSnapshot {
+            state: rsipstack::dialog::dialog::DialogSnapshotState::Confirmed,
+            role: TransactionRole::Server,
+            id: DialogId {
+                call_id: call_id.to_string(),
+                local_tag: "local-tag".to_string(),
+                remote_tag: "remote-tag".to_string(),
+            },
+            from: From::parse("Caller <sip:caller@example.com>;tag=local-tag")
+                .expect("parse From"),
+            to: To::parse("sip:agent@example.com;tag=remote-tag").expect("parse To"),
+            local_cseq: 1,
+            remote_cseq: 1,
+            local_contact: None,
+            remote_uri: Uri::try_from("sip:agent@example.com").expect("parse Uri"),
+            remote_contact: None,
+            route_set: Vec::new(),
+            supports_100rel: false,
+            session_id: None,
+        };
+        layer
+            .restore_from_snapshot(snapshot, state_tx)
+            .expect("restore dialog snapshot");
+
+        let ids = live_call_ids(&layer);
+        assert!(
+            ids.contains(&call_id.to_string()),
+            "the full wire Call-ID must be read from the typed identity, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"a859f71f1a805afa".to_string()),
+            "the truncated bare prefix must not appear (it never matches sniffed wire keys)"
+        );
+    }
+
+    /// The cap-time hangup must find the session by the dialog's BARE wire
+    /// Call-ID (the registry's key form — Display strings never match) and
+    /// send exactly one Hangup per session even when caller and callee
+    /// legs (separate dialogs, separate Call-IDs) are both live.
+    #[tokio::test]
+    async fn test_cap_hangup_reaches_each_session_exactly_once() {
+        use crate::call::domain::CallCommand;
+        use crate::proxy::active_call_registry::{
+            ActiveProxyCallEntry, ActiveProxyCallRegistry, ActiveProxyCallStatus,
+        };
+        use rsipstack::dialog::dialog::DialogSnapshot;
+        use rsipstack::dialog::dialog_layer::DialogLayer;
+        use rsipstack::dialog::DialogId;
+        use rsipstack::sip::typed::{From, To};
+        use rsipstack::sip::uri::Uri;
+        use rsipstack::transaction::endpoint::EndpointBuilder;
+        use rsipstack::transaction::key::TransactionRole;
+
+        // A session with two live dialogs (caller + callee legs — separate
+        // Call-IDs, one session).
+        let endpoint = EndpointBuilder::new()
+            .with_transport_layer(rsipstack::transport::TransportLayer::new(
+                CancellationToken::new(),
+            ))
+            .build();
+        let layer = DialogLayer::new(endpoint.inner.clone());
+        let (state_tx, _states) = layer.new_dialog_state_channel();
+        for (seq, call_id) in ["cap-caller-leg", "a859f71f1a805afa-r2"].iter().enumerate() {
+            let snapshot = DialogSnapshot {
+                state: rsipstack::dialog::dialog::DialogSnapshotState::Confirmed,
+                role: TransactionRole::Server,
+                id: DialogId {
+                    call_id: call_id.to_string(),
+                    local_tag: format!("local-tag-{seq}"),
+                    remote_tag: "remote-tag".to_string(),
+                },
+                from: From::parse("Caller <sip:caller@example.com>;tag=local-tag")
+                    .expect("parse From"),
+                to: To::parse("sip:agent@example.com;tag=remote-tag").expect("parse To"),
+                local_cseq: 1,
+                remote_cseq: 1,
+                local_contact: None,
+                remote_uri: Uri::try_from("sip:agent@example.com").expect("parse Uri"),
+                remote_contact: None,
+                route_set: Vec::new(),
+                supports_100rel: false,
+                session_id: None,
+            };
+            layer
+                .restore_from_snapshot(snapshot, state_tx.clone())
+                .expect("restore dialog snapshot");
+        }
+
+        // The registry indexes dialog ownership by BARE Call-ID — exactly
+        // what the fixed lookup must use.
+        let registry = ActiveProxyCallRegistry::new();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(4);
+        let handle = crate::proxy::proxy_call::sip_session::SipSessionHandle::new_for_test(
+            "cap-sess", cmd_tx,
+        );
+        registry.upsert(
+            ActiveProxyCallEntry {
+                session_id: "cap-sess".to_string(),
+                caller: None,
+                callee: None,
+                direction: "inbound".to_string(),
+                started_at: chrono::Utc::now(),
+                answered_at: None,
+                status: ActiveProxyCallStatus::Talking,
+            },
+            handle.clone(),
+        );
+        registry.register_call_id("cap-caller-leg".to_string(), handle.clone());
+        registry.register_call_id("a859f71f1a805afa-r2".to_string(), handle);
+
+        let hung = crate::proxy::drain::hangup_live_calls_with_details(
+            &layer,
+            &registry,
+            "rolling drain cap reached",
+        );
+        assert_eq!(hung, 1, "one session, one Hangup");
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("the session must receive the system Hangup command");
+        assert!(matches!(cmd, CallCommand::Hangup(_)), "got {cmd:?}");
+        assert!(cmd_rx.try_recv().is_err(), "exactly one Hangup per session");
     }
 
     #[test]

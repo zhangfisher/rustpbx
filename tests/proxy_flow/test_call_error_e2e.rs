@@ -138,6 +138,7 @@ async fn test_routing_failure_emits_call_error_and_cdr_trace() -> Result<()> {
     let server = E2eTestServer::start_with_inject(
         base_proxy_config(),
         E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
             queue_enricher: None,
             rwi_gateway: Some(gateway),
@@ -226,6 +227,7 @@ action = { type = "hangup" }
 
     let mut config = base_proxy_config();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_tts_ivr".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -245,6 +247,7 @@ action = { type = "hangup" }
     let server = E2eTestServer::start_with_inject(
         config,
         E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
             rwi_gateway: Some(gateway),
             ..Default::default()
@@ -324,6 +327,7 @@ async fn test_step_ivr_next_failure_emits_call_error_and_cdr_trace() -> Result<(
     let ivr_number = "9202";
     let mut config = base_proxy_config();
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_step_ivr".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -353,6 +357,7 @@ async fn test_step_ivr_next_failure_emits_call_error_and_cdr_trace() -> Result<(
     let server = E2eTestServer::start_with_inject(
         config,
         E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
             rwi_gateway: Some(gateway),
             ..Default::default()
@@ -436,6 +441,7 @@ async fn test_queue_no_agents_emits_call_error_and_cdr_trace() -> Result<()> {
         },
     );
     config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_call_error_q".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -452,6 +458,7 @@ async fn test_queue_no_agents_emits_call_error_and_cdr_trace() -> Result<()> {
     let server = E2eTestServer::start_with_inject(
         config,
         E2eTestServerInject {
+            realtime_presets: None,
             bans: None,
             rwi_gateway: Some(gateway),
             ..Default::default()

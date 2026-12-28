@@ -99,6 +99,11 @@ pub struct ConferenceRoom {
     pub max_participants_seen: usize,
     /// Last add/remove transition (lone-member grace anchor).
     pub last_participant_change: std::time::Instant,
+    /// The session whose recording stands for the whole conference: the
+    /// first session to join that has a recording of its own (see
+    /// `RecordingPolicy::conference_join_stops_session_recording`). `None`
+    /// until one joins.
+    pub recording_session: Option<String>,
 }
 
 impl ConferenceRoom {
@@ -113,6 +118,7 @@ impl ConferenceRoom {
             max_participants,
             max_participants_seen: 0,
             last_participant_change: std::time::Instant::now(),
+            recording_session: None,
         }
     }
 
@@ -403,6 +409,22 @@ impl ConferenceManager {
         });
     }
 
+    /// Make `session_id` the session whose recording stands for the
+    /// conference. The first caller wins; later callers get `false` — except
+    /// the owner itself joining with another leg, which gets `true` again.
+    pub fn claim_recording_session(&self, id: &ConferenceId, session_id: &str) -> bool {
+        let Some(mut state) = self.conferences.get_mut(id) else {
+            return false;
+        };
+        match state.room.recording_session.as_deref() {
+            Some(owner) => owner == session_id,
+            None => {
+                state.room.recording_session = Some(session_id.to_string());
+                true
+            }
+        }
+    }
+
     pub fn set_focus(&self, id: &ConferenceId, uri: String) -> Result<()> {
         let mut state = self.conferences.get_mut(id).ok_or_else(|| anyhow!("Conference not found"))?;
         state.room.focus_uri = Some(uri);
@@ -658,6 +680,42 @@ impl ConferenceManager {
         .set_muted(leg_id, false)
         .await?;
 
+        Ok(())
+    }
+
+    /// Isolate one participant's uplink from one listener: `gain = 0.0`
+    /// drops only the `src → dst` route (the `supervisor.whisper` whisper —
+    /// the supervisor is heard by the agent leg, not the customer leg).
+    /// Non-fatal on unknown routes: the mixer only holds live participants.
+    pub async fn set_route_gain(
+        &self,
+        conf_id: &ConferenceId,
+        src: &LegId,
+        dst: &LegId,
+        gain: f32,
+    ) -> Result<()> {
+        let mixer = {
+            let state = self
+                .conferences
+                .get(conf_id)
+                .ok_or_else(|| anyhow!("Conference {} not found", conf_id.0))?;
+            state.mixer.clone()
+        };
+        mixer.set_route_gain(src, dst, gain).await;
+        Ok(())
+    }
+
+    /// Restore a participant's uplink toward every listener (`supervisor.barge`
+    /// clearing a prior whisper isolation).
+    pub async fn clear_route_gains_from(&self, conf_id: &ConferenceId, src: &LegId) -> Result<()> {
+        let mixer = {
+            let state = self
+                .conferences
+                .get(conf_id)
+                .ok_or_else(|| anyhow!("Conference {} not found", conf_id.0))?;
+            state.mixer.clone()
+        };
+        mixer.clear_route_gains_from(src).await;
         Ok(())
     }
 

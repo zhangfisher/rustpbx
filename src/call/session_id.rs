@@ -40,45 +40,51 @@ use std::sync::RwLock;
 
 use rsipstack::sip::{Header, HeadersExt, Request};
 
-/// Cross-node queue dispatch carries the dispatching (routing) session's
-/// resolved user_data so the agent-home node installs it at leg creation —
-/// cluster user_data replication is fire-and-forget and can land AFTER the
-/// first ringing/answered callbacks (production 2026-12-11: agent callbacks
-/// with an EMPTY kz_GVPID on immediate cross-node dispatch).
+/// A cross-node agent-facing dial (queue dispatch, consult leg) carries the
+/// dispatching session's resolved user_data so the agent-home node installs
+/// it at leg creation — cluster user_data replication is fire-and-forget and
+/// can land AFTER the first ringing/answered callbacks (production
+/// 2026-12-11: agent callbacks with an EMPTY kz_GVPID on immediate
+/// cross-node dispatch).
 ///
-/// Wire channel: RFC 3326 `Reason` header with our protocol token and the
+/// Wire channel: RFC 3326 `Reason` headers with our protocol tokens and the
 /// snapshot as base64url(JSON) in the quoted `text` parameter — the same
-/// pattern as the blind-release facts. A quoted string has no length limit,
-/// and custom `X-*` headers are not allowed on the wire (protocol red line);
-/// the RFC 7433 UUI segment cannot carry this (256-octet cap vs 3.5 KB).
+/// pattern as the blind-release facts. Custom `X-*` headers are not allowed
+/// on the wire (protocol red line); the RFC 7433 UUI segment cannot carry
+/// this (256-octet cap).
 pub(super) const DISPATCH_USER_DATA_REASON_PROTOCOL: &str = "RustPBX-Dispatch-UserData";
-/// Keep the dispatch INVITE datagram well below fragmentation scale; over-cap
-/// snapshots fall back to the fire-and-forget cluster replication.
+pub(super) const DISPATCH_USER_DATA_PULL_PROTOCOL: &str = "RustPBX-Dispatch-UserData-Pull";
+/// The inter-node hop is UDP and rsipstack reads datagrams of at most 8 KiB
+/// (0.8.9 through 0.8.13), so no cap change can carry a larger object on the
+/// INVITE. An object over this cap travels by name instead: the pull header
+/// names the dispatching session, and the agent-home node fetches the
+/// object from the node hosting that session while the leg is created.
 pub(crate) const DISPATCH_USER_DATA_MAX_BYTES: usize = 3500;
 
 /// Freeze a dispatching session's resolved user_data into the dispatch
-/// INVITE. `None` when the object is empty or over the size cap (the receiver
-/// then keeps its own resolution order — own → routing → root).
+/// INVITE. An empty object is a value (an explicit clear) and travels like
+/// any other; `None` from the caller (the chain holds no object at all)
+/// carries nothing. Over the cap: the caller sends the pull header instead.
+///
+/// Wire form: one RFC 3326 `Reason` header —
+/// `RustPBX-Dispatch-UserData;text="<base64url(json)>"`.
 pub(crate) fn dispatch_user_data_reason_header(
-    data: &serde_json::Map<String, serde_json::Value>,
+    data: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Option<Header> {
     use base64::Engine as _;
 
-    if data.is_empty() {
-        return None;
-    }
+    let data = data?;
     let body = serde_json::Value::Object(data.clone()).to_string();
     if body.len() > DISPATCH_USER_DATA_MAX_BYTES {
-        // 超限回落集群异步复制时留下计数，便于线上确认回落频率与是否需要上调携带上限。
         metrics::counter!(
             "rwi_dispatch_user_data_carry_fallback_total",
             "reason" => "over_cap"
         )
         .increment(1);
-        tracing::warn!(
+        tracing::debug!(
             size = body.len(),
             cap = DISPATCH_USER_DATA_MAX_BYTES,
-            "dispatch user_data over carry cap — falling back to cluster replication"
+            "dispatch user_data over carry cap — the agent node pulls it"
         );
         return None;
     }
@@ -88,40 +94,100 @@ pub(crate) fn dispatch_user_data_reason_header(
     ))))
 }
 
-/// Parse the carried user_data back out of a dispatch INVITE's `Reason`
-/// headers: exactly one header with our protocol token and a well-formed
-/// payload, else `None` — the receiver keeps its existing resolution order
-/// (own → routing → root).
-pub(crate) fn carried_dispatch_user_data(
-    headers: &rsipstack::sip::Headers,
+/// The pull road: the INVITE names the dispatching session and the
+/// agent-home node fetches the resolved object from the node hosting it.
+pub(crate) fn dispatch_user_data_pull_header(session_id: &str) -> Header {
+    Header::Reason(rsipstack::sip::Reason::new(format!(
+        "{DISPATCH_USER_DATA_PULL_PROTOCOL};text=\"{session_id}\""
+    )))
+}
+
+fn carried_dispatch_payload(
+    reason: &rsipstack::sip::Reason,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     use base64::Engine as _;
 
-    let mut facts = headers.iter().filter_map(|header| match header {
-        Header::Reason(reason)
-            if reason.value().trim_start().starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) =>
-        {
-            let text = reason
-                .value()
-                .split_once("text=\"")
-                .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?;
-            Some(text.trim().to_string())
-        }
-        _ => None,
-    });
-    let encoded = facts.next()?;
-    if facts.next().is_some() {
-        return None;
-    }
-    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded)
-        .ok()?;
+    let value = reason.value().trim_start();
+    let text = value
+        .split_once("text=\"")
+        .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?
+        .trim();
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
     let parsed: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    let obj = parsed.as_object()?.clone();
-    if obj.is_empty() || serde_json::to_vec(&obj).ok()?.len() > DISPATCH_USER_DATA_MAX_BYTES {
+    parsed.as_object().cloned()
+}
+
+fn carried_dispatch_pull_session(
+    reason: &rsipstack::sip::Reason,
+) -> Option<String> {
+    let value = reason.value().trim_start();
+    let text = value
+        .split_once("text=\"")
+        .map(|(_, rest)| rest.strip_suffix('"').unwrap_or(rest))?
+        .trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Extract the carried user_data object of a dispatch INVITE: the
+/// `RustPBX-Dispatch-UserData` Reason header. A pull header alone, both
+/// roads at once, or no road at all return `None`.
+pub(crate) fn carried_dispatch_user_data(
+    headers: &rsipstack::sip::Headers,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut carry: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut pull = false;
+    for header in headers.iter() {
+        let Header::Reason(reason) = header else { continue };
+        let value = reason.value().trim_start();
+        if value.starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) {
+            if carry.is_some() {
+                return None;
+            }
+            carry = carried_dispatch_payload(reason);
+        } else if value.starts_with(DISPATCH_USER_DATA_PULL_PROTOCOL) {
+            if pull {
+                return None;
+            }
+            pull = true;
+        }
+    }
+    if pull {
         return None;
     }
-    Some(obj)
+    // The header exists whenever the dispatcher had a resolved object — an
+    // explicit clear (`{}`) included: the receiver installs the clear, it
+    // must not fall back to a farther session's older object.
+    carry
+}
+
+/// Whether the INVITE carries the pull road and for which dispatching
+/// session: `Some(session_id)` pulls; `None` means no pull header. A carry
+/// header present alongside the pull makes both parsers refuse (never
+/// cross the roads).
+pub(crate) fn carried_dispatch_pull_session_id(
+    headers: &rsipstack::sip::Headers,
+) -> Option<String> {
+    let mut pull: Option<String> = None;
+    let mut carry = false;
+    for header in headers.iter() {
+        let Header::Reason(reason) = header else { continue };
+        let value = reason.value().trim_start();
+        if value.starts_with(DISPATCH_USER_DATA_PULL_PROTOCOL) {
+            if pull.is_some() {
+                return None;
+            }
+            pull = carried_dispatch_pull_session(reason);
+        } else if value.starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL) {
+            if carry {
+                return None;
+            }
+            carry = true;
+        }
+    }
+    if carry {
+        return None;
+    }
+    pull
 }
 /// Outgoing `Session-ID` header wire format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -359,6 +425,26 @@ pub(crate) fn extract_peer_reentry_root(request: &Request) -> Option<String> {
     normalize_custom(&root)
 }
 
+/// Whether a peer child-leg INVITE carrying the reentry marker is a SPLIT
+/// wire — the leg gets a session id of its own — or an ADOPTED agent dial:
+/// the leg takes the marker's root as its session id. A consult dial always
+/// splits. Otherwise the wire is split exactly when its root candidate (the
+/// dispatching session's id) is NOT the root the marker names. Shared by
+/// the receiver's id decision (`inherited_child_session_id`) and its
+/// delivery bookkeeping (`SipSession::new_inner`), so the two cannot
+/// disagree about which legs are split deliveries.
+pub(crate) fn reentry_marker_means_split(
+    leg: Option<&str>,
+    root_candidate: &str,
+    logical_root: &str,
+) -> bool {
+    if leg == Some("consult") {
+        return true;
+    }
+    let logical = normalize_inherited(logical_root).unwrap_or_else(|| logical_root.to_string());
+    root_candidate != logical
+}
+
 /// Stamp the logical root onto the CC UUI header for a peer-dispatched
 /// trunk leg (the producer side of [`extract_peer_reentry_root`]). The
 /// From marker is the caller's job (it must be on the generated From).
@@ -366,14 +452,39 @@ pub(crate) fn set_peer_reentry_root(headers: &mut Vec<rsipstack::sip::Header>, r
     crate::call::uui::set_uui_param(headers, PEER_REENTRY_ROOT_PARAM, root);
 }
 
+/// A From-header parameter (RFC 3261) by which the node dispatching an agent
+/// leg says that its own session has the call's full-call recorder running:
+/// the node that takes the leg then makes no second recording of the call
+/// (see `crate::call::cookie::OwnerRecordsCall`). Presence means yes. A leg
+/// without the parameter is recorded by the receiving node by its own rules
+/// — which is also what the legs of an older dispatcher get. Trusted only
+/// from a cluster peer (`SipSession::from_cluster_peer`).
+pub(crate) const OWNER_RECORDS_FROM_PARAM: &str = "rustpbx-owner-records-v1";
+
+/// Whether the dispatcher's generated From says it records the call
+/// (exactly one marker, see [`generated_from_marker`]).
+pub(crate) fn owner_records_the_call(request: &Request) -> bool {
+    generated_from_marker(request, OWNER_RECORDS_FROM_PARAM)
+}
+
 /// Serialisation lock for settings-swapping tests: the generator settings
 /// are process-global, so tests in this crate that install their own
 /// settings hold this lock for the whole test — sibling swaps (negative
 /// assertions in particular) must not interleave.
 #[cfg(test)]
+static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 pub(crate) fn settings_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    SETTINGS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the settings serial lock is currently held by some thread.
+/// Test-world probe: a parallel test-server build must not re-seed the
+/// process-global settings while a settings-dependent test owns them.
+#[cfg(test)]
+pub(crate) fn settings_test_lock_held() -> bool {
+    SETTINGS_TEST_LOCK.try_lock().is_err()
 }
 
 static SETTINGS: RwLock<SessionIdSettings> = RwLock::new(SessionIdSettings {
@@ -700,6 +811,49 @@ mod tests {
     /// is trusted only behind the generated From marker; a copied
     /// X-RustPBX-Reentry-Root header never counts (0.5.1's wire shape is
     /// not absorbed).
+    #[test]
+    fn the_owner_records_marker_is_a_generated_from_parameter_exactly_once() {
+        use rsipstack::sip::{Header, Param, ToTypedHeader};
+
+        fn request(markers: usize) -> Request {
+            let mut request = crate::proxy::tests::common::create_test_request(
+                rsipstack::sip::Method::Invite,
+                "dispatcher",
+                None,
+                "example.test",
+                None,
+            );
+            for header in request.headers.iter_mut() {
+                if let Header::From(from) = header {
+                    let mut from = from.typed().unwrap();
+                    from.params.extend((0..markers).map(|_| {
+                        Param::Other(OWNER_RECORDS_FROM_PARAM.into(), None)
+                    }));
+                    *header = from.into();
+                    break;
+                }
+            }
+            request
+        }
+
+        assert!(!owner_records_the_call(&request(0)), "nothing said");
+        assert!(owner_records_the_call(&request(1)));
+        assert!(
+            !owner_records_the_call(&request(2)),
+            "a copied, duplicated parameter is not a generated From"
+        );
+        // The other generated From parameters do not count as this one.
+        let mut other = request(0);
+        for header in other.headers.iter_mut() {
+            if let Header::From(from) = header {
+                let mut from = from.typed().unwrap();
+                from.params.push(Param::Other(PEER_REENTRY_FROM_PARAM.into(), None));
+                *header = from.into();
+            }
+        }
+        assert!(!owner_records_the_call(&other));
+    }
+
     #[test]
     fn peer_reentry_root_requires_generated_from_marker_and_uui_segment() {
         use crate::call::uui::{UUI_HEADER_NAME, build_uui_header, set_uui_param};
@@ -1356,31 +1510,75 @@ mod tests {
         let mut data = serde_json::Map::new();
         data.insert("kz_GVPID".into(), serde_json::json!("s_1700000634"));
         data.insert("kz_connid".into(), serde_json::json!("conn-1"));
-        let header = dispatch_user_data_reason_header(&data).expect("small object carries");
-        // RFC 3326 Reason header with our protocol token (no custom X-*).
+        let header =
+            dispatch_user_data_reason_header(Some(&data)).expect("small object carries");
         let rsipstack::sip::Header::Reason(reason) = &header else {
             panic!("dispatch carry must be a Reason header");
         };
-        assert!(reason
-            .value()
-            .starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL));
-        let headers = rsipstack::sip::Headers::from(vec![header]);
-        let carried = carried_dispatch_user_data(&headers).expect("roundtrip");
+        assert!(reason.value().starts_with(DISPATCH_USER_DATA_REASON_PROTOCOL));
+        let carried = carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![header]))
+            .expect("roundtrip");
         assert_eq!(&carried, &data);
 
-        // Empty object: nothing to carry.
-        assert!(dispatch_user_data_reason_header(&serde_json::Map::new()).is_none());
+        // No object at all: nothing to carry (the caller distinguishes).
+        assert!(dispatch_user_data_reason_header(None).is_none());
 
-        // Over the carry cap: fall back to cluster replication (no header).
+        // Over the carry cap: None — the caller sends the pull header instead
+        // (the metric counts it).
         let mut huge = serde_json::Map::new();
         huge.insert(
             "blob".into(),
             serde_json::json!("x".repeat(DISPATCH_USER_DATA_MAX_BYTES)),
         );
-        assert!(dispatch_user_data_reason_header(&huge).is_none());
+        assert!(dispatch_user_data_reason_header(Some(&huge)).is_none());
         assert!(
             carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![])).is_none(),
             "no carry header = no user data"
         );
     }
+
+    /// An explicit clear (`{}`) is a value and travels: the agent leg must
+    /// stay pinned to the cleared object, not fall back to a farther
+    /// session's older one.
+    #[test]
+    fn an_explicit_clear_travels_like_any_object() {
+        let cleared = serde_json::Map::new();
+        let header =
+            dispatch_user_data_reason_header(Some(&cleared)).expect("a clear carries");
+        let rsipstack::sip::Header::Reason(reason) = &header else {
+            panic!("a clear carries as a Reason header");
+        };
+        // The carried object is the clear itself: base64url of "{}" = "e30".
+        assert!(reason.value().contains("text=\"e30\""), "{}", reason.value());
+        let carried =
+            carried_dispatch_user_data(&rsipstack::sip::Headers::from(vec![header]))
+                .expect("the clear travels as the carried object");
+        assert!(carried.is_empty(), "the carried object IS the clear");
+    }
+
+    /// The pull road names the dispatching session; a receiver reads it
+    /// back. A carry header on the same INVITE makes both parsers refuse
+    /// (never cross the roads).
+    #[test]
+    fn pull_header_roundtrips_the_session_id() {
+        let header = dispatch_user_data_pull_header("sess-dispatch-1");
+        let rsipstack::sip::Header::Reason(reason) = &header else {
+            panic!("the pull road is a Reason header");
+        };
+        assert!(reason.value().starts_with(DISPATCH_USER_DATA_PULL_PROTOCOL));
+        assert_eq!(
+            carried_dispatch_pull_session_id(&rsipstack::sip::Headers::from(vec![header]))
+                .as_deref(),
+            Some("sess-dispatch-1")
+        );
+        let carry =
+            dispatch_user_data_reason_header(Some(&serde_json::Map::new())).unwrap();
+        let both = rsipstack::sip::Headers::from(vec![
+            carry,
+            dispatch_user_data_pull_header("sess-dispatch-1"),
+        ]);
+        assert!(carried_dispatch_user_data(&both).is_none());
+        assert!(carried_dispatch_pull_session_id(&both).is_none());
+    }
+
 }

@@ -160,6 +160,7 @@ async fn start_harness(ivr_dir: &Path, ivr_file: &Path) -> Result<E2eTestServer>
     // return_target resolves through the ivr dir by name.
     proxy_config.ivr_dir = Some(ivr_dir.to_string_lossy().to_string());
     proxy_config.routes = Some(vec![RouteRule {
+        direction: Default::default(),
         name: "route_to_f4_step_ivr".to_string(),
         priority: 10,
         match_conditions: MatchConditions {
@@ -198,6 +199,7 @@ async fn start_harness(ivr_dir: &Path, ivr_file: &Path) -> Result<E2eTestServer>
     E2eTestServer::start_with_inject(
         proxy_config,
         E2eTestServerInject {
+            realtime_presets: None,
             users,
             ..Default::default()
         },

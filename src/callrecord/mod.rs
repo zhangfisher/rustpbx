@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 pub mod database;
+pub mod fallback_replay;
 pub mod overflow;
 pub mod recording_artifacts;
 pub mod recording_upload;
@@ -710,6 +711,7 @@ const CDR_JSON_CIPHER_KEYS: &[&str] = &["caller", "callee", "fromNumber", "toNum
 /// the file, which has no SQL consumers.
 async fn collect_record_json_values(
     value: &serde_json::Value,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
     encode: bool,
 ) -> Result<Vec<(String, String)>> {
     let mut batch: Vec<(String, String)> = Vec::new();
@@ -739,10 +741,28 @@ async fn collect_record_json_values(
             }
         }
         // Decode direction: a previously enveloped blob comes back as string.
-        Some(serde_json::Value::String(text))
-            if rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr) =>
-        {
+        Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
             batch.push(("metadata".to_string(), text.clone()));
+        }
+        _ => {}
+    }
+    // `legTimeline` rides with the metadata bag: the database row seals the
+    // whole column (its events carry raw SIP URIs), so the file — which has
+    // no SQL consumers — must not ship them in plaintext either (review
+    // 2026-12-17 P1-3).
+    match value.get("legTimeline") {
+        Some(serde_json::Value::Object(object)) if encode => {
+            if object
+                .get("events")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|events| !events.is_empty())
+            {
+                let blob = serde_json::to_string(value.get("legTimeline").expect("legTimeline"))?;
+                batch.push(("legTimeline".to_string(), blob));
+            }
+        }
+        Some(serde_json::Value::String(text)) if cipher.is_encoded(text) => {
+            batch.push(("legTimeline".to_string(), text.clone()));
         }
         _ => {}
     }
@@ -755,6 +775,7 @@ async fn apply_record_json_values(
     batch: &[&(String, String)],
     settled: Vec<String>,
     encode: bool,
+    cipher: &dyn rustpbx_crypto::FieldCipher,
 ) {
     for ((path, _), applied) in batch.iter().zip(settled) {
         let slot = if let Some(rest) = path.strip_prefix("rewrite.") {
@@ -769,8 +790,16 @@ async fn apply_record_json_values(
         // wrong target type for the metadata blob deserialization.
         match (path.as_str(), slot) {
             ("metadata", Some(slot)) if encode && slot.is_object() => {
-                // The blob round-trips as a single envelope string.
-                *slot = serde_json::Value::String(applied);
+                // The blob round-trips as a single envelope string. A
+                // degraded write (write policy plaintext / mask during an
+                // outage) produced no envelope: the object must STAY an
+                // object, or the file no longer parses as a `CallRecord`.
+                // Under the mask policy its string leaves are masked.
+                if cipher.is_encoded(&applied) {
+                    *slot = serde_json::Value::String(applied);
+                } else if cipher.on_encode_error() == rustpbx_crypto::OnEncodeError::Mask {
+                    mask_string_leaves(slot, &rustpbx_crypto::masking::DefaultMasker);
+                }
             }
             ("metadata", Some(slot)) if !encode && slot.is_string() => {
                 // Reverse direction: envelope string back into a JSON object.
@@ -779,9 +808,48 @@ async fn apply_record_json_values(
                     Err(_) => tracing::warn!("cipher returned a non-object metadata blob"),
                 }
             }
+            ("legTimeline", Some(slot)) if encode && slot.is_object() => {
+                // Same contract as the metadata bag: an enveloped blob
+                // replaces the object; a degraded write leaves the object in
+                // place so the file still parses as a `CallRecord`.
+                if cipher.is_encoded(&applied) {
+                    *slot = serde_json::Value::String(applied);
+                } else if cipher.on_encode_error() == rustpbx_crypto::OnEncodeError::Mask {
+                    mask_string_leaves(slot, &rustpbx_crypto::masking::DefaultMasker);
+                }
+            }
+            ("legTimeline", Some(slot)) if !encode && slot.is_string() => {
+                match serde_json::from_str::<serde_json::Value>(&applied) {
+                    Ok(parsed) => *slot = parsed,
+                    Err(_) => tracing::warn!("cipher returned a non-object legTimeline blob"),
+                }
+            }
             (_, Some(slot)) if slot.is_string() => *slot = serde_json::Value::String(applied),
             _ => tracing::warn!(path, "cipher result skipped: document shape changed"),
         }
+    }
+}
+
+/// Mask every string leaf of a JSON value in place — the `mask` write
+/// policy applied to a metadata bag that could not be enveloped. Numbers
+/// and the structure are left alone: only strings are display values.
+fn mask_string_leaves(
+    value: &mut serde_json::Value,
+    masker: &rustpbx_crypto::masking::DefaultMasker,
+) {
+    match value {
+        serde_json::Value::String(text) => *text = masker.mask(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                mask_string_leaves(item, masker);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                mask_string_leaves(item, masker);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -790,7 +858,7 @@ async fn transform_record_json_values(
     cipher: &dyn rustpbx_crypto::FieldCipher,
     encode: bool,
 ) -> Result<()> {
-    let batch = collect_record_json_values(value, encode).await?;
+    let batch = collect_record_json_values(value, cipher, encode).await?;
     if batch.is_empty() {
         return Ok(());
     }
@@ -799,9 +867,7 @@ async fn transform_record_json_values(
         // the cipher (idempotent re-saves).
         let fresh: Vec<&(String, String)> = batch
             .iter()
-            .filter(|(_, text)| {
-                !rustpbx_crypto::is_envelope_for(text, rustpbx_crypto::CipherScope::Cdr)
-            })
+            .filter(|(_, text)| !cipher.is_encoded(text))
             .collect();
         if fresh.is_empty() {
             return Ok(());
@@ -811,7 +877,15 @@ async fn transform_record_json_values(
             .encode_many(&plaintexts)
             .await
             .map_err(|e| anyhow::anyhow!("cdr encipher failed: {e}"))?;
-        apply_record_json_values(value, &fresh, settled, true).await;
+        // A short batch would zip onto the head and leave the tail values
+        // unencoded in a file believed to be encrypted.
+        anyhow::ensure!(
+            settled.len() == fresh.len(),
+            "cdr encipher returned {} values for {} fields",
+            settled.len(),
+            fresh.len()
+        );
+        apply_record_json_values(value, &fresh, settled, true, cipher).await;
     } else {
         let plaintexts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
         // Infallible contract: undecryptable values pass through unchanged.
@@ -819,32 +893,33 @@ async fn transform_record_json_values(
             .decode_many(&plaintexts)
             .await
             .map_err(|e| anyhow::anyhow!("cdr decipher failed: {e}"))?;
+        anyhow::ensure!(
+            settled.len() == batch.len(),
+            "cdr decipher returned {} values for {} fields",
+            settled.len(),
+            batch.len()
+        );
         let refs: Vec<&(String, String)> = batch.iter().collect();
-        apply_record_json_values(value, &refs, settled, false).await;
+        apply_record_json_values(value, &refs, settled, false, cipher).await;
     }
     Ok(())
 }
 
 /// Serialize a CDR record with its sensitive fields enveloped by `cipher`.
-/// Encryption failures degrade to the plaintext serialization — a CDR file
-/// is never lost to a crypto outage.
+/// Encryption failures follow the cipher's write policy
+/// (`[cipher] on_encode_error`): plaintext / masked values, or an error
+/// that refuses the file. With encryption disabled the document is the
+/// legacy one, byte for byte.
 pub async fn format_call_record_ciphered(
     record: &CallRecord,
     cipher: &dyn rustpbx_crypto::FieldCipher,
 ) -> Result<String> {
-    match async {
-        let mut value = serde_json::to_value(record)?;
-        transform_record_json_values(&mut value, cipher, true).await?;
-        Ok::<_, anyhow::Error>(serde_json::to_string(&value)?)
+    if !cipher.is_enabled() {
+        return format_call_record(record);
     }
-    .await
-    {
-        Ok(content) => Ok(content),
-        Err(error) => {
-            tracing::warn!(%error, "cdr file encipher failed; storing plaintext");
-            format_call_record(record)
-        }
-    }
+    let mut value = serde_json::to_value(record)?;
+    transform_record_json_values(&mut value, cipher, true).await?;
+    Ok(serde_json::to_string(&value)?)
 }
 
 /// Parse a stored CDR JSON file, reversing [`format_call_record_ciphered`].
@@ -867,11 +942,28 @@ pub async fn decipher_call_record_models(
     cipher: &dyn rustpbx_crypto::FieldCipher,
 ) {
     // Fixed field order per row mirrors the persist path: from, to,
-    // rewrite_from, rewrite_to, caller_uri, callee_uri.
-    let mut slots: Vec<[Option<String>; 6]> = Vec::with_capacity(models.len());
+    // rewrite_from, rewrite_to, caller_uri, callee_uri, metadata.user_data
+    // (whole-subtree envelope), leg_timeline (whole-column envelope),
+    // metadata.connected_callee, metadata.trace (whole-array envelope).
+    let mut slots: Vec<[Option<String>; 10]> = Vec::with_capacity(models.len());
     let mut batch: Vec<String> = Vec::new();
     for model in models.iter() {
-        let mut slot: [Option<String>; 6] = Default::default();
+        let mut slot: [Option<String>; 10] = Default::default();
+        let leaf_text = |key: &str| -> Option<String> {
+            model
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(key))
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty() && cipher.is_encoded(text))
+                .map(str::to_string)
+        };
+        let timeline_text = model
+            .leg_timeline
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty() && cipher.is_encoded(text))
+            .map(str::to_string);
         for (position, value) in [
             model.from_number.clone(),
             model.to_number.clone(),
@@ -879,12 +971,16 @@ pub async fn decipher_call_record_models(
             model.rewrite_original_to.clone(),
             model.caller_uri.clone(),
             model.callee_uri.clone(),
+            leaf_text("user_data"),
+            timeline_text,
+            leaf_text("connected_callee"),
+            leaf_text("trace"),
         ]
         .into_iter()
         .enumerate()
         {
             if let Some(text) = value {
-                if !text.is_empty() {
+                if !text.is_empty() && cipher.is_encoded(&text) {
                     batch.push(text);
                     slot[position] = Some(String::new());
                 }
@@ -898,7 +994,16 @@ pub async fn decipher_call_record_models(
     let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
     // Infallible contract: undecryptable values pass through unchanged.
     let settled = match cipher.decode_many(&refs).await {
-        Ok(settled) => settled,
+        // A short batch would run out of results and blank the last columns.
+        Ok(settled) if settled.len() == batch.len() => settled,
+        Ok(settled) => {
+            tracing::warn!(
+                expected = batch.len(),
+                got = settled.len(),
+                "cdr decipher returned a mismatched batch; rows returned as stored"
+            );
+            return;
+        }
         Err(error) => {
             tracing::warn!(%error, "cdr decipher failed; rows returned as stored");
             return;
@@ -917,7 +1022,43 @@ pub async fn decipher_call_record_models(
                 2 => model.rewrite_original_from = settled,
                 3 => model.rewrite_original_to = settled,
                 4 => model.caller_uri = settled,
-                _ => model.callee_uri = settled,
+                5 => model.callee_uri = settled,
+                6 => {
+                    // Restore the user_data subtree: the envelope decodes to
+                    // the serialized JSON object. A value that does not parse
+                    // (legacy string bag) is surfaced as the plain string.
+                    if let Some(decoded) = settled {
+                        insert_metadata_leaf(model, "user_data", decoded);
+                    }
+                }
+                7 => {
+                    // Restore the whole leg_timeline column.
+                    if let Some(decoded) = settled {
+                        insert_timeline(model, decoded);
+                    }
+                }
+                8 => {
+                    // Restore the connected callee (raw string leaf).
+                    if let Some(decoded) = settled {
+                        if let Some(map) = model
+                            .metadata
+                            .get_or_insert_with(Default::default)
+                            .as_object_mut()
+                        {
+                            map.insert(
+                                "connected_callee".to_string(),
+                                serde_json::Value::String(decoded),
+                            );
+                        }
+                    }
+                }
+                9 => {
+                    // Restore the whole trace array into metadata.
+                    if let Some(decoded) = settled {
+                        insert_metadata_leaf(model, "trace", decoded);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -973,6 +1114,27 @@ pub struct CallRecordManager {
     receiver: CallRecordReceiver,
     saver: Box<dyn CallRecordSaver>,
     hooks: Vec<Box<dyn CallRecordHook>>,
+    /// Publishes the queue/processing state for the post-drain artifact
+    /// flush (`crate::shutdown::flush_artifacts`) — see [`FlushState`].
+    flush_tx: tokio::sync::watch::Sender<FlushState>,
+}
+
+/// A snapshot of the manager's queue/processing state, published while
+/// serving and observed by the post-drain artifact flush. Settled =
+/// `pending == 0 && !batch_active` sustained for the flush quiet window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FlushState {
+    /// Records still queued (received but not yet picked up into a batch).
+    pub pending: usize,
+    /// A batch is being processed right now — saver + hooks, which is
+    /// where the slow S3 uploads live.
+    pub batch_active: bool,
+}
+
+impl FlushState {
+    pub fn observe(&self) -> u64 {
+        (self.pending + usize::from(self.batch_active)) as u64
+    }
 }
 
 pub struct CallRecordManagerBuilder {
@@ -1082,10 +1244,19 @@ impl CallRecordManagerBuilder {
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
         let track_queue_latency = config.as_ref().is_some_and(|c| c.track_queue_latency);
         let overflow: Option<Arc<dyn CallRecordOverflowHandler>> = overflow_handler.or_else(|| {
-            config
-                .as_ref()
-                .and_then(LocalFileOverflowHandler::from_config)
-                .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+            let from_config = |c: &CallRecordConfig| {
+                LocalFileOverflowHandler::from_config(c)
+                    .map(|h| h as Arc<dyn CallRecordOverflowHandler>)
+            };
+            match config.as_ref() {
+                // Explicit config wins: a Some(dir) enables the archive,
+                // None / empty string disables it (read-only filesystems).
+                Some(c) => from_config(c),
+                // No [callrecord] section at all: the default archive
+                // directory still applies so an overloaded database never
+                // loses the record.
+                None => from_config(&CallRecordConfig::default()),
+            }
         });
         let saver: Box<dyn CallRecordSaver> = match config.map(|c| c.storage) {
             // No [callrecord] section → default: database → rustpbx_call_records
@@ -1234,6 +1405,7 @@ impl CallRecordManagerBuilder {
             receiver,
             saver,
             hooks,
+            flush_tx: tokio::sync::watch::channel(FlushState::default()).0,
         })
     }
 }
@@ -1957,6 +2129,14 @@ pub(crate) fn stamp_node_identity(record: &mut CallRecord) {
 }
 
 impl CallRecordManager {
+    /// A watch receiver mirroring the manager's [`FlushState`]. Clone it
+    /// BEFORE handing the manager to `serve()` (which consumes `self`);
+    /// the artifact flush closure observes it for a sustained
+    /// `is_settled()` window.
+    pub fn flush_state(&self) -> tokio::sync::watch::Receiver<FlushState> {
+        self.flush_tx.subscribe()
+    }
+
     pub async fn serve(self) {
         let CallRecordManager {
             batch_size,
@@ -1969,6 +2149,7 @@ impl CallRecordManager {
             mut receiver,
             saver,
             hooks,
+            flush_tx,
         } = self;
         // Drop the manager's own sender handle so the channel closes naturally
         // once all external producers (AppState/SipServer on shutdown + active
@@ -2019,6 +2200,13 @@ impl CallRecordManager {
                         receiver_closed = true;
                         continue;
                     }
+                    // Publish "batch active" before the (possibly slow)
+                    // saver + hook processing, so the artifact flush
+                    // observer never mistakes a mid-upload batch for idle.
+                    let _ = flush_tx.send(FlushState {
+                        pending: receiver.len(),
+                        batch_active: true,
+                    });
 
                     if track_queue_latency {
                         let now = Instant::now();
@@ -2046,7 +2234,8 @@ impl CallRecordManager {
                     let save_started = Instant::now();
                     let save_result = save_with_retry(saver, &mut records).await;
                     let save_elapsed = save_started.elapsed();
-                    let save_succeeded = match save_result {
+                    let save_failed = save_result.is_err();
+                    match save_result {
                         Ok(file_names) => {
                             crate::metrics::cdr::pushed(records.len() as u64);
                             if file_names.len() != records.len() {
@@ -2095,32 +2284,46 @@ impl CallRecordManager {
                                 Some(detail),
                                 crate::db_report::THROTTLE_COOLDOWN,
                             );
-                            if let Some(overflow) = overflow {
-                                let count = records.len();
-                                for mut record in records.drain(..) {
-                                    stamp_node_identity(&mut record);
-                                    overflow.on_overflow(record);
-                                }
-                                warn!(
-                                    batch_size = count,
-                                    reason = "save_failed",
-                                    "CallRecordManager routed failed batch to overflow handler"
-                                );
-                            }
                             false
                         }
                     };
 
-                    if !save_succeeded {
-                        continue;
-                    }
-
                     let completed_started = Instant::now();
+
+                    // The completed hooks run for save-failed records too:
+                    // recording archive/upload and their failure markers are
+                    // database-independent and self-heal through the retry
+                    // worker, while the hook-internal row write-backs are
+                    // gated off by the saver's `DatabaseSaveFailed` stamp.
+                    // They run BEFORE the overflow drain so the archived
+                    // snapshot carries their metadata side-effects.
                     for hook in hooks {
                         if let Err(e) = hook.on_record_completed(&mut records).await {
                             warn!(batch_size = records.len(), "CallRecordHook failed: {}", e);
                         }
                     }
+                    if save_failed
+                        && let Some(overflow) = overflow
+                    {
+                        let count = records.len();
+                        for mut record in records.drain(..) {
+                            stamp_node_identity(&mut record);
+                            overflow.on_overflow(record);
+                        }
+                        warn!(
+                            batch_size = count,
+                            reason = "save_failed",
+                            "CallRecordManager routed failed batch to overflow handler"
+                        );
+                    }
+
+                    // Batch fully processed (saver + all hooks — including
+                    // the slow media uploads): publish idle so the artifact
+                    // flush can observe a settled window.
+                    let _ = flush_tx.send(FlushState {
+                        pending: receiver.len(),
+                        batch_active: false,
+                    });
                     let completed_elapsed = completed_started.elapsed();
                     let total_elapsed = started_at.elapsed();
                     if total_elapsed >= Duration::from_millis(200) {
@@ -2155,6 +2358,15 @@ impl CallRecordManager {
             }
             overflow.flush();
         }
+        // Terminal state: whatever the exit path (queue drained, or the 5s
+        // shutdown cap broke out with pending left), publish idle + drop
+        // the sender so flush observers settle instead of waiting on a
+        // frozen busy snapshot for the whole budget.
+        let _ = flush_tx.send(FlushState {
+            pending: receiver.len(),
+            batch_active: false,
+        });
+        drop(flush_tx);
         info!(pending = receiver.len(), "CallRecordManager exiting");
     }
 }
@@ -2323,7 +2535,12 @@ pub fn extract_trunk_media_quality(
 
 /// Mask the sensitive columns of database row views in place. Pure CPU —
 /// runs after deciphering, before the row is surfaced to the console.
-/// Mirror of [`decipher_call_record_models`]: same field set.
+/// Mirror of [`decipher_call_record_models`]: same field set — the six
+/// number/URI columns only. Nesting bags restore raw: `metadata.user_data`
+/// is addressed business data (kz_ani drives screen pop and post-call
+/// business closure) and `leg_timeline` is PBX diagnostic structure —
+/// masking is a UI-display concern for the number columns, not a data-path
+/// transform.
 pub fn mask_call_record_models(
     models: &mut [rustpbx_models::call_record::Model],
     masker: &rustpbx_crypto::masking::DefaultMasker,
@@ -2372,4 +2589,34 @@ pub fn mask_call_record(record: &mut CallRecord, masker: &rustpbx_crypto::maskin
             *v = masker.mask(v);
         }
     }
+}
+
+/// Restore a decoded nested bag (object / array) into the row's metadata,
+/// falling back to the plain string when it does not parse (legacy string
+/// bag surfaced as-is).
+fn insert_metadata_leaf(
+    model: &mut rustpbx_models::call_record::Model,
+    key: &str,
+    decoded: String,
+) {
+    let restored = match serde_json::from_str::<serde_json::Value>(&decoded) {
+        Ok(value) => value,
+        Err(_) => serde_json::Value::String(decoded),
+    };
+    if let Some(map) = model
+        .metadata
+        .get_or_insert_with(Default::default)
+        .as_object_mut()
+    {
+        map.insert(key.to_string(), restored);
+    }
+}
+
+/// Restore a decoded whole-column value (array / object) into the row's
+/// `leg_timeline` column, falling back to the plain string.
+fn insert_timeline(model: &mut rustpbx_models::call_record::Model, decoded: String) {
+    model.leg_timeline = Some(match serde_json::from_str(&decoded) {
+        Ok(value) => value,
+        Err(_) => serde_json::Value::String(decoded),
+    });
 }

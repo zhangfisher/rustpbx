@@ -194,7 +194,12 @@ impl SipSession {
         }
     }
 
-    pub(super) async fn handle_join_mixer(&mut self, mixer_id: String, muted: bool) -> Result<()> {
+    pub(super) async fn handle_join_mixer(
+        &mut self,
+        mixer_id: String,
+        muted: bool,
+        hide_from: Option<Vec<LegId>>,
+    ) -> Result<()> {
         info!(session_id = %self.id, %mixer_id, muted, "Joining mixer/conference");
 
         let conf_id_obj = crate::call::runtime::ConferenceId::from(mixer_id.as_str());
@@ -224,12 +229,34 @@ impl SipSession {
             "supervisor conference media bridge",
         )
         .await?;
+        // Apply the uplink state unconditionally: `muted: false` must also
+        // lift a prior listen mute (listen → barge upgrade reuses the room).
+        let manager = self.server.conference_server.manager_raw();
         if muted {
-            self.server
-                .conference_server
-                .manager_raw()
+            manager
                 .mute_participant(&conf_id_obj, &participant_leg)
                 .await?;
+        } else {
+            manager
+                .unmute_participant(&conf_id_obj, &participant_leg)
+                .await?;
+        }
+        // Whisper isolation vs. fully-audible join: `hide_from` blocks this
+        // participant's uplink toward the listed legs; `None` restores the
+        // default all-audible mix (barge clearing a prior whisper).
+        match hide_from {
+            Some(listeners) => {
+                for listener in listeners {
+                    manager
+                        .set_route_gain(&conf_id_obj, &participant_leg, &listener, 0.0)
+                        .await?;
+                }
+            }
+            None => {
+                manager
+                    .clear_route_gains_from(&conf_id_obj, &participant_leg)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -265,6 +292,13 @@ impl SipSession {
         self.require_leg(&leg_id)?;
         self.try_start_and_store_bridge(&mixer_id, &leg_id, "consult-transfer 3-way merge")
             .await?;
+        // Facts about the room before this leg registers in it: a focus
+        // makes it a conference outright, and the participant count is the
+        // other parties (an empty room means this session creates the
+        // conference's population).
+        let room_has_focus = room.focus_uri.is_some();
+        let other_participants = room.participant_count();
+        let room_id = room.id.clone();
         if room.focus_uri.is_some() {
             let commands = self.cmd_tx.clone().ok_or_else(|| anyhow!("Session command queue is closed"))?;
             self.server.conference_server.manager_raw().bind_participant_session(
@@ -274,6 +308,22 @@ impl SipSession {
                 leg_id: leg_id.clone(), conference_id: room.id,
                 pre_transfer_state: None,
             });
+        }
+        // Recording: joining a conference — a room with a focus, or a mixer
+        // that holds three parties once this leg is in — applies the
+        // `three_way` scope rule to this session's own recording. The session
+        // whose recording stands for the conference is the first to join that
+        // has a recording of its own; it need not be the one that created the
+        // room (a dial-in session bypasses the recording policy and has none).
+        if room_has_focus || other_participants + 1 >= 3 {
+            let owns_recording = self.context.dialplan.recording.enabled
+                && self
+                    .server
+                    .conference_server
+                    .manager_raw()
+                    .claim_recording_session(&room_id, &self.id.0);
+            self.conference_recording_owner = owns_recording;
+            self.apply_conference_recording_scope(owns_recording).await;
         }
         if self
             .legs

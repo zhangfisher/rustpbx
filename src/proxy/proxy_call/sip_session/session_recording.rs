@@ -12,18 +12,14 @@ use crate::proxy::proxy_call::sip_session::util::format_duration_ms;
 // ===================================================================
 
 impl SipSession {
-    /// Effective recording policy for this call: global `[recording]` policy
-    /// merged with any higher-priority `dialplan.recording_policy` overrides
-    /// (`config -> trunk -> dialplan`).
+    /// Effective recording policy for this call, resolved by the server's
+    /// single resolver: the server-wide `[recording]` policy merged with the
+    /// call's route-layer overrides (`dialplan.recording_policy`). The
+    /// dialplan builder resolves the same way, so the policy stamped on the
+    /// plan for addons and the policy the recorder installs under agree.
     pub(crate) fn resolved_recording_policy(&self) -> Option<crate::config::RecordingPolicy> {
-        let server_guard = self.server.recording_policy.load();
-        let server_policy = server_guard.as_ref().as_ref();
-        match (server_policy, self.context.dialplan.recording_policy.as_ref()) {
-            (Some(base), Some(overrides)) => Some(base.merge_with(overrides)),
-            (None, Some(overrides)) => Some(overrides.clone()),
-            (Some(base), None) => Some(base.clone()),
-            (None, None) => None,
-        }
+        self.server
+            .effective_recording_policy(self.context.dialplan.recording_policy.as_ref())
     }
 
     /// Video recording configuration for this call, when possible:
@@ -160,8 +156,8 @@ impl SipSession {
     /// Fill missing file options from per-call policy, then server policy.
     /// Explicit RecorderOption values win, including stereo_swap = false.
     pub(crate) fn recorder_option(&self, path: String) -> crate::media::recorder::RecorderOption {
-        let policy_guard = self.server.recording_policy.load();
-        let global = policy_guard.as_ref().as_ref();
+        let server_policy = self.server.base_recording_policy();
+        let global = server_policy.as_ref();
         let local = self.context.dialplan.recording_policy.as_ref();
         let mut option = self
             .context
@@ -226,6 +222,22 @@ impl SipSession {
         }
     }
 
+    /// Whether the auto recorder must stay off for this call: the **merged**
+    /// policy (server-wide + the call's route overrides, resolved by
+    /// `SipServerInner::effective_recording_policy`) exempts the routed
+    /// application. The dialplan builder stamps the same decision on the
+    /// plan (`EffectiveRecordingPolicy.full_call_auto`), so what addons are
+    /// told and what the installer does cannot diverge — including when a
+    /// route overrides `[recording].auto_start_except`.
+    pub(crate) fn auto_recorder_exempted(&self) -> bool {
+        let routed_app = match &self.context.dialplan.flow {
+            crate::call::DialplanFlow::Application { app_name, .. } => Some(app_name.as_str()),
+            _ => None,
+        };
+        self.resolved_recording_policy()
+            .is_some_and(|policy| !policy.auto_start_covers_app(routed_app))
+    }
+
     /// Install the recorder implementation selected for this call. Signaling
     /// call sites decide when automatic installation is allowed.
     pub(crate) async fn set_auto_recorder(&mut self) -> Result<()> {
@@ -242,32 +254,52 @@ impl SipSession {
             crate::call::DialplanFlow::Application { app_name, .. } => Some(app_name.as_str()),
             _ => None,
         };
-        {
-            let policy_guard = self.server.recording_policy.load();
-            let policy = policy_guard.as_ref().as_ref().or(self
-                .context
-                .dialplan
-                .recording_policy
-                .as_ref());
-            if let Some(policy) = policy
-                && !policy.auto_start_covers_app(routed_app)
-            {
+        if self.auto_recorder_exempted() {
+            debug!(
+                session_id = %self.id,
+                routed_app = routed_app.unwrap_or("(none)"),
+                "auto recorder skipped: routed app exempted by [recording].auto_start_except"
+            );
+            self.record_trace(
+                crate::call_errors::TraceEvent::new(
+                    crate::call_errors::TraceKind::Recording,
+                    format!(
+                        "Auto recording skipped (app '{}' exempted by [recording].auto_start_except)",
+                        routed_app.unwrap_or("(none)")
+                    ),
+                )
+                .severity(crate::call_errors::ErrSeverity::Info)
+                .code(crate::callrecord::recording_upload::recording_trace_codes::AUTOSTART_SKIPPED)
+                .detail(serde_json::json!({ "routed_app": routed_app })),
+            );
+            return Ok(());
+        }
+
+        // A session already in a conference whose `three_way` scope rule ends
+        // its own recording installs no auto recorder. A dial-in session
+        // joins the room right after its answer is initiated, so this can run
+        // after the join: the join stops a recorder that is already running,
+        // this covers the other order.
+        if self.conference.is_some() {
+            let mut shape = self.call_shape();
+            shape.mark_three_way();
+            let ends_own_recording = self.conference_scope_policy().is_some_and(|policy| {
+                policy
+                    .conference_join_stops_session_recording(&shape, self.conference_recording_owner)
+            });
+            if ends_own_recording {
                 debug!(
                     session_id = %self.id,
-                    routed_app = routed_app.unwrap_or("(none)"),
-                    "auto recorder skipped: routed app exempted by [recording].auto_start_except"
+                    "auto recorder skipped: the three_way scope rule ends this session's recording in a conference"
                 );
                 self.record_trace(
                     crate::call_errors::TraceEvent::new(
                         crate::call_errors::TraceKind::Recording,
-                        format!(
-                            "Auto recording skipped (app '{}' exempted by [recording].auto_start_except)",
-                            routed_app.unwrap_or("(none)")
-                        ),
+                        "Auto recording skipped (three_way scope rule ends this session's recording in a conference)",
                     )
                     .severity(crate::call_errors::ErrSeverity::Info)
                     .code(crate::callrecord::recording_upload::recording_trace_codes::AUTOSTART_SKIPPED)
-                    .detail(serde_json::json!({ "routed_app": routed_app })),
+                    .detail(serde_json::json!({ "scope": "three_way" })),
                 );
                 return Ok(());
             }
@@ -349,12 +381,12 @@ impl SipSession {
         // RTP capture stores leg ids per packet; resolving the stereo mode
         // here lets the capture swap them so the external party lands on
         // leg 0 — the left channel of every exported WAV.
-        let policy_guard = self.server.recording_policy.load();
+        let server_policy = self.server.base_recording_policy();
         let mut channel_option = crate::media::recorder::RecorderOption::default();
         self.resolve_stereo_assignment(
             &mut channel_option,
             self.context.dialplan.recording_policy.as_ref(),
-            policy_guard.as_ref().as_ref(),
+            server_policy.as_ref(),
         );
         let recorder = crate::media::media_recorder::SipflowRecorder::new(
             sipflow_backend,
@@ -699,6 +731,60 @@ impl SipSession {
     /// RWI events). Returns the finalized segment path, or `Ok(None)` when
     /// no recorder was armed; each caller keeps its own log/command-result
     /// policy for `Err`.
+    /// The call's recording shape as the live session knows it: the shape
+    /// tagged when the plan was built, plus the conference fact. The plan is
+    /// shared behind an `Arc`, so the three-way fact is not written back
+    /// into it — it is read off the session's own state instead (being
+    /// attached to a PBX conference room; a three-way mixed by the device
+    /// itself is two ordinary two-party calls to the PBX and stays as is).
+    pub(crate) fn call_shape(&self) -> crate::config::CallShape {
+        let mut shape = self.context.dialplan.call_shape();
+        if self.conference.is_some() {
+            shape.mark_three_way();
+        }
+        shape
+    }
+
+    /// The recording policy in force for this session, resolved exactly as
+    /// the dialplan builder resolves it (the server's single resolver).
+    fn conference_scope_policy(&self) -> Option<crate::config::RecordingPolicy> {
+        self.resolved_recording_policy()
+    }
+
+    /// A leg of this session has joined a conference room: apply the
+    /// `three_way` scope rule to this session's own recording (see
+    /// [`RecordingPolicy::conference_join_stops_session_recording`]).
+    /// `owns_room` says whether this session created the conference's
+    /// population. Session recordings started on request (segments) are not
+    /// this session's own auto recording and are left alone.
+    pub(crate) async fn apply_conference_recording_scope(&mut self, owns_room: bool) {
+        let Some(policy) = self.conference_scope_policy() else {
+            return;
+        };
+        let mut shape = self.call_shape();
+        shape.mark_three_way();
+        if !policy.conference_join_stops_session_recording(&shape, owns_room) {
+            return;
+        }
+        // Only the auto recorder installed from the plan's recording config
+        // is this session's own; without one there is nothing to end.
+        if !self.context.dialplan.recording.enabled {
+            return;
+        }
+        info!(
+            session_id = %self.id,
+            owns_room,
+            "three_way scope rule: ending this session's own recording at the conference join"
+        );
+        if let Err(error) = self.stop_and_publish_recording().await {
+            warn!(
+                session_id = %self.id,
+                %error,
+                "three_way scope rule: ending this session's own recording failed"
+            );
+        }
+    }
+
     pub(crate) async fn stop_and_publish_recording(&mut self) -> Result<Option<String>> {
         // Stop feeding video into the task before finalizing the backend.
         self.set_video_capture_enabled(false);
