@@ -208,7 +208,8 @@ impl FallbackReplayWorker {
                 }
             }
         }
-        files.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // Larger age_secs = older file (and future mtime = INFINITY).
+        files.sort_by(|a, b| b.1.total_cmp(&a.1));
         files.truncate(self.batch);
         Some(files)
     }
@@ -481,6 +482,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oldest_files_are_replayed_first_even_when_batch_young_files_exist() {
+        let (dir, db) = replay_db().await;
+        let worker = FallbackReplayWorker::new(
+            dir.path().to_path_buf(),
+            db.clone(),
+            Arc::new(IdentityCipher),
+            Duration::from_secs(300),
+            2,
+        );
+        let young1 = write_overflow_file(dir.path(), "young-1", 5);
+        let young2 = write_overflow_file(dir.path(), "young-2", 5);
+        let young3 = write_overflow_file(dir.path(), "young-3", 5);
+        let old_100 = write_overflow_file(dir.path(), "old-100", 100);
+        let old_200 = write_overflow_file(dir.path(), "old-200", 200);
+        let old_300 = write_overflow_file(dir.path(), "old-300", 300);
+
+        worker.scan_once().await;
+
+        assert!(!old_300.exists(), "oldest ready file must be replayed first");
+        assert!(!old_200.exists(), "second-oldest ready file must be replayed");
+        assert!(old_100.exists(), "third-oldest waits for next tick");
+        assert!(young1.exists() && young2.exists() && young3.exists());
+        assert_eq!(count_rows(&db, "rustpbx_call_records").await, 2);
+    }
+
+    #[tokio::test]
     async fn a_crash_between_insert_and_delete_re_replays_harmlessly() {
         let (dir, db) = replay_db().await;
         let worker = worker_for(&dir, &db);
@@ -500,5 +527,75 @@ mod tests {
 
     async fn count_rows(db: &DatabaseConnection, table: &str) -> i64 {
         crate::callrecord::tests::count_rows(db, table).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTPBX_REPLAY_TEST_DATABASE_URL"]
+    async fn insert_call_record_if_absent_works_on_external_db() {
+        use sea_orm_migration::MigratorTrait;
+
+        let url = std::env::var("RUSTPBX_REPLAY_TEST_DATABASE_URL").unwrap();
+        let db = sea_orm::Database::connect(&url).await.unwrap();
+        crate::models::migration::Migrator::up(&db, None)
+            .await
+            .unwrap();
+
+        let mut fresh = sample_record("replay-ext-1");
+        fresh.details.recording_url = Some("/fresh/recording.wav".to_string());
+        let first = crate::callrecord::database::insert_call_record_if_absent(
+            &db,
+            &fresh,
+            &IdentityCipher,
+        )
+        .await
+        .expect("first insert_call_record_if_absent failed");
+        assert!(first, "first insert should report inserted=true");
+
+        // Second insert with stale snapshot (no recording_url) must succeed
+        // and must NOT overwrite the existing row.
+        let stale = sample_record("replay-ext-1");
+        let second = crate::callrecord::database::insert_call_record_if_absent(
+            &db,
+            &stale,
+            &IdentityCipher,
+        )
+        .await
+        .expect("second insert_call_record_if_absent failed");
+        if db.get_database_backend() != sea_orm::DatabaseBackend::MySql {
+            assert!(!second, "duplicate insert should report inserted=false");
+        }
+
+        assert_eq!(count_rows(&db, "rustpbx_call_records").await, 1);
+        let row = CallRecordEntity::find()
+            .filter(CallRecordColumn::CallId.eq("replay-ext-1"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.recording_url.as_deref(),
+            Some("/fresh/recording.wav"),
+            "duplicate replay must not clobber existing row"
+        );
+
+        // Stale FK (nonexistent department_id) must be caught by SeaORM's
+        // SqlErr::ForeignKeyConstraintViolation, nulled on retry, and inserted.
+        let mut stale_fk = sample_record("replay-ext-stale-fk");
+        stale_fk.details.department_id = Some(999_999);
+        let fk_inserted = crate::callrecord::database::insert_call_record_if_absent(
+            &db,
+            &stale_fk,
+            &IdentityCipher,
+        )
+        .await
+        .expect("stale FK replay should retry with nulled FK and succeed");
+        assert!(fk_inserted);
+        let fk_row = CallRecordEntity::find()
+            .filter(CallRecordColumn::CallId.eq("replay-ext-stale-fk"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fk_row.department_id, None);
     }
 }

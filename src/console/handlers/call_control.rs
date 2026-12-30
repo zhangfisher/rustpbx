@@ -161,6 +161,7 @@ pub async fn dispatch_call_command(
     State(state): State<Arc<ConsoleState>>,
     AuthRequired(user): AuthRequired,
     AxumPath(session_id): AxumPath<String>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<CallCommandPayload>,
 ) -> Response {
     if let Err(resp) = state.require_permission(&user, "callcontrol", "command").await {
@@ -176,7 +177,7 @@ pub async fn dispatch_call_command(
         result = "received",
         "Call command received"
     );
-    dispatch_call_command_inner(&state, &session_id, payload, &user.username).await
+    dispatch_call_command_inner(&state, &session_id, payload, &user.username, &headers).await
 }
 
 pub async fn list_active_calls_inner(
@@ -261,6 +262,7 @@ pub async fn dispatch_call_command_inner(
     session_id: &str,
     payload: CallCommandPayload,
     operator: &str,
+    auth_headers: &axum::http::HeaderMap,
 ) -> Response {
     let action = payload.action_name();
 
@@ -323,6 +325,59 @@ pub async fn dispatch_call_command_inner(
                         .into_response()
                 }
             };
+        }
+    }
+
+    // 1.5 Rolling handover: calls held by the draining predecessor never
+    // enter this process's active_call_registry — the successor's manifest
+    // knows them. Forward to the predecessor's loopback management listener
+    // (which serves the full console router for its live resources). Mirrors
+    // the AMI predecessor-forward middleware; a gate-passed forward failure
+    // answers 503 (the call IS alive there) — never a misleading 404.
+    {
+        let payload_value = serde_json::to_value(&payload).ok();
+        if let (Some(app), Some(payload_value)) = (state.app_state(), payload_value) {
+            match crate::rolling::maybe_forward_console_command_to_predecessor(
+                &app,
+                session_id,
+                auth_headers,
+                &payload_value,
+            )
+            .await
+            {
+                crate::rolling::ConsoleForwardOutcome::Forwarded(resp) => {
+                    tracing::info!(
+                        audit_event = "call_command",
+                        action = action,
+                        session_id = %session_id,
+                        source = "console_api",
+                        operator = %operator,
+                        result = "forwarded_predecessor",
+                        "Command forwarded to the rolling predecessor"
+                    );
+                    return resp;
+                }
+                crate::rolling::ConsoleForwardOutcome::Unreachable(e) => {
+                    tracing::warn!(
+                        audit_event = "call_command",
+                        action = action,
+                        session_id = %session_id,
+                        source = "console_api",
+                        operator = %operator,
+                        result = "predecessor_unreachable",
+                        error = %e,
+                        "rolling predecessor holds this call but is unreachable"
+                    );
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "message": format!(
+                            "call '{session_id}' is held by the rolling predecessor but is unreachable: {e}"
+                        ) })),
+                    )
+                        .into_response();
+                }
+                crate::rolling::ConsoleForwardOutcome::NotApplicable => {}
+            }
         }
     }
 
@@ -727,7 +782,22 @@ fn get_call_userdata_local(state: &Arc<ConsoleState>, session_id: &str) -> Respo
             .into_response();
     };
 
-    let data = gateway.read().get_user_data(&session_id.to_string());
+    let gw = gateway.read();
+    if gw
+        .meta_store
+        .get_sync(session_id)
+        .is_some_and(|meta| meta.is_adopted_root_key(session_id))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "message": "The call id addresses an adopted leg's root: read the root's user data on its owning node"
+            })),
+        )
+            .into_response();
+    }
+
+    let data = gw.get_user_data(&session_id.to_string());
     Json(json!({ "data": serde_json::Value::Object(data) })).into_response()
 }
 
@@ -938,6 +1008,10 @@ mod tests {
             !matches!(route, UserdataRoute::Local),
             "an adopted leg must not answer root-keyed userdata ops locally"
         );
+        // Even if routing falls back to local (e.g. UnknownCall / no peers),
+        // the read terminal refuses to leak the adopted leg's snapshot.
+        let local_resp = get_call_userdata_local(&state, ROOT);
+        assert_eq!(local_resp.status(), StatusCode::CONFLICT);
         app.token().cancel();
     }
 
